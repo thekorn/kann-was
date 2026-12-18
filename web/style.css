@@ -176,6 +176,8 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 }
 .field:focus-within { border-color: var(--accent); }
 .field.multiline { height: auto; padding: 6px 8px; }
+/* Fields share a row's width, but never stretch the inspector's column. */
+.inspector-body > .field { flex: none; }
 .field label { color: var(--muted); cursor: ew-resize; min-width: 10px; }
 .field input, .field textarea {
   flex: 1; min-width: 0;

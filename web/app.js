@@ -168,9 +168,9 @@ function runAction(action) {
 async function openFile(file) {
   const text = await file.text();
   try {
-    editor.load(text);
+    editor.load(text, file.name);
   } catch (e) {
-    setStatus(`Couldn't open ${file.name}: ${e.message}`);
+    setStatus(e.message);
     schedule();
     return;
   }
