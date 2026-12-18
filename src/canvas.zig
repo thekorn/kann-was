@@ -88,6 +88,49 @@ pub const Feedback = struct {
     /// A text shape the app should open for editing, set by placing text
     /// or double-clicking it. The app clears it with `view.edit_text = null`.
     edit_text: ?Id = null,
+    /// Distances from the selection to the hovered shape, in screen pixels;
+    /// `Guide.value` stays in document units.
+    measure: Measurement = .{},
+};
+
+/// One line of a measurement between two boxes.
+pub const Guide = struct {
+    kind: enum {
+        /// A distance between two edges, labeled with `value`.
+        distance,
+        /// A dashed line carrying a distance over to the edge it ends at,
+        /// when the boxes sit diagonally.
+        extension,
+        /// Two edges or centers at the same position, drawn across both.
+        alignment,
+    },
+    a: Vec2,
+    b: Vec2,
+    /// For `distance`: its length in document units.
+    value: f32 = 0,
+};
+
+/// The guides between a selection and the shape the pointer is over.
+pub const Measurement = struct {
+    pub const max_guides = 16;
+    guides: [max_guides]Guide = undefined,
+    len: usize = 0,
+    /// Where the boxes overlap when neither holds the other.
+    overlap: ?Rect = null,
+
+    pub fn items(m: *const Measurement) []const Guide {
+        return m.guides[0..m.len];
+    }
+
+    pub fn shown(m: *const Measurement) bool {
+        return m.len > 0 or m.overlap != null;
+    }
+
+    fn add(m: *Measurement, g: Guide) void {
+        if (m.len == max_guides) return;
+        m.guides[m.len] = g;
+        m.len += 1;
+    }
 };
 
 pub const min_zoom: f32 = 0.05;
@@ -368,6 +411,14 @@ pub const Canvas = struct {
                 if (!doc.isSelected(id)) f.hover = id;
             }
         }
+        if (f.hover) |id| if (selectionBounds(doc)) |sel| {
+            f.measure = measure(sel, shapeRect(doc.shapes.items[doc.indexOf(id).?]));
+            for (f.measure.guides[0..f.measure.len]) |*g| {
+                g.a = c.toScreen(g.a);
+                g.b = c.toScreen(g.b);
+            }
+            if (f.measure.overlap) |o| f.measure.overlap = c.rectToScreen(o);
+        };
         return f;
     }
 
@@ -436,6 +487,139 @@ fn hits(kind: Kind, r: Rect, p: Vec2, slop: f32) bool {
     const nx = (p.x - c.x) / rx;
     const ny = (p.y - c.y) / ry;
     return nx * nx + ny * ny <= 1;
+}
+
+/// Positions closer than this, in document units, count as the same.
+const same: f32 = 1e-3;
+
+/// The guides between the selection's box `sel` and another shape's box
+/// `other`, in document units:
+///
+/// - one box inside the other: the four insets of the inner box, along
+///   its center lines;
+/// - boxes apart: the horizontal and vertical gaps between their facing
+///   edges. Gaps run through the middle of the span both boxes share, or
+///   from the selection's center when they sit diagonally, with dashed
+///   extensions to the edge they measure to;
+/// - boxes overlapping: the shared area, and no gaps.
+///
+/// Edges that line up, and edges that touch, get alignment lines instead of
+/// a distance of zero.
+pub fn measure(sel: Rect, other: Rect) Measurement {
+    var m: Measurement = .{};
+    if (holds(other, sel)) {
+        insets(&m, sel, other);
+        return m;
+    }
+    if (holds(sel, other)) {
+        insets(&m, other, sel);
+        return m;
+    }
+    const sx = Span.of(sel.x, sel.w);
+    const ox = Span.of(other.x, other.w);
+    const sy = Span.of(sel.y, sel.h);
+    const oy = Span.of(other.y, other.h);
+    const shared_x = sx.shared(ox);
+    const shared_y = sy.shared(oy);
+    if (shared_x.len() > same and shared_y.len() > same) {
+        m.overlap = .{ .x = shared_x.lo, .y = shared_y.lo, .w = shared_x.len(), .h = shared_y.len() };
+    } else {
+        // Horizontal gap.
+        if (shared_x.len() < -same) {
+            const y = if (shared_y.len() >= -same) shared_y.mid() else sel.center().y;
+            const from = if (sx.hi <= ox.lo) sx.hi else sx.lo;
+            const to = if (sx.hi <= ox.lo) ox.lo else ox.hi;
+            m.add(.{ .kind = .distance, .a = .{ .x = from, .y = y }, .b = .{ .x = to, .y = y }, .value = @abs(to - from) });
+            if (shared_y.len() < -same) m.add(.{ .kind = .extension, .a = .{ .x = to, .y = y }, .b = .{ .x = to, .y = oy.nearest(y) } });
+        }
+        // Vertical gap.
+        if (shared_y.len() < -same) {
+            const x = if (shared_x.len() >= -same) shared_x.mid() else sel.center().x;
+            const from = if (sy.hi <= oy.lo) sy.hi else sy.lo;
+            const to = if (sy.hi <= oy.lo) oy.lo else oy.hi;
+            m.add(.{ .kind = .distance, .a = .{ .x = x, .y = from }, .b = .{ .x = x, .y = to }, .value = @abs(to - from) });
+            if (shared_x.len() < -same) m.add(.{ .kind = .extension, .a = .{ .x = x, .y = to }, .b = .{ .x = ox.nearest(x), .y = to } });
+        }
+    }
+    // Lined-up edges and centers, drawn across both boxes.
+    const across_y = sy.merge(oy);
+    const across_x = sx.merge(ox);
+    for (sx.marks(), 0..) |a, i| for (ox.marks(), 0..) |b, j| {
+        if ((i == 1) == (j == 1) and @abs(a - b) <= same)
+            m.add(.{ .kind = .alignment, .a = .{ .x = a, .y = across_y.lo }, .b = .{ .x = a, .y = across_y.hi } });
+    };
+    for (sy.marks(), 0..) |a, i| for (oy.marks(), 0..) |b, j| {
+        if ((i == 1) == (j == 1) and @abs(a - b) <= same)
+            m.add(.{ .kind = .alignment, .a = .{ .x = across_x.lo, .y = a }, .b = .{ .x = across_x.hi, .y = a } });
+    };
+    return m;
+}
+
+/// Whether `inner` lies within `outer`, edges included.
+fn holds(outer: Rect, inner: Rect) bool {
+    return inner.x >= outer.x - same and inner.y >= outer.y - same and
+        inner.x + inner.w <= outer.x + outer.w + same and inner.y + inner.h <= outer.y + outer.h + same;
+}
+
+/// The distances from `inner`'s edges to `outer`'s, along `inner`'s center
+/// lines; a flush edge is an alignment line along it.
+fn insets(m: *Measurement, inner: Rect, outer: Rect) void {
+    const c = inner.center();
+    const ix1 = inner.x + inner.w;
+    const iy1 = inner.y + inner.h;
+    const ox1 = outer.x + outer.w;
+    const oy1 = outer.y + outer.h;
+    inset(m, .{ .x = outer.x, .y = c.y }, .{ .x = inner.x, .y = c.y }, .{ .x = inner.x, .y = outer.y }, .{ .x = inner.x, .y = oy1 });
+    inset(m, .{ .x = ix1, .y = c.y }, .{ .x = ox1, .y = c.y }, .{ .x = ix1, .y = outer.y }, .{ .x = ix1, .y = oy1 });
+    inset(m, .{ .x = c.x, .y = outer.y }, .{ .x = c.x, .y = inner.y }, .{ .x = outer.x, .y = inner.y }, .{ .x = ox1, .y = inner.y });
+    inset(m, .{ .x = c.x, .y = iy1 }, .{ .x = c.x, .y = oy1 }, .{ .x = outer.x, .y = iy1 }, .{ .x = ox1, .y = iy1 });
+}
+
+fn inset(m: *Measurement, a: Vec2, b: Vec2, edge_a: Vec2, edge_b: Vec2) void {
+    const d = @abs(b.x - a.x) + @abs(b.y - a.y);
+    if (d > same) {
+        m.add(.{ .kind = .distance, .a = a, .b = b, .value = d });
+    } else {
+        m.add(.{ .kind = .alignment, .a = edge_a, .b = edge_b });
+    }
+}
+
+/// A box's extent along one axis.
+const Span = struct {
+    lo: f32,
+    hi: f32,
+
+    fn of(start: f32, size: f32) Span {
+        return .{ .lo = start, .hi = start + size };
+    }
+    /// The part both spans cover; `len` is negative by the gap between
+    /// them when they don't meet.
+    fn shared(a: Span, b: Span) Span {
+        return .{ .lo = @max(a.lo, b.lo), .hi = @min(a.hi, b.hi) };
+    }
+    fn merge(a: Span, b: Span) Span {
+        return .{ .lo = @min(a.lo, b.lo), .hi = @max(a.hi, b.hi) };
+    }
+    fn len(s: Span) f32 {
+        return s.hi - s.lo;
+    }
+    fn mid(s: Span) f32 {
+        return (s.lo + s.hi) / 2;
+    }
+    fn nearest(s: Span, v: f32) f32 {
+        return if (@abs(v - s.lo) <= @abs(v - s.hi)) s.lo else s.hi;
+    }
+    /// Start, center and end.
+    fn marks(s: Span) [3]f32 {
+        return .{ s.lo, s.mid(), s.hi };
+    }
+};
+
+/// A distance as its label shows it: rounded to two decimals, without
+/// trailing zeros.
+pub fn formatDistance(buf: []u8, v: f32) []const u8 {
+    const s = std.mem.print(buf, "{d:.2}", .{@round(v * 100) / 100}) catch return "";
+    return std.mem.trimEnd(u8, std.mem.trimEnd(u8, s, "0"), ".");
 }
 
 fn allBounds(doc: *const Document) ?Rect {
@@ -915,4 +1099,139 @@ test "shift+wheel scrolls sideways; double-clicking a shape that isn't text edit
     c.doubleClick(&doc, .{ .x = 20, .y = 20 });
     c.doubleClick(&doc, .{ .x = 300, .y = 300 });
     try testing.expectEqual(@as(?Id, null), c.edit_text);
+}
+
+fn distances(m: Measurement) [Measurement.max_guides]f32 {
+    var out: [Measurement.max_guides]f32 = @splat(-1);
+    var n: usize = 0;
+    for (m.items()) |g| if (g.kind == .distance) {
+        out[n] = g.value;
+        n += 1;
+    };
+    return out;
+}
+
+fn count(m: Measurement, kind: @FieldType(Guide, "kind")) usize {
+    var n: usize = 0;
+    for (m.items()) |g| n += @intFromBool(g.kind == kind);
+    return n;
+}
+
+fn expectGuide(g: Guide, a: Vec2, b: Vec2) !void {
+    try testing.expectApproxEqAbs(a.x, g.a.x, 1e-3);
+    try testing.expectApproxEqAbs(a.y, g.a.y, 1e-3);
+    try testing.expectApproxEqAbs(b.x, g.b.x, 1e-3);
+    try testing.expectApproxEqAbs(b.y, g.b.y, 1e-3);
+}
+
+test "measure: gaps between facing edges, through the span both boxes share" {
+    // Other to the right, sharing y 20..50: one gap of 30 at y 35.
+    var m = measure(.{ .w = 100, .h = 50 }, .{ .x = 130, .y = 20, .w = 40, .h = 100 });
+    try testing.expectEqual(@as(usize, 1), m.len);
+    try testing.expectEqual(@as(f32, 30), m.items()[0].value);
+    try expectGuide(m.items()[0], .{ .x = 100, .y = 35 }, .{ .x = 130, .y = 35 });
+    try testing.expectEqual(@as(?Rect, null), m.overlap);
+
+    // Other above, sharing x 10..40: the gap runs from the selection's top up.
+    m = measure(.{ .x = 0, .y = 200, .w = 40, .h = 10 }, .{ .x = 10, .y = 0, .w = 90, .h = 57.5 });
+    try testing.expectEqual(@as(usize, 1), m.len);
+    try testing.expectEqual(@as(f32, 142.5), m.items()[0].value);
+    try expectGuide(m.items()[0], .{ .x = 25, .y = 200 }, .{ .x = 25, .y = 57.5 });
+
+    // Diagonal: both gaps from the selection's center, each carried over
+    // to the edge it measures to by a dashed extension.
+    m = measure(.{ .w = 10, .h = 10 }, .{ .x = 40, .y = 70, .w = 20, .h = 20 });
+    try testing.expectEqual(@as(usize, 4), m.len);
+    try testing.expectEqual(@as(usize, 2), count(m, .extension));
+    try expectGuide(m.items()[0], .{ .x = 10, .y = 5 }, .{ .x = 40, .y = 5 });
+    try expectGuide(m.items()[1], .{ .x = 40, .y = 5 }, .{ .x = 40, .y = 70 });
+    try expectGuide(m.items()[2], .{ .x = 5, .y = 10 }, .{ .x = 5, .y = 70 });
+    try expectGuide(m.items()[3], .{ .x = 5, .y = 70 }, .{ .x = 40, .y = 70 });
+    try testing.expectEqualSlices(f32, &.{ 30, 60, -1 }, distances(m)[0..3]);
+}
+
+test "measure: lined-up and touching edges are alignments, never a zero gap" {
+    // Same top, middle and bottom, 30 apart: three level alignments across both.
+    var m = measure(.{ .w = 50, .h = 50 }, .{ .x = 80, .y = 0, .w = 20, .h = 50 });
+    try testing.expectEqualSlices(f32, &.{ 30, -1 }, distances(m)[0..2]);
+    try testing.expectEqual(@as(usize, 3), count(m, .alignment));
+    try expectGuide(m.items()[1], .{ .x = 0, .y = 0 }, .{ .x = 100, .y = 0 });
+
+    // Touching side by side: the shared edge, no distance.
+    m = measure(.{ .w = 50, .h = 50 }, .{ .x = 50, .y = 10, .w = 20, .h = 20 });
+    try testing.expectEqual(@as(usize, 1), m.len);
+    try testing.expectEqual(.alignment, m.items()[0].kind);
+    try expectGuide(m.items()[0], .{ .x = 50, .y = 0 }, .{ .x = 50, .y = 50 });
+    try testing.expectEqual(@as(?Rect, null), m.overlap);
+
+    // Left edges line up but the centers don't: only the left edge, not
+    // the selection's center against the other's edge.
+    m = measure(.{ .x = 160, .y = 240, .w = 520, .h = 84 }, .{ .x = 160, .y = 460, .w = 220, .h = 64 });
+    try testing.expectEqualSlices(f32, &.{ 136, -1 }, distances(m)[0..2]);
+    try testing.expectEqual(@as(usize, 1), count(m, .alignment));
+    try expectGuide(m.items()[1], .{ .x = 160, .y = 240 }, .{ .x = 160, .y = 524 });
+}
+
+test "measure: nested boxes show insets, overlapping boxes their shared area" {
+    // Selection inside the other, and the other way round: the inner box's
+    // insets left, right, top, bottom along its center lines.
+    for ([_][2]Rect{
+        .{ .{ .x = 10, .y = 20, .w = 30, .h = 40 }, .{ .w = 100, .h = 100 } },
+        .{ .{ .w = 100, .h = 100 }, .{ .x = 10, .y = 20, .w = 30, .h = 40 } },
+    }) |pair| {
+        const m = measure(pair[0], pair[1]);
+        try testing.expectEqualSlices(f32, &.{ 10, 60, 20, 40, -1 }, distances(m)[0..5]);
+        try expectGuide(m.items()[0], .{ .x = 0, .y = 40 }, .{ .x = 10, .y = 40 });
+        try expectGuide(m.items()[3], .{ .x = 25, .y = 60 }, .{ .x = 25, .y = 100 });
+        try testing.expectEqual(@as(?Rect, null), m.overlap);
+    }
+
+    // A label flush with its button's sides: those sides align, no zero.
+    var m = measure(.{ .x = 160, .y = 460, .w = 220, .h = 64 }, .{ .x = 160, .y = 480, .w = 220, .h = 24 });
+    try testing.expectEqualSlices(f32, &.{ 20, 20, -1 }, distances(m)[0..3]);
+    try testing.expectEqual(@as(usize, 2), count(m, .alignment));
+    try expectGuide(m.items()[0], .{ .x = 160, .y = 460 }, .{ .x = 160, .y = 524 });
+
+    // Overlapping: the shared area and no gaps.
+    m = measure(.{ .w = 50, .h = 50 }, .{ .x = 30, .y = 40, .w = 50, .h = 50 });
+    try testing.expectEqual(@as(usize, 0), m.len);
+    try expectRect(.{ .x = 30, .y = 40, .w = 20, .h = 10 }, m.overlap.?);
+}
+
+test "distance labels round to two decimals without trailing zeros" {
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("30", formatDistance(&buf, 30));
+    try testing.expectEqualStrings("12.5", formatDistance(&buf, 12.5));
+    try testing.expectEqualStrings("0.33", formatDistance(&buf, 1.0 / 3.0));
+    try testing.expectEqualStrings("100", formatDistance(&buf, 100.004));
+}
+
+test "feedback measures from the selection to the hovered shape, in design units on screen" {
+    var doc = Document.init(testing.allocator);
+    defer doc.deinit();
+    const a = try doc.addShape(.rect, 0, 0, 40, 40);
+    _ = try doc.addShape(.rect, 100, 10, 40, 20);
+    doc.clearSelection();
+    var c = Canvas{ .zoom = 2, .pan = .{ .x = 10, .y = 5 } };
+
+    // Hovering with nothing selected measures nothing.
+    try c.pointerMove(&doc, c.toScreen(.{ .x = 120, .y = 20 }), .{});
+    try testing.expect(!c.feedback(&doc).measure.shown());
+
+    try doc.select(a);
+    var f = c.feedback(&doc);
+    // The gap, and the centers lined up at y 20.
+    try testing.expectEqual(@as(usize, 2), f.measure.len);
+    const g = f.measure.items()[0];
+    try testing.expectEqual(@as(f32, 60), g.value); // document units, not 120 pixels
+    try expectGuide(g, c.toScreen(.{ .x = 40, .y = 20 }), c.toScreen(.{ .x = 100, .y = 20 }));
+
+    // Off the shape, or dragging the selection: no guides.
+    try c.pointerMove(&doc, c.toScreen(.{ .x = 70, .y = 70 }), .{});
+    try testing.expect(!c.feedback(&doc).measure.shown());
+    try c.pointerDown(&doc, c.toScreen(.{ .x = 20, .y = 20 }), .left, .{});
+    try c.pointerMove(&doc, c.toScreen(.{ .x = 120, .y = 20 }), .{});
+    f = c.feedback(&doc);
+    try testing.expect(!f.measure.shown());
+    try c.pointerUp(&doc, c.toScreen(.{ .x = 120, .y = 20 }), .{});
 }
