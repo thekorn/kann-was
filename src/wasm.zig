@@ -564,7 +564,10 @@ fn clamp(prop: Prop, v: f32) f32 {
 // ---- WebAssembly exports ---------------------------------------------------
 
 const wasm = struct {
-    const gpa = std.heap.wasm_allocator;
+    /// wasm_allocator only builds for WebAssembly. Native tests call these
+    /// exports on `test_gpa`, which checks leaks and can fail on purpose.
+    const gpa = if (builtin.is_test) test_gpa.allocator() else std.heap.wasm_allocator;
+    var test_gpa: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
     var editor: Editor = undefined;
     var ready = false;
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -1387,4 +1390,326 @@ test "saving and SVG export commit the open text field first" {
     try testing.expect(std.mem.find(u8, out.written(), "<svg") != null);
     try testing.expect(std.mem.find(u8, out.written(), "Exported &amp; escaped") != null);
     try testing.expectEqualStrings("Exported & escaped", e.doc.find(t).?.text);
+}
+
+// ---- the kw_ exports, on wasm.test_gpa in native tests ---------------------
+
+/// A fresh export instance whose allocator fails after `allocations`
+/// allocations, if given.
+fn kwOpen(allocations: ?usize) void {
+    wasm.test_gpa = .init(testing.allocator, .{ .fail_index = allocations orelse std.math.maxInt(usize) });
+    wasm.out = .init(wasm.gpa);
+    wasm.counter = 1;
+    wasm.ready = false;
+}
+
+fn kwClose() void {
+    if (wasm.ready) wasm.editor.deinit();
+    wasm.ready = false;
+    wasm.out.deinit();
+}
+
+/// What the output buffer holds, as bridge.js reads it.
+fn kwOut() []const u8 {
+    return wasm.outPtr()[0..wasm.outLen()];
+}
+
+fn expectFail(rc: i32, message: []const u8) !void {
+    try testing.expectEqual(-1, rc);
+    try testing.expectEqualStrings(message, kwOut());
+}
+
+/// Calls `f` with `text` copied into memory from kw_alloc, as bridge.js does.
+fn withBytes(text: []const u8, f: anytype, extra: anytype) i32 {
+    const p = wasm.alloc(text.len).?;
+    defer wasm.free(p, text.len);
+    @memcpy(p[0..text.len], text);
+    return @call(.auto, f, .{ p, text.len } ++ extra);
+}
+
+/// Calls `f` with a string between two leading and trailing arguments.
+fn withString(f: anytype, before: anytype, text: []const u8) i32 {
+    const p = wasm.alloc(text.len).?;
+    defer wasm.free(p, text.len);
+    @memcpy(p[0..text.len], text);
+    return @call(.auto, f, before ++ .{ p, text.len });
+}
+
+test "kw_ calls report bad ids and numbers as -1 with a message, and change nothing" {
+    kwOpen(null);
+    defer kwClose();
+    try testing.expectEqual(0, wasm.init());
+    // A second init keeps the open design.
+    const doc = &wasm.editor.doc;
+    _ = try doc.addShape(.rect, 0, 0, 10, 10);
+    try testing.expectEqual(0, wasm.init());
+    const id = doc.selection.items[0];
+    const n = doc.shapes.items.len;
+    const revision = doc.revision;
+
+    try expectFail(wasm.select(999, 0), "No shape with that id");
+    try expectFail(wasm.select(id, 4), "Unknown selection mode");
+    try expectFail(wasm.setNumber(id, 15, 1), "Unknown property");
+    try expectFail(wasm.setColor(id, 99, true, 0, 0, 0, 255), "Unknown property");
+    try expectFail(withString(wasm.setString, .{ id, 15 }, "x"), "Unknown property");
+    try expectFail(wasm.setFlag(id, 99, true), "Unknown property");
+    try expectFail(wasm.setTextAlign(id, 3), "Unknown alignment");
+    try expectFail(wasm.setTool(4), "Unknown tool");
+    try expectFail(wasm.arrange(0, 4), "Unknown arrangement");
+    try expectFail(wasm.arrange(999, 0), "No shape with that id");
+    try expectFail(wasm.moveToIndex(999, 0), "No shape with that id");
+    try expectFail(wasm.moveLayer(999, 0, true), "No shape with that id");
+    try expectFail(wasm.remove(999), "No shape with that id");
+    try expectFail(wasm.setNumber(999, 2, 1), "No shape with that id");
+    try testing.expectEqual(n, doc.shapes.items.len);
+    try testing.expectEqual(revision, doc.revision);
+
+    // State replaces the message, and carries the counter kw_revision reports.
+    const before = wasm.revision();
+    try testing.expectEqual(0, wasm.selectAll());
+    try testing.expect(wasm.revision() > before);
+    const len = wasm.state();
+    try testing.expectEqual(@as(usize, @intCast(len)), wasm.outLen());
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, kwOut(), .{});
+    defer parsed.deinit();
+    try testing.expectEqual(wasm.revision(), @as(f64, @floatFromInt(parsed.value.object.get("revision").?.integer)));
+}
+
+test "kw_ pointer input: buttons, modifier bits, wheel and pinch" {
+    kwOpen(null);
+    defer kwClose();
+    _ = wasm.init();
+    _ = wasm.newDocument();
+    const e = &wasm.editor;
+
+    try testing.expectEqual(0, wasm.setTool(1));
+    _ = wasm.pointerDown(100, 100, 0, 0);
+    _ = wasm.pointerMove(200, 180, 0);
+    _ = wasm.pointerUp(200, 180, 0);
+    const rect = e.doc.shapes.items[0];
+    try testing.expectEqual(.{ 100, 100, 100, 80 }, .{ rect.x, rect.y, rect.w, rect.h });
+
+    // 2 is the middle button, which pans; 1 is the right, which does nothing.
+    _ = wasm.pointerDown(300, 300, 2, 0);
+    _ = wasm.pointerMove(330, 320, 0);
+    _ = wasm.pointerUp(330, 320, 0);
+    try testing.expectEqual(.{ 30, 20 }, .{ e.cv.pan.x, e.cv.pan.y });
+    _ = wasm.pointerDown(150, 150, 1, 0);
+    _ = wasm.pointerMove(250, 250, 0);
+    _ = wasm.pointerUp(250, 250, 0);
+    try testing.expectEqual(.{ 30, 20 }, .{ e.cv.pan.x, e.cv.pan.y });
+    try testing.expectEqual(100, e.doc.shapes.items[0].x);
+    // Bit 8 is Space: a left drag pans too.
+    _ = wasm.pointerDown(0, 0, 0, 8);
+    _ = wasm.pointerMove(-30, -20, 8);
+    _ = wasm.pointerUp(-30, -20, 8);
+    try testing.expectEqual(.{ 0, 0 }, .{ e.cv.pan.x, e.cv.pan.y });
+    try testing.expectEqual(100, e.doc.shapes.items[0].x);
+    // Bit 1 is Shift: a shift-click takes the selected shape out.
+    _ = wasm.pointerDown(150, 150, 0, 1);
+    _ = wasm.pointerUp(150, 150, 1);
+    try testing.expectEqual(0, e.doc.selection.items.len);
+
+    // A drag that is cancelled puts the shape back.
+    _ = wasm.pointerDown(150, 150, 0, 0);
+    _ = wasm.pointerMove(190, 150, 0);
+    try testing.expectEqual(140, e.doc.shapes.items[0].x);
+    try testing.expectEqual(0, wasm.cancel());
+    try testing.expectEqual(100, e.doc.shapes.items[0].x);
+    _ = wasm.pointerUp(190, 150, 0);
+    try testing.expectEqual(100, e.doc.shapes.items[0].x);
+
+    // Wheel pans; with bit 4 (ctrl) it zooms.
+    _ = wasm.wheel(400, 300, 10, 20, 0);
+    try testing.expectEqual(.{ -10, -20 }, .{ e.cv.pan.x, e.cv.pan.y });
+    _ = wasm.wheel(400, 300, 0, -100, 4);
+    try testing.expectApproxEqAbs(@exp(@as(f32, 1)), e.cv.zoom, 1e-5);
+
+    // A pinch needs a finite positive factor; others are ignored outright.
+    const zoom = e.cv.zoom;
+    const revision = wasm.revision();
+    for ([_]f32{ 0, -2, std.math.nan(f32), std.math.inf(f32) }) |f| try testing.expectEqual(0, wasm.pinch(400, 300, f));
+    try testing.expectEqual(.{ zoom, revision }, .{ e.cv.zoom, wasm.revision() });
+    _ = wasm.pinch(400, 300, 2);
+    try testing.expectApproxEqAbs(zoom * 2, e.cv.zoom, 1e-5);
+
+    try testing.expectEqual(0, wasm.setSpace(true));
+    try testing.expect(e.cv.space);
+    _ = wasm.setSpace(false);
+    try testing.expect(!e.cv.space);
+}
+
+test "kw_ text editing passes strings through linear memory" {
+    kwOpen(null);
+    defer kwClose();
+    _ = wasm.init();
+    _ = wasm.newDocument();
+    const e = &wasm.editor;
+
+    _ = wasm.setTool(3);
+    _ = wasm.pointerDown(50, 50, 0, 0);
+    _ = wasm.pointerUp(50, 50, 0);
+    const id = e.editing.?;
+    try testing.expectEqual(0, withBytes("Hello ✓", wasm.setEditText, .{}));
+    try testing.expectEqual(0, wasm.clearEditText());
+    try testing.expectEqual(null, e.editing);
+    try testing.expectEqualStrings("Hello ✓", e.doc.find(id).?.text);
+
+    try testing.expectEqual(0, wasm.doubleClick(60, 60));
+    try testing.expectEqual(id, e.editing.?);
+    // An empty string arrives as zero bytes and removes the shape.
+    try testing.expectEqual(0, withBytes("", wasm.setEditText, .{}));
+    _ = wasm.clearEditText();
+    try testing.expectEqual(null, e.doc.indexOf(id));
+    _ = wasm.undo();
+    try testing.expectEqualStrings("Hello ✓", e.doc.find(id).?.text);
+    _ = wasm.redo();
+    try testing.expectEqual(null, e.doc.indexOf(id));
+}
+
+test "kw_ inspector, layer and artboard calls" {
+    kwOpen(null);
+    defer kwClose();
+    _ = wasm.init();
+    _ = wasm.newDocument();
+    const d = &wasm.editor.doc;
+    const a = try d.addShape(.rect, 0, 0, 10, 10);
+    const t = try d.addShape(.text, 0, 0, 10, 10);
+
+    // Id 0 means the selection; a group is one undo step.
+    try testing.expectEqual(0, wasm.selectAll());
+    const steps = d.undo_stack.items.len;
+    _ = wasm.beginEdit();
+    _ = wasm.setNumber(0, 7, 0.5);
+    _ = wasm.endUpdate();
+    _ = wasm.setNumber(0, 7, 0.25);
+    _ = wasm.endUpdate();
+    _ = wasm.endEdit();
+    try testing.expectEqual(steps + 1, d.undo_stack.items.len);
+    try testing.expectEqual(.{ 0.25, 0.25 }, .{ d.find(a).?.opacity, d.find(t).?.opacity });
+
+    try testing.expectEqual(0, wasm.setColor(a, 10, false, 9, 9, 9, 9));
+    try testing.expectEqual(0, wasm.setColor(a, 11, true, 1, 2, 3, 4));
+    try testing.expectEqual(0, wasm.setFlag(a, 14, true));
+    try testing.expectEqual(0, wasm.setTextAlign(t, 2));
+    try testing.expectEqual(0, withString(wasm.setString, .{ a, 0 }, "Card"));
+    try testing.expectEqual(0, wasm.setNumber(t, 8, 0));
+    _ = wasm.endUpdate();
+    try testing.expectEqual(null, d.find(a).?.fill);
+    try testing.expectEqual(Color{ .r = 1, .g = 2, .b = 3, .a = 4 }, d.find(a).?.stroke.?);
+    try testing.expect(d.find(a).?.locked);
+    try testing.expectEqual(.right, d.find(t).?.text_align);
+    try testing.expectEqualStrings("Card", d.find(a).?.name);
+    try testing.expectEqual(1, d.find(t).?.font_size);
+
+    // Sizes <= 0 keep the current one; the background needs its flag.
+    _ = wasm.setDocument(0, 600, false, true, 1, 2, 3, 255);
+    _ = wasm.endUpdate();
+    try testing.expectEqual(.{ 1280, 600 }, .{ d.width, d.height });
+    try testing.expectEqual(Color.hex(0xFFFFFF), d.background.?);
+    _ = wasm.setDocument(-1, -1, true, false, 0, 0, 0, 0);
+    _ = wasm.endUpdate();
+    try testing.expectEqual(null, d.background);
+    _ = wasm.setDocument(640, 0, true, true, 1, 2, 3, 255);
+    _ = wasm.endUpdate();
+    try testing.expectEqual(.{ 640, 600 }, .{ d.width, d.height });
+    try testing.expectEqual(Color{ .r = 1, .g = 2, .b = 3 }, d.background.?);
+
+    // Layers: order, selection and removal.
+    try testing.expectEqual(0, wasm.select(t, 0));
+    try testing.expectEqual(0, wasm.select(a, 1));
+    try testing.expectEqualSlices(Id, &.{ t, a }, d.selection.items);
+    try testing.expectEqual(0, wasm.select(a, 2));
+    try testing.expectEqualSlices(Id, &.{t}, d.selection.items);
+    try testing.expectEqual(0, wasm.arrange(t, 3));
+    try testing.expectEqual(0, d.indexOf(t).?);
+    try testing.expectEqual(0, wasm.moveToIndex(t, 99));
+    try testing.expectEqual(1, d.indexOf(t).?);
+    try testing.expectEqual(0, wasm.moveLayer(t, 0, false));
+    try testing.expectEqual(0, d.indexOf(t).?);
+    try testing.expectEqual(0, wasm.arrange(0, 2));
+    try testing.expectEqual(1, d.indexOf(t).?);
+    try testing.expectEqual(0, wasm.nudge(5, -5));
+    try testing.expectEqual(.{ 5, -5 }, .{ d.find(t).?.x, d.find(t).?.y });
+    try testing.expectEqual(0, wasm.duplicateSelection());
+    try testing.expectEqual(3, d.shapes.items.len);
+    try testing.expectEqual(0, wasm.deleteSelection());
+    try testing.expectEqual(2, d.shapes.items.len);
+    try testing.expectEqual(0, wasm.clearSelection());
+    try testing.expectEqual(0, d.selection.items.len);
+    try testing.expectEqual(0, wasm.remove(a));
+    try testing.expectEqualSlices(Id, &.{t}, &.{d.shapes.items[0].id});
+}
+
+test "kw_ keys and view calls" {
+    kwOpen(null);
+    defer kwClose();
+    _ = wasm.init();
+    const cv = &wasm.editor.cv;
+    // Returns are KeyResult numbers: 0 unhandled, 1 handled, 4 save, 5 save as.
+    try testing.expectEqual(4, withBytes("s", wasm.keyDown, .{ 4, 800, 600 }));
+    try testing.expectEqual(5, withBytes("S", wasm.keyDown, .{ 1 | 4, 800, 600 }));
+    try testing.expectEqual(0, withBytes("F5", wasm.keyDown, .{ 0, 800, 600 }));
+    try testing.expectEqual(1, withBytes("r", wasm.keyDown, .{ 0, 800, 600 }));
+    try testing.expectEqual(.rect, cv.tool);
+    try testing.expectEqual(0, withBytes("r", wasm.keyDown, .{ 2, 800, 600 }));
+    try testing.expectEqual(1, withBytes(" ", wasm.keyDown, .{ 0, 800, 600 }));
+    try testing.expect(cv.space);
+    try testing.expectEqual(0, withBytes("x", wasm.keyUp, .{}));
+    try testing.expectEqual(1, withBytes(" ", wasm.keyUp, .{}));
+    try testing.expect(!cv.space);
+
+    try testing.expectEqual(0, wasm.zoomToFit(800, 600));
+    try testing.expectApproxEqAbs(0.55, cv.zoom, 1e-6);
+    try testing.expectEqual(0, wasm.zoomBy(2, 800, 600));
+    try testing.expectApproxEqAbs(1.1, cv.zoom, 1e-6);
+    try testing.expectEqual(0, wasm.resetZoom(800, 600));
+    try testing.expectApproxEqAbs(1, cv.zoom, 1e-6);
+}
+
+test "kw_ files: a failed open leaves its message, save and export fill the buffer" {
+    kwOpen(null);
+    defer kwClose();
+    _ = wasm.init();
+    const d = &wasm.editor.doc;
+    const n = d.shapes.items.len;
+
+    const bad = "kannwas 2\n\nb = frame {fill: #12}\n";
+    try expectFail(withString(wasm.load, .{ bad.ptr, bad.len }, "a.kannwas"), "Couldn't open a.kannwas: damaged (line 3)");
+    try testing.expectEqual(n, d.shapes.items.len);
+
+    _ = wasm.setNumber(d.shapes.items[0].id, 2, 3);
+    _ = wasm.endUpdate();
+    try testing.expect(wasm.editor.dirty());
+    const len = wasm.save();
+    try testing.expectEqual(@as(usize, @intCast(len)), kwOut().len);
+    try testing.expect(std.mem.startsWith(u8, kwOut(), "kannwas 2\n"));
+    const saved = try testing.allocator.dupe(u8, kwOut());
+    defer testing.allocator.free(saved);
+    try testing.expectEqual(0, wasm.markSaved());
+    try testing.expect(!wasm.editor.dirty());
+
+    try testing.expect(wasm.exportSvg() > 0);
+    try testing.expect(std.mem.find(u8, kwOut(), "<svg") != null);
+
+    try testing.expectEqual(0, wasm.newDocument());
+    try testing.expectEqual(0, wasm.editor.doc.shapes.items.len);
+    try testing.expectEqual(0, withString(wasm.load, .{ saved.ptr, saved.len }, "b.kannwas"));
+    try testing.expectEqual(n, wasm.editor.doc.shapes.items.len);
+    try testing.expectEqual(3, wasm.editor.doc.shapes.items[0].x);
+    try testing.expect(!wasm.editor.dirty());
+    try testing.expectEqual(0, wasm.newDocument());
+    try testing.expectEqual(0, wasm.exampleDocument());
+    try testing.expectEqual(n, wasm.editor.doc.shapes.items.len);
+}
+
+test "kw_alloc and kw_free agree on zero-length buffers" {
+    kwOpen(null);
+    defer kwClose();
+    const p = wasm.alloc(0).?;
+    wasm.free(p, 0);
+    const q = wasm.alloc(3).?;
+    @memcpy(q[0..3], "abc");
+    wasm.free(q, 3);
+    try testing.expectEqual(wasm.test_gpa.allocations, wasm.test_gpa.deallocations);
 }
