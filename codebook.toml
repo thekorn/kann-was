@@ -116,6 +116,7 @@ ignore_paths = [
     "editors/zed/Cargo.lock",
     # Third-party license text
     "src/testdata/fig/LICENSE",
+    "examples/figma-sample.LICENSE",
 ]
 
 ignore_patterns = [

@@ -67,7 +67,7 @@ The editor refuses any file it couldn't save without losing something, and names
 
 ## Importing Figma files
 
-The desktop editor imports Figma's `.fig` files, the ones **File → Save local copy…** writes in Figma. Choose Open… and pick the file, or start the editor with it: `kann-was Website.fig`. The import is a new, unsaved design: Save asks where to put the `.kannwas` file, and the editor never writes to the `.fig`. Opening a file over unsaved changes asks first, as for any design.
+The desktop editor imports Figma's `.fig` files, the ones **File → Save local copy…** writes in Figma. Choose Open… and pick the file, or start the editor with it: `kann-was Website.fig`. To try it, import `examples/figma-sample.fig`: `just run-app examples/figma-sample.fig`. It is a real Figma export from [fig2sketch](https://github.com/sketch-hq/fig2sketch)'s tests, under the MIT license in `examples/figma-sample.LICENSE`, with a component, two instances that override it, groups, image fills and vector icons. The import is a new, unsaved design: Save asks where to put the `.kannwas` file, and the editor never writes to the `.fig`. Opening a file over unsaved changes asks first, as for any design.
 
 The import keeps what the editor can show. Frames, groups, sections and rectangles become frames, ellipses stay ellipses and text stays text, nested as in Figma, with their position, size, fill, stroke, opacity, corner radius, visibility and locks. Text keeps its contents, size, color and alignment. Components become top-level components and their instances refer to them, with overrides and component properties as override blocks, so editing a component still changes its instances. Solid color styles become `colors` tokens.
 

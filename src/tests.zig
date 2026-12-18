@@ -222,6 +222,14 @@ test "the example designs open and save back unchanged" {
     try std.testing.expect(count >= 2);
 }
 
+test "the example Figma file imports" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    state.openPath("examples/figma-sample.fig");
+    try std.testing.expect(std.mem.startsWith(u8, state.status_buf[0..state.status_len], "Imported figma-sample.fig."));
+    _ = try named(&state, "Component 2");
+}
+
 test "new designs save as version 2, and other versions are refused" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
