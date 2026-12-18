@@ -803,3 +803,237 @@ test "hex colors parse in short, long and alpha forms" {
     try testing.expectEqual(document.Color{ .r = 1, .g = 2, .b = 3, .a = 0x80 }, parseHex("01020380").?);
     try testing.expectEqual(@as(?document.Color, null), parseHex("12345"));
 }
+
+fn fillOf(h: *Host, name: []const u8) ?document.Color {
+    return h.doc.find(h.id(name)).?.fill;
+}
+
+/// Types `text` over all of the focused field's text, which is `now`.
+fn retypeFocused(t: *ui.Tester, now: []const u8, text: []const u8) void {
+    t.textOps(&.{.{ .select = .{ .anchor = 0, .caret = now.len } }});
+    t.typeText(text);
+    t.frame();
+}
+
+/// Selects all of a field's text and types `text` over it.
+fn retype(t: *ui.Tester, shown: []const u8, text: []const u8) !void {
+    const r = t.findText(shown) orelse return error.TestNoSuchField;
+    t.doubleClick(r.x + r.w / 2, r.y + r.h / 2);
+    t.typeText(text);
+    t.frame();
+}
+
+test "a typed hex color fills every selected shape; it keeps only hex digits" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.init(&t, &h);
+    defer Host.deinit(&t, &h);
+    try h.doc.select(h.id("Sun"));
+    try h.doc.addToSelection(h.id("Moon"));
+    t.settle(0.2);
+    try testing.expect(t.hasText("2 layers"));
+    try testing.expect(t.hasText("F2C14E")); // Moon, the primary
+
+    try retype(&t, "F2C14E", "#3b82fg6"); // '#' and 'g' are dropped, letters capitalized
+    try testing.expect(t.hasText("3B82F6"));
+    try testing.expectEqual(document.Color.hex(0x3B82F6), fillOf(&h, "Sun").?);
+    try testing.expectEqual(document.Color.hex(0x3B82F6), fillOf(&h, "Moon").?);
+    try retype(&t, "3B82F6", "11223380");
+    try testing.expectEqual(document.Color{ .r = 0x11, .g = 0x22, .b = 0x33, .a = 0x80 }, fillOf(&h, "Moon").?);
+    try retype(&t, "11223380", "12345"); // not a color: the fill stays
+    try testing.expectEqual(document.Color{ .r = 0x11, .g = 0x22, .b = 0x33, .a = 0x80 }, fillOf(&h, "Moon").?);
+    t.key(.enter);
+    t.settle(0.2);
+    try testing.expect(t.hasText("11223380")); // the field shows the fill again
+
+    // One typing session, one undo step for both shapes.
+    try testing.expectEqual(@as(usize, 1), h.doc.undo_stack.items.len);
+    _ = try h.doc.undo();
+    try testing.expectEqual(document.Color.hex(0xFF6B4A), fillOf(&h, "Sun").?);
+    try testing.expectEqual(document.Color.hex(0xF2C14E), fillOf(&h, "Moon").?);
+}
+
+fn findIcon(t: *ui.Tester, name: []const u8) ?ui.Rect {
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .icon => |i| if (std.mem.eql(u8, i.name, name)) return n.rect,
+        else => {},
+    };
+    return null;
+}
+
+fn clickAt(t: *ui.Tester, r: ui.Rect) void {
+    t.click(r.x + r.w / 2, r.y + r.h / 2);
+}
+
+test "a swatch keeps the fill's alpha, and a fill can be removed and added back" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.init(&t, &h);
+    defer Host.deinit(&t, &h);
+    const sun = h.id("Sun");
+    (try h.doc.edit(sun)).fill.?.a = 0x80;
+    try h.doc.select(sun);
+    t.settle(0.2);
+
+    const green = toUi(document.Color.hex(0x3FB27F));
+    var swatch: ?ui.Rect = null;
+    for (t.ctx.nodes.items) |n| if (n.rect.w == 20 and n.style.background != null and std.meta.eql(n.style.background.?, green)) {
+        swatch = n.rect;
+    };
+    clickAt(&t, swatch orelse return error.TestNoSwatch);
+    try testing.expectEqual(document.Color{ .r = 0x3F, .g = 0xB2, .b = 0x7F, .a = 0x80 }, fillOf(&h, "Sun").?);
+
+    clickAt(&t, findIcon(&t, "minus") orelse return error.TestNoButton);
+    t.settle(0.2);
+    try testing.expectEqual(@as(?document.Color, null), fillOf(&h, "Sun"));
+    try testing.expect(t.hasText("No fill"));
+    clickAt(&t, findIcon(&t, "plus") orelse return error.TestNoButton);
+    t.settle(0.2);
+    try testing.expectEqual(document.Color.hex(0xD9D4CC), fillOf(&h, "Sun").?);
+    _ = try h.doc.undo();
+    try testing.expectEqual(@as(?document.Color, null), fillOf(&h, "Sun"));
+}
+
+test "alignment buttons align the selected text layers and skip other shapes" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.init(&t, &h);
+    defer Host.deinit(&t, &h);
+    try h.doc.select(h.id("Sun"));
+    try h.doc.addToSelection(h.id("Body"));
+    try h.doc.addToSelection(h.id("Title")); // the primary is text: the buttons show
+    t.settle(0.2);
+
+    try t.clickText("Right");
+    try testing.expectEqual(document.TextAlign.right, h.doc.find(h.id("Title")).?.text_align);
+    try testing.expectEqual(document.TextAlign.right, h.doc.find(h.id("Body")).?.text_align);
+    try testing.expectEqual(@as(usize, 1), h.doc.undo_stack.items.len);
+    t.settle(0.2);
+    try t.clickText("Right"); // already right: nothing to record
+    try testing.expectEqual(@as(usize, 1), h.doc.undo_stack.items.len);
+    _ = try h.doc.undo();
+    try testing.expectEqual(document.TextAlign.left, h.doc.find(h.id("Body")).?.text_align);
+
+    try h.doc.select(h.id("Sun"));
+    t.settle(0.2);
+    try testing.expect(!t.hasText("Center")); // no text, no alignment
+}
+
+test "number fields step with arrows, take commas, refuse junk and clamp sizes" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.init(&t, &h);
+    defer Host.deinit(&t, &h);
+    const hill = h.id("Hill");
+    try h.doc.select(hill);
+    t.settle(0.2);
+
+    const width = t.findText("440").?;
+    t.click(width.x + width.w / 2, width.y + width.h / 2);
+    t.key(.up);
+    try testing.expectEqual(@as(f32, 441), h.doc.find(hill).?.w);
+    t.setMods(.{ .shift = true });
+    t.key(.up);
+    t.setMods(.{});
+    try testing.expectEqual(@as(f32, 451), h.doc.find(hill).?.w);
+    t.key(.down);
+    try testing.expectEqual(@as(f32, 450), h.doc.find(hill).?.w);
+
+    retypeFocused(&t, "450", "12,5x"); // a decimal comma reads as a point
+    try testing.expectEqual(@as(f32, 12.5), h.doc.find(hill).?.w);
+    retypeFocused(&t, "12.5", "-");
+    try testing.expectEqual(@as(f32, 12.5), h.doc.find(hill).?.w);
+    retypeFocused(&t, "-", "-30"); // a size never goes below one point
+    try testing.expectEqual(@as(f32, 1), h.doc.find(hill).?.w);
+    t.key(.enter);
+    t.settle(0.2);
+    try testing.expect(t.hasText("1"));
+    try testing.expectEqual(@as(usize, 1), h.doc.undo_stack.items.len);
+    _ = try h.doc.undo();
+    try testing.expectEqual(@as(f32, 440), h.doc.find(hill).?.w);
+}
+
+test "dragging a field's label scrubs its value, ten times faster with Shift" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.init(&t, &h);
+    defer Host.deinit(&t, &h);
+    const hill = h.id("Hill");
+    try h.doc.select(hill);
+    t.settle(0.2);
+
+    const label = t.findText("X").?;
+    const y = label.y + label.h / 2;
+    t.drag(label.x + 2, y, label.x + 42, y); // 2 points per step
+    t.settle(0.2);
+    try testing.expectEqual(@as(f32, 720), h.doc.find(hill).?.x);
+    try testing.expect(t.hasText("720"));
+    t.setMods(.{ .shift = true });
+    t.drag(label.x + 2, y, label.x - 2, y);
+    t.setMods(.{});
+    t.settle(0.2);
+    try testing.expectEqual(@as(f32, 700), h.doc.find(hill).?.x);
+    try testing.expectEqual(@as(usize, 2), h.doc.undo_stack.items.len);
+}
+
+test "the text box edits a text layer's lines; Shift-Return adds a line" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.init(&t, &h);
+    defer Host.deinit(&t, &h);
+    const title = h.id("Title");
+    try h.doc.select(title);
+    t.settle(0.2);
+
+    const r = t.findText("Design anything.").?;
+    t.click(r.x + r.w - 1, r.y + r.h / 2); // at the end
+    t.typeText(" Now");
+    t.setMods(.{ .shift = true });
+    t.key(.enter);
+    t.setMods(.{});
+    t.typeText("go");
+    t.key(.enter); // Return alone submits and adds nothing
+    t.frame();
+    try testing.expectEqualStrings("Design anything. Now\ngo", h.doc.find(title).?.text);
+    t.click(450, 300); // the keyboard leaves: one step
+    t.settle(0.2);
+    try testing.expectEqual(@as(usize, 1), h.doc.undo_stack.items.len);
+}
+
+test "a layer row's eye and lock hide and lock it, each one undo step" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.init(&t, &h);
+    defer Host.deinit(&t, &h);
+    const moon = h.id("Moon");
+    try testing.expect(findIcon(&t, "eye.slash") == null); // only on hover
+
+    try t.hoverText("Moon");
+    clickAt(&t, findIcon(&t, "eye.slash") orelse return error.TestNoToggle);
+    try testing.expect(!h.doc.find(moon).?.visible);
+    clickAt(&t, findIcon(&t, "lock.open") orelse return error.TestNoToggle);
+    try testing.expect(h.doc.find(moon).?.locked);
+    t.moveTo(450, 300);
+    t.settle(0.2);
+    // Hidden and locked rows keep showing both, so they can be undone.
+    try testing.expect(findIcon(&t, "lock.fill") != null and findIcon(&t, "eye.slash") != null);
+    try testing.expectEqual(@as(usize, 2), h.doc.undo_stack.items.len);
+    _ = try h.doc.undo();
+    try testing.expect(!h.doc.find(moon).?.locked and !h.doc.find(moon).?.visible);
+}
+
+test "a search that matches nothing says so, and Escape clears it" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.init(&t, &h);
+    defer Host.deinit(&t, &h);
+    try t.clickText("Search layers");
+    t.typeText("zzz");
+    t.settle(0.2);
+    try testing.expect(t.hasText("No matching layers"));
+    try testing.expect(!t.hasText("Moon"));
+    t.key(.escape);
+    t.settle(0.2);
+    try testing.expect(t.hasText("Moon"));
+    try testing.expect(!t.hasText("No matching layers"));
+}
