@@ -34,9 +34,9 @@ Opening `index.html` straight from disk doesn't work, because browsers load WebA
 
 ## Design files
 
-Designs are `.kannwas` files: plain UTF-8 text that diffs and merges well in Git. The first line names the version.
+Designs are `.kannwas` files: plain UTF-8 text that diffs and merges well in Git. The first line is `kannwas 2`, the format version.
 
-Version 2, modeled on the [Elyx format](https://elyx.design/docs/get-started/the-elyx-format), keeps the structure of a design. It has named token groups for colors, numbers and strings, and layers nested in frames. Any top-level layer is a component: an instance names it after `:` and lists only what differs, including overrides of its children's properties. `examples/components.kannwas` shows all of it:
+The format, modeled on the [Elyx format](https://elyx.design/docs/get-started/the-elyx-format), keeps the structure of a design. It has named token groups for colors, numbers and strings, and layers nested in frames. Any top-level layer is a component: an instance names it after `:` and lists only what differs, including overrides of its children's properties. `examples/components.kannwas` shows all of it, and `examples/poster.kannwas` is the example the editor starts with:
 
 ```text
 colors = tokens {ink: #1F1B16, coral: #FF6B4A, accent: coral}
@@ -55,9 +55,9 @@ cancel = frame : button {
 }
 ```
 
-The editor still works on a flat list of layers, so saving merges your edits back into that structure. A field you change is written where it belongs: on the instance when you edit an instance, or on the component, which every instance that doesn't override the field follows on reopen. Fields you don't touch keep their token references. A deleted layer that instances still need is kept hidden instead of removed. A deleted frame passes its children up, and a deleted instance turns its remaining parts into plain layers. New layers go at the top level.
+The editor still works on a flat list of layers, so saving merges your edits back into that structure. A field you change is written where it belongs: on the instance when you edit an instance, or on the component, which every instance that doesn't override the field follows on reopen. Fields you don't touch keep their token references. A deleted layer that instances still need is kept hidden instead of removed. A deleted frame passes its children up, and a deleted instance turns its remaining parts into plain layers. New layers go inside their frame, or at the top level.
 
-The editor refuses any file it couldn't save without losing something, and names the line and the reason. That includes unknown or circular references, values of the wrong type, and Elyx constructs it can't keep yet, such as `import`, `@variants` or `padding`. Version 1 files, with one shape per line, still open, and save as version 1. New designs are saved as version 1 for now.
+The editor refuses any file it couldn't save without losing something, and names the line and the reason. That includes unknown or circular references, values of the wrong type, and Elyx constructs it can't keep yet, such as `import`, `@variants` or `padding`. It also refuses a file whose first line names another format version, and keeps the open design. New, blank and example designs save in the same format.
 
 ## Editing designs in Zed
 
