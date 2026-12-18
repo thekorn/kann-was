@@ -170,7 +170,7 @@ pub const Document = struct {
     // ---- selection (not recorded in undo) --------------------------------
 
     pub fn isSelected(d: *const Document, id: Id) bool {
-        return std.mem.indexOfScalar(Id, d.selection.items, id) != null;
+        return std.mem.findScalar(Id, d.selection.items, id) != null;
     }
 
     /// Replaces the selection with `id`.
@@ -184,7 +184,7 @@ pub const Document = struct {
     }
 
     pub fn toggleSelected(d: *Document, id: Id) Allocator.Error!void {
-        if (std.mem.indexOfScalar(Id, d.selection.items, id)) |i| {
+        if (std.mem.findScalar(Id, d.selection.items, id)) |i| {
             _ = d.selection.orderedRemove(i);
         } else try d.selection.append(d.gpa, id);
     }
@@ -354,7 +354,7 @@ pub const Document = struct {
             .ellipse => "Ellipse",
             .text => "Text",
         };
-        return std.fmt.bufPrint(buf, "{s} {d}", .{ label, id }) catch label;
+        return std.mem.print(buf, "{s} {d}", .{ label, id }) catch label;
     }
 
     /// Records an undo step and returns the shape for direct field writes,
@@ -389,7 +389,7 @@ pub const Document = struct {
         const i = d.indexOf(id) orelse return error.UnknownShape;
         try d.record();
         d.shapes.orderedRemove(i).deinit(d.gpa);
-        if (std.mem.indexOfScalar(Id, d.selection.items, id)) |j| _ = d.selection.orderedRemove(j);
+        if (std.mem.findScalar(Id, d.selection.items, id)) |j| _ = d.selection.orderedRemove(j);
     }
 
     /// Removes every selected shape as one undo step.
