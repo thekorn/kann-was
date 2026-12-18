@@ -6,8 +6,9 @@
 //! renderer gets back. `screen = doc * zoom + pan`.
 //!
 //! Undo: every gesture (draw, move, resize, nudge, delete, text placement)
-//! takes one `doc.checkpoint()` right before its first change, so it undoes
-//! in one step. Gestures that change nothing take none.
+//! is one undo step. Drags open `doc.beginEdit()` right before their first
+//! change and close it on release; gestures that change nothing record
+//! nothing.
 const std = @import("std");
 const document = @import("document.zig");
 
@@ -120,7 +121,7 @@ pub const Canvas = struct {
     pointer: Vec2 = .{ .x = -1e6, .y = -1e6 },
     space: bool = false,
     gesture: Gesture = .none,
-    /// The current gesture already took its undo checkpoint.
+    /// The current gesture already opened its undo step (`doc.beginEdit`).
     changed: bool = false,
 
     // Transforms ----------------------------------------------------------
@@ -200,11 +201,7 @@ pub const Canvas = struct {
             .rect => c.gesture = .{ .draw = .{ .kind = .rect, .start = p } },
             .ellipse => c.gesture = .{ .draw = .{ .kind = .ellipse, .start = p } },
             .text => {
-                try c.checkpoint(doc);
-                const id = try doc.addShape(.text, p.x, p.y, text_size.x, text_size.y);
-                doc.clearSelection();
-                try doc.select(id);
-                c.edit_text = id;
+                c.edit_text = try doc.addShape(.text, p.x, p.y, text_size.x, text_size.y);
                 c.tool = .select;
             },
             .select => {
@@ -212,10 +209,9 @@ pub const Canvas = struct {
                     c.gesture = .{ .resize = .{ .handle = h, .start = p, .box = selectionBounds(doc).? } };
                 } else if (c.shapeAt(doc, pos)) |id| {
                     if (mods.shift) {
-                        try doc.toggleSelect(id);
+                        try doc.toggleSelected(id);
                         if (!doc.isSelected(id)) return;
                     } else if (!doc.isSelected(id)) {
-                        doc.clearSelection();
                         try doc.select(id);
                     }
                     c.gesture = .{ .move = .{ .start = p } };
@@ -243,7 +239,7 @@ pub const Canvas = struct {
                 }
                 const delta = want.sub(g.applied);
                 if (delta.x == 0 and delta.y == 0) return;
-                try c.checkpoint(doc);
+                try c.beginChange(doc);
                 moveSelection(doc, delta);
                 g.applied = want;
             },
@@ -251,23 +247,21 @@ pub const Canvas = struct {
                 const target = resizeBox(g.box, g.handle, p.sub(g.start), mods.shift);
                 const current = selectionBounds(doc) orelse return;
                 if (std.meta.eql(target, current)) return;
-                try c.checkpoint(doc);
+                try c.beginChange(doc);
                 mapSelection(doc, current, target);
             },
             .marquee => |g| {
                 const box = c.rectToDoc(Rect.fromPoints(g.start, pos));
                 if (!g.additive) doc.clearSelection();
                 for (doc.shapes.items) |s| {
-                    if (box.intersects(shapeRect(s))) try doc.select(s.id);
+                    if (grabbable(s) and box.intersects(shapeRect(s))) try doc.addToSelection(s.id);
                 }
             },
             .draw => |*g| {
                 if (g.id == null) {
                     if (!c.beyondThreshold(g.start, p)) return;
-                    try c.checkpoint(doc);
+                    try c.beginChange(doc);
                     g.id = try doc.addShape(g.kind, g.start.x, g.start.y, 0, 0);
-                    doc.clearSelection();
-                    try doc.select(g.id.?);
                 }
                 var end = p;
                 if (mods.shift) {
@@ -285,16 +279,14 @@ pub const Canvas = struct {
             .draw => |g| {
                 if (g.id == null) {
                     // A click places a default-sized shape centered on it.
-                    try c.checkpoint(doc);
                     const half = click_size / 2;
-                    const id = try doc.addShape(g.kind, g.start.x - half, g.start.y - half, click_size, click_size);
-                    doc.clearSelection();
-                    try doc.select(id);
+                    _ = try doc.addShape(g.kind, g.start.x - half, g.start.y - half, click_size, click_size);
                 }
                 c.tool = .select;
             },
             else => {},
         }
+        if (c.changed) doc.endEdit();
         c.gesture = .none;
         c.changed = false;
     }
@@ -308,7 +300,7 @@ pub const Canvas = struct {
     /// Abandons the current gesture (Esc, or NanoUI's `pointer_cancelled`),
     /// restoring the document to how it was before the gesture.
     pub fn cancel(c: *Canvas, doc: *Document) void {
-        if (c.changed) doc.revertToCheckpoint();
+        if (c.changed) _ = doc.revertToCheckpoint();
         if (c.gesture == .draw) c.tool = .select;
         c.gesture = .none;
         c.changed = false;
@@ -319,15 +311,15 @@ pub const Canvas = struct {
     /// Moves the selection by (dx, dy) document units, as one undo step.
     pub fn nudge(c: *Canvas, doc: *Document, dx: f32, dy: f32) !void {
         if (c.gesture != .none or selectionBounds(doc) == null) return;
-        try doc.checkpoint();
+        try doc.beginEdit();
+        defer doc.endEdit();
         moveSelection(doc, .{ .x = dx, .y = dy });
     }
 
     /// Deletes the selected shapes, as one undo step.
     pub fn deleteSelection(c: *Canvas, doc: *Document) !void {
         if (c.gesture != .none or selectionBounds(doc) == null) return;
-        try doc.checkpoint();
-        doc.deleteSelected();
+        try doc.deleteSelection();
     }
 
     /// Updates the space key state, which turns left drags into panning.
@@ -377,7 +369,7 @@ pub const Canvas = struct {
         while (i > 0) {
             i -= 1;
             const s = doc.shapes.items[i];
-            if (hits(s.kind, shapeRect(s), p, slop)) return s.id;
+            if (grabbable(s) and hits(s.kind, shapeRect(s), p, slop)) return s.id;
         }
         return null;
     }
@@ -399,14 +391,19 @@ pub const Canvas = struct {
         return @abs(d.x) > drag_threshold or @abs(d.y) > drag_threshold;
     }
 
-    fn checkpoint(c: *Canvas, doc: *Document) !void {
+    fn beginChange(c: *Canvas, doc: *Document) !void {
         if (c.changed) return;
-        try doc.checkpoint();
+        try doc.beginEdit();
         c.changed = true;
     }
 };
 
 // Geometry helpers ---------------------------------------------------------
+
+/// Hidden and locked shapes cannot be hit or marquee-selected.
+fn grabbable(s: document.Shape) bool {
+    return s.visible and !s.locked;
+}
 
 fn shapeRect(s: anytype) Rect {
     return .{ .x = s.x, .y = s.y, .w = s.w, .h = s.h };
@@ -598,7 +595,7 @@ test "dragging the rect tool backwards draws a normalized rect as one undo step"
     try expectRect(.{ .x = 20, .y = 10, .w = 30, .h = 30 }, s);
     try testing.expect(doc.isSelected(s.id));
     try testing.expectEqual(Tool.select, c.tool);
-    doc.undo();
+    _ = try doc.undo();
     try testing.expectEqual(@as(usize, 0), doc.shapes.items.len);
 }
 
@@ -642,7 +639,7 @@ test "text tool places text, opens it for editing and undoes in one step" {
     c.doubleClick(&doc, .{ .x = 60, .y = 70 });
     try testing.expectEqual(@as(?Id, s.id), c.edit_text);
 
-    doc.undo();
+    _ = try doc.undo();
     try testing.expectEqual(@as(usize, 0), doc.shapes.items.len);
 }
 
@@ -663,9 +660,9 @@ test "moving the selection: one undo step, only selected shapes, shift locks an 
     try c.pointerUp(&doc, .{ .x = 100, .y = 120 }, .{ .shift = true });
     try expectRect(.{ .x = 30, .y = 50, .w = 50, .h = 50 }, doc.find(a).?.*);
 
-    doc.undo();
+    _ = try doc.undo();
     try expectRect(.{ .x = 30, .y = 15, .w = 50, .h = 50 }, doc.find(a).?.*);
-    doc.undo();
+    _ = try doc.undo();
     try expectRect(.{ .x = 0, .y = 0, .w = 50, .h = 50 }, doc.find(a).?.*);
 }
 
@@ -679,7 +676,7 @@ test "clicks that change nothing leave no undo step" {
     try drag(&c, &doc, .{ .x = 300, .y = 300 }, .{ .x = 250, .y = 250 }, .{}); // empty marquee
     try c.pointerDown(&doc, .{}, .middle, .{});
     try c.pointerUp(&doc, .{ .x = 9, .y = 9 }, .{}); // pan
-    doc.undo(); // undoes the drawing, so nothing else took a checkpoint
+    _ = try doc.undo(); // undoes the drawing, so nothing else took a checkpoint
     try testing.expectEqual(@as(usize, 0), doc.shapes.items.len);
 }
 
@@ -692,6 +689,13 @@ test "the topmost shape wins, and ellipse corners fall through" {
     try testing.expectEqual(@as(?Id, ellipse), c.shapeAt(&doc, .{ .x = 50, .y = 50 }));
     try testing.expectEqual(@as(?Id, below), c.shapeAt(&doc, .{ .x = 8, .y = 8 }));
     try testing.expectEqual(@as(?Id, null), c.shapeAt(&doc, .{ .x = 150, .y = 50 }));
+
+    // Locked and hidden shapes are skipped, so the shape below is hit.
+    doc.find(ellipse).?.locked = true;
+    try testing.expectEqual(@as(?Id, below), c.shapeAt(&doc, .{ .x = 50, .y = 50 }));
+    doc.find(ellipse).?.locked = false;
+    doc.find(ellipse).?.visible = false;
+    try testing.expectEqual(@as(?Id, below), c.shapeAt(&doc, .{ .x = 50, .y = 50 }));
 }
 
 test "shift-click toggles selection and marquee selects intersecting shapes" {
@@ -729,7 +733,7 @@ test "resizing from handles: anchors, clamping, aspect lock, groups" {
     // West handle dragged far past the east edge stops at min_size.
     try drag(&c, &doc, .{ .x = 100, .y = 130 }, .{ .x = 400, .y = 0 }, .{});
     try expectRect(.{ .x = 239, .y = 100, .w = 1, .h = 60 }, doc.find(a).?.*);
-    doc.undo();
+    _ = try doc.undo();
     try expectRect(.{ .x = 100, .y = 100, .w = 140, .h = 60 }, doc.find(a).?.*);
 
     // Shift on the north-west corner keeps 140:60 and anchors the south-east corner.
@@ -737,9 +741,9 @@ test "resizing from handles: anchors, clamping, aspect lock, groups" {
     try expectRect(.{ .x = 30, .y = 70, .w = 210, .h = 90 }, doc.find(a).?.*);
 
     // A group scales as one box.
-    doc.undo();
+    _ = try doc.undo();
     const b = try doc.addShape(.rect, 300, 100, 100, 60);
-    try doc.select(b); // selection box is now (100,100)..(400,160)
+    try doc.addToSelection(a); // b is selected already; the box is now (100,100)..(400,160)
     try drag(&c, &doc, .{ .x = 400, .y = 160 }, .{ .x = 700, .y = 160 }, .{});
     try expectRect(.{ .x = 100, .y = 100, .w = 280, .h = 60 }, doc.find(a).?.*);
     try expectRect(.{ .x = 500, .y = 100, .w = 200, .h = 60 }, doc.find(b).?.*);
@@ -769,6 +773,7 @@ test "middle drag and space drag pan without touching the document" {
     var doc = Document.init(testing.allocator);
     defer doc.deinit();
     const a = try doc.addShape(.rect, 0, 0, 50, 50);
+    doc.clearSelection();
     var c = Canvas{};
     try c.pointerDown(&doc, .{ .x = 10, .y = 10 }, .middle, .{});
     try c.pointerMove(&doc, .{ .x = 40, .y = 25 }, .{});
@@ -819,6 +824,7 @@ test "nudge and delete are single undo steps; zoom to fit frames everything" {
     defer doc.deinit();
     const a = try doc.addShape(.rect, 0, 0, 100, 100);
     _ = try doc.addShape(.ellipse, 300, 100, 100, 100);
+    doc.clearSelection();
     var c = Canvas{};
     try c.nudge(&doc, 1, 0); // nothing selected: no-op
     try doc.select(a);
@@ -826,9 +832,9 @@ test "nudge and delete are single undo steps; zoom to fit frames everything" {
     try expectRect(.{ .x = 10, .y = -1, .w = 100, .h = 100 }, doc.find(a).?.*);
     try c.deleteSelection(&doc);
     try testing.expectEqual(@as(usize, 1), doc.shapes.items.len);
-    doc.undo();
+    _ = try doc.undo();
     try testing.expectEqual(@as(usize, 2), doc.shapes.items.len);
-    doc.undo();
+    _ = try doc.undo();
     try expectRect(.{ .x = 0, .y = 0, .w = 100, .h = 100 }, doc.find(a).?.*);
 
     // Bounds (0,0)..(400,200) in an 880x440 viewport with 40 px margins: zoom 2 capped to 1, centered.
