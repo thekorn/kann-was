@@ -1,6 +1,12 @@
 //! Saves and reopens editable designs as `.kannwas` files.
 //!
-//! The format is UTF-8 text with one record per line, so files diff well and
+//! The first line names the format and its version. Version 2 holds the
+//! authored structure of a design, with tokens, nested layers and components;
+//! see `source.zig`. `open` reads both versions and `save` writes a design
+//! back in the version it came from, so version 1 stays the default for new
+//! designs. `read`, `write`, `loadFile` and `saveFile` handle version 1 only.
+//!
+//! Version 1 is UTF-8 text with one record per line, so files diff well and
 //! stay editable by hand:
 //!
 //!     kannwas 1
@@ -28,6 +34,8 @@ const Color = document.Color;
 const Kind = document.Kind;
 const TextAlign = document.TextAlign;
 const Id = document.Id;
+const source = @import("source.zig");
+pub const Source = source.Source;
 
 pub const extension = ".kannwas";
 pub const magic = "kannwas";
@@ -46,11 +54,7 @@ pub const ParseError = error{
 };
 
 /// Where reading failed, for messages such as "line 12 is malformed".
-pub const Diagnostics = struct {
-    /// 1-based line number of the failing line, or 0 when the failure is not
-    /// tied to one line, such as running out of memory.
-    line: usize = 0,
-};
+pub const Diagnostics = source.Diagnostics;
 
 /// One `key=value` field of a record line. String values are unescaped.
 const Field = struct {
@@ -177,8 +181,15 @@ fn parseFloat(s: []const u8) ParseError!f32 {
     return v;
 }
 
-/// Checks the `kannwas <version>` header and returns the remaining text.
+/// Checks a version 1 header and returns the remaining text.
 fn parseHeader(bytes: []const u8) ParseError![]const u8 {
+    const h = try header(bytes);
+    if (h.version > format_version) return error.UnsupportedVersion;
+    return h.rest;
+}
+
+/// Checks the `kannwas <version>` header for any version this build reads.
+fn header(bytes: []const u8) ParseError!struct { version: u32, rest: []const u8 } {
     const nl = std.mem.findScalar(u8, bytes, '\n') orelse bytes.len;
     const line = std.mem.trimEnd(u8, bytes[0..nl], "\r");
     var it = std.mem.splitScalar(u8, line, ' ');
@@ -187,8 +198,8 @@ fn parseHeader(bytes: []const u8) ParseError![]const u8 {
     if (it.next() != null) return error.BadMagic;
     const version = std.fmt.parseInt(u32, v, 10) catch return error.BadMagic;
     if (version == 0) return error.BadMagic;
-    if (version > format_version) return error.UnsupportedVersion;
-    return bytes[@min(nl + 1, bytes.len)..];
+    if (version > source.version) return error.UnsupportedVersion;
+    return .{ .version = version, .rest = bytes[@min(nl + 1, bytes.len)..] };
 }
 
 fn writeString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
@@ -274,7 +285,7 @@ pub const ReadError = ParseError || Allocator.Error;
 pub fn read(gpa: Allocator, bytes: []const u8, diag: ?*Diagnostics) ReadError!Document {
     var line_no: usize = 1;
     return readLines(gpa, bytes, &line_no) catch |err| {
-        if (diag) |d| d.line = if (err == error.OutOfMemory) 0 else line_no;
+        if (diag) |d| d.* = .{ .line = if (err == error.OutOfMemory) 0 else line_no };
         return err;
     };
 }
@@ -391,6 +402,91 @@ pub fn loadFile(io: Io, gpa: Allocator, path: []const u8, diag: ?*Diagnostics) L
     const bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_file_bytes));
     defer gpa.free(bytes);
     return read(gpa, bytes, diag);
+}
+
+pub const OpenError = ReadError || source.Error;
+
+/// A design opened by `open`: the editable document and, for version 2
+/// files, the source it came from, which `save` needs to write it back.
+pub const Opened = struct {
+    doc: Document,
+    source: ?*Source,
+
+    pub fn deinit(o: *Opened) void {
+        o.doc.deinit();
+        if (o.source) |s| s.destroy();
+        o.* = undefined;
+    }
+};
+
+/// Reads a design of any supported version. On failure `diag` names the
+/// line and, for references, the name, such as "colors.ivory".
+pub fn open(gpa: Allocator, bytes: []const u8, diag: ?*Diagnostics) OpenError!Opened {
+    if (diag) |d| d.* = .{};
+    const h = header(bytes) catch |err| {
+        if (diag) |d| d.line = 1;
+        return err;
+    };
+    if (h.version == 1) return .{ .doc = try read(gpa, bytes, diag), .source = null };
+    const doc, const src = source.read(gpa, h.rest, 2, diag) catch |err| {
+        if (diag) |d| if (err == error.OutOfMemory) {
+            d.* = .{};
+        };
+        return err;
+    };
+    return .{ .doc = doc, .source = src };
+}
+
+/// Writes `doc` as version 1 when `src` is null, else merges it into `src`
+/// and writes version 2, keeping the tokens, nesting and instances the
+/// user did not change. Call it again after undo or redo; it compares
+/// against the last load or save, not against history.
+pub fn save(doc: *const Document, src: ?*Source, w: *Io.Writer) (Allocator.Error || Io.Writer.Error)!void {
+    if (src) |s| return source.write(s, doc, w);
+    return write(doc, w);
+}
+
+/// Says in plain words why `open` or `openFile` failed, without the line:
+/// "refers to unknown colors.ivory". Shared by the desktop and web editors.
+pub fn printReason(w: *Io.Writer, err: anyerror, diag: *const Diagnostics) Io.Writer.Error!void {
+    const what = diag.subject();
+    switch (err) {
+        error.BadMagic => try w.writeAll("not a kann-was design"),
+        error.UnsupportedVersion => try w.writeAll("made by a newer kann-was"),
+        error.Malformed => try w.writeAll("damaged"),
+        error.Unsupported => if (what.len > 0)
+            try w.print("uses {s}, which this version can't keep", .{what})
+        else
+            try w.writeAll("uses something this version can't keep"),
+        error.UnknownReference => try w.print("refers to unknown {s}", .{what}),
+        error.CircularReference => try w.print("{s} refers to itself", .{what}),
+        error.TypeMismatch => try w.print("{s} has the wrong kind of value", .{what}),
+        error.OutOfMemory => try w.writeAll("out of memory"),
+        error.FileNotFound => try w.writeAll("not found"),
+        else => try w.writeAll(@errorName(err)),
+    }
+}
+
+pub const OpenFileError = OpenError || Io.Dir.ReadFileAllocError;
+
+/// Reads the design at `path`. See `open`.
+pub fn openFile(io: Io, gpa: Allocator, path: []const u8, diag: ?*Diagnostics) OpenFileError!Opened {
+    if (diag) |d| d.* = .{};
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_file_bytes));
+    defer gpa.free(bytes);
+    return open(gpa, bytes, diag);
+}
+
+/// Saves like `saveFile`, in the version `save` picks.
+pub fn saveToFile(io: Io, gpa: Allocator, doc: *const Document, src: ?*Source, path: []const u8) SaveError!void {
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    save(doc, src, &out.writer) catch return error.OutOfMemory;
+
+    var af = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, out.written());
+    try af.replace(io);
 }
 
 const testing = std.testing;
@@ -655,4 +751,38 @@ test "saveFile and loadFile round trip and replace the old file" {
     try tmp.dir.writeFile(io, .{ .sub_path = "poster" ++ extension, .data = "kannwas 1\ndocument width=1 height=1 background=none\nrect\n" });
     try testing.expectError(error.Malformed, loadFile(io, testing.allocator, path, &diag));
     try testing.expectEqual(@as(usize, 3), diag.line);
+}
+
+test "open reads both versions and save writes each back in its own" {
+    var v1doc = try Document.example(testing.allocator);
+    defer v1doc.deinit();
+    const v1 = try saveToString(&v1doc);
+    defer testing.allocator.free(v1);
+    var a = try open(testing.allocator, v1, null);
+    defer a.deinit();
+    try testing.expect(a.source == null);
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try save(&a.doc, a.source, &out.writer);
+    try testing.expectEqualStrings(v1, out.written());
+
+    const v2 = "kannwas 2\n\nc = tokens {\n  ink: #111111\n}\n\nt = text {left: 1, top: 2, width: 3, height: 4, fill: c.ink}\n";
+    // The version 1 reader refuses version 2, so nothing flattens it.
+    try testing.expectError(error.UnsupportedVersion, read(testing.allocator, v2, null));
+    var b = try open(testing.allocator, v2, null);
+    defer b.deinit();
+    try testing.expect(b.source != null);
+    try testing.expectEqual(Color.hex(0x111111), b.doc.shapes.items[0].fill.?);
+    out.clearRetainingCapacity();
+    try save(&b.doc, b.source, &out.writer);
+    try testing.expectEqualStrings(v2, out.written());
+
+    var diag: Diagnostics = .{};
+    try testing.expectError(error.UnsupportedVersion, open(testing.allocator, "kannwas 3\n", &diag));
+    try testing.expectEqual(@as(usize, 1), diag.line);
+    try testing.expectError(error.UnknownReference, open(testing.allocator, "kannwas 2\n\nt = text {fill: c.ink}\n", &diag));
+    try testing.expectEqual(@as(usize, 3), diag.line);
+    try testing.expectEqualStrings("c.ink", diag.subject());
+    try testing.expectError(error.Malformed, open(testing.allocator, "kannwas 1\ndocument\n", &diag));
+    try testing.expectEqual(@as(usize, 2), diag.line);
 }

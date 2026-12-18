@@ -1,0 +1,1855 @@
+//! Version 2 of the `.kannwas` format: the authored source of a design, with
+//! named tokens, nested layers and reusable components.
+//!
+//!     kannwas 2
+//!
+//!     colors = tokens {
+//!       ink: #1F1B16,
+//!       coral: #FF6B4A,
+//!       accent: coral
+//!     }
+//!
+//!     artboard {width: 1280, height: 800, background: #F5F1EA}
+//!
+//!     // A component is any top-level layer; instances name it after `:`.
+//!     export button = frame {
+//!       left: 160, top: 460, width: 220, height: 64,
+//!       fill: colors.ink,
+//!       corner-radius: 32
+//!
+//!       label = text {top: 20, width: 220, height: 24, contents: "Start", align: .center}
+//!     }
+//!
+//!     ok = frame : button {
+//!       left: 420,
+//!       label {contents: "OK"}
+//!     }
+//!
+//! A layer is `name = frame|ellipse|text { ... }`. Its body holds properties
+//! (`key: value`, commas optional) and, for frames, child layers, which are
+//! drawn above their parent in the order written and placed relative to it.
+//! `name = frame : base { ... }` is an instance of the top-level layer `base`:
+//! it shows a copy of `base` and its children, and its body only lists what
+//! differs: its own properties, and `child { ... }` blocks that override
+//! properties of the copied children. Token groups hold colors, numbers and
+//! strings that properties reference as `group.token`; a token may alias
+//! another token. `//` comments are kept with the item they precede.
+//!
+//! `Source` keeps this structure beside the flat `Document` the editor edits.
+//! `write` merges the document back into it, so a save keeps the references
+//! the user did not change: tokens, nesting and instances.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const document = @import("document.zig");
+const Document = document.Document;
+const Shape = document.Shape;
+const Color = document.Color;
+const Kind = document.Kind;
+const TextAlign = document.TextAlign;
+const Id = document.Id;
+
+pub const version: u32 = 2;
+
+pub const Error = error{
+    /// The text does not follow the grammar, or names a layer twice.
+    Malformed,
+    /// Valid Elyx-style syntax this version cannot keep, such as `import`,
+    /// `@variants` or a property it does not know.
+    Unsupported,
+    /// A token, base component or overridden child that does not exist.
+    UnknownReference,
+    /// Tokens or components that refer to themselves.
+    CircularReference,
+    /// A value of the wrong type, such as a number token used as a color.
+    TypeMismatch,
+};
+
+/// Where and why reading failed.
+pub const Diagnostics = struct {
+    /// 1-based line number of the failing line, or 0 when the failure is not
+    /// tied to one line, such as running out of memory.
+    line: usize = 0,
+    subject_buf: [64]u8 = undefined,
+    subject_len: usize = 0,
+
+    /// The name the error is about, such as "colors.ivory", or "".
+    pub fn subject(d: *const Diagnostics) []const u8 {
+        return d.subject_buf[0..d.subject_len];
+    }
+
+    fn set(d: *Diagnostics, line: usize, what: []const u8) void {
+        d.line = line;
+        d.subject_len = @min(what.len, d.subject_buf.len);
+        @memcpy(d.subject_buf[0..d.subject_len], what[0..d.subject_len]);
+    }
+};
+
+/// Layers one file may expand to, so a small file cannot exhaust memory
+/// through nested instances.
+const max_layers = 100_000;
+const max_depth = 64;
+
+// ---- syntax tree -------------------------------------------------------
+
+const Key = enum {
+    name,
+    left,
+    top,
+    width,
+    height,
+    fill,
+    stroke,
+    stroke_width,
+    opacity,
+    corner_radius,
+    contents,
+    font_size,
+    @"align",
+    visible,
+    locked,
+    background,
+
+    const Type = enum { number, color, string, text_align, boolean };
+
+    fn text(k: Key) []const u8 {
+        return switch (k) {
+            .stroke_width => "stroke-width",
+            .corner_radius => "corner-radius",
+            .font_size => "font-size",
+            else => @tagName(k),
+        };
+    }
+
+    fn parse(s: []const u8) ?Key {
+        inline for (comptime std.enums.values(Key)) |k| {
+            if (std.mem.eql(u8, s, k.text())) return k;
+        }
+        return null;
+    }
+
+    fn valueType(k: Key) Type {
+        return switch (k) {
+            .name, .contents => .string,
+            .fill, .stroke, .background => .color,
+            .@"align" => .text_align,
+            .visible, .locked => .boolean,
+            else => .number,
+        };
+    }
+
+    /// Whether a layer of `kind` may set this key; null is the artboard.
+    fn allowed(k: Key, kind: ?Kind) bool {
+        const layer = kind orelse return k == .width or k == .height or k == .background;
+        return switch (k) {
+            .background => false,
+            .corner_radius => layer == .rect,
+            .contents, .font_size, .@"align" => layer == .text,
+            else => true,
+        };
+    }
+
+    /// The fields a layer of `kind` has, in the order they are written.
+    fn fields(kind: Kind) []const Key {
+        return switch (kind) {
+            .rect => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .corner_radius, .visible, .locked },
+            .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
+            .text => &.{ .name, .left, .top, .width, .height, .contents, .font_size, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
+        };
+    }
+};
+
+const Ref = struct {
+    /// Empty inside a token group: an alias to a token of the same group.
+    group: []const u8,
+    name: []const u8,
+};
+
+const Value = union(enum) {
+    number: f32,
+    /// null is `none`.
+    color: ?Color,
+    string: []const u8,
+    text_align: TextAlign,
+    boolean: bool,
+    ref: Ref,
+
+    fn valueType(v: Value) ?Key.Type {
+        return switch (v) {
+            .number => .number,
+            .color => .color,
+            .string => .string,
+            .text_align => .text_align,
+            .boolean => .boolean,
+            .ref => null,
+        };
+    }
+
+    fn equals(a: Value, b: Value, key: Key) bool {
+        return switch (a) {
+            .number => |x| switch (key) {
+                // Positions are differences of sums, so allow rounding.
+                .left, .top => @abs(x - b.number) < 1e-3,
+                else => x == b.number,
+            },
+            .color => |x| std.meta.eql(x, b.color),
+            .string => |x| std.mem.eql(u8, x, b.string),
+            .text_align => |x| x == b.text_align,
+            .boolean => |x| x == b.boolean,
+            .ref => unreachable,
+        };
+    }
+};
+
+const Prop = struct {
+    key: Key,
+    value: Value,
+    comments: []const []const u8 = &.{},
+    line: usize = 0,
+};
+
+const Node = struct {
+    /// The identifier other layers and overrides use.
+    name: []const u8,
+    /// null for an override block (`label { ... }`) and the artboard.
+    kind: ?Kind = null,
+    /// The top-level layer this one is an instance of.
+    base: ?[]const u8 = null,
+    exported: bool = false,
+    top_level: bool = false,
+    props: std.ArrayList(Prop) = .empty,
+    /// Child layers of a frame, or override blocks of an instance.
+    children: std.ArrayList(*Node) = .empty,
+    comments: []const []const u8 = &.{},
+    /// Comments before the closing brace.
+    trailing: []const []const u8 = &.{},
+    line: usize = 0,
+    /// The layer this node draws; every node in a layer tree has one.
+    entry: ?*Entry = null,
+
+    fn prop(n: *Node, key: Key) ?*Prop {
+        for (n.props.items) |*p| if (p.key == key) return p;
+        return null;
+    }
+
+    fn child(n: *Node, name: []const u8) ?*Node {
+        for (n.children.items) |c| if (std.mem.eql(u8, c.name, name)) return c;
+        return null;
+    }
+};
+
+const TokenEntry = struct {
+    name: []const u8,
+    value: Value,
+    comments: []const []const u8 = &.{},
+    line: usize = 0,
+    state: enum { unresolved, resolving, resolved } = .unresolved,
+    resolved: Value = undefined,
+};
+
+const Group = struct {
+    name: []const u8,
+    exported: bool = false,
+    entries: std.ArrayList(TokenEntry) = .empty,
+    comments: []const []const u8 = &.{},
+    trailing: []const []const u8 = &.{},
+    line: usize = 0,
+
+    fn find(g: *Group, name: []const u8) ?*TokenEntry {
+        for (g.entries.items) |*e| if (std.mem.eql(u8, e.name, name)) return e;
+        return null;
+    }
+};
+
+const Item = union(enum) {
+    artboard: *Node,
+    group: *Group,
+    layer: *Node,
+};
+
+/// One drawn layer: a document shape and the nodes that describe it.
+const Entry = struct {
+    /// The node that receives this layer's edits.
+    head: *Node,
+    /// `head` first, then every node it inherits from, most specific first:
+    /// overrides from enclosing instances, the declaration, then its bases.
+    chain: []*Node,
+    kind: Kind,
+    children: []*Entry = &.{},
+    top: *Node,
+    id: Id = 0,
+    /// Field values as of the last load or save, to tell which fields the
+    /// user changed since then.
+    base: Shape = undefined,
+};
+
+/// The authored structure of a version 2 file. It is kept beside the
+/// `Document` it was loaded into and passed back to `write`.
+pub const Source = struct {
+    arena_state: std.heap.ArenaAllocator,
+    items: std.ArrayList(Item) = .empty,
+    /// Comments at the end of the file.
+    trailing: []const []const u8 = &.{},
+    entries: std.AutoHashMapUnmanaged(Id, *Entry) = .empty,
+
+    /// An empty source, to save a document as version 2 for the first time.
+    pub fn create(gpa: Allocator) Allocator.Error!*Source {
+        const s = try gpa.create(Source);
+        s.* = .{ .arena_state = .init(gpa) };
+        return s;
+    }
+
+    pub fn destroy(s: *Source) void {
+        const gpa = s.arena_state.child_allocator;
+        s.arena_state.deinit();
+        gpa.destroy(s);
+    }
+
+    fn arena(s: *Source) Allocator {
+        return s.arena_state.allocator();
+    }
+
+    fn findTop(s: *Source, name: []const u8) ?Item {
+        for (s.items.items) |it| switch (it) {
+            .artboard => {},
+            .group => |g| if (std.mem.eql(u8, g.name, name)) return it,
+            .layer => |n| if (std.mem.eql(u8, n.name, name)) return it,
+        };
+        return null;
+    }
+
+    fn artboard(s: *Source) ?*Node {
+        for (s.items.items) |it| if (it == .artboard) return it.artboard;
+        return null;
+    }
+};
+
+// ---- parsing -----------------------------------------------------------
+
+const Tag = enum { ident, number, string, color, enum_literal, l_brace, r_brace, l_bracket, colon, comma, equals, at, eof };
+
+const Token = struct {
+    tag: Tag,
+    text: []const u8,
+    line: usize,
+};
+
+const Parser = struct {
+    a: Allocator,
+    src: []const u8,
+    pos: usize = 0,
+    line: usize,
+    diag: ?*Diagnostics,
+    pending: std.ArrayList([]const u8) = .empty,
+    peeked: ?Token = null,
+
+    fn fail(p: *Parser, err: Error, line: usize, what: []const u8) Error {
+        if (p.diag) |d| d.set(line, what);
+        return err;
+    }
+
+    /// The comments read since the last call, for the item that follows.
+    fn takeComments(p: *Parser) Allocator.Error![]const []const u8 {
+        defer p.pending = .empty;
+        return p.pending.toOwnedSlice(p.a);
+    }
+
+    fn peek(p: *Parser) (Error || Allocator.Error)!Token {
+        if (p.peeked == null) p.peeked = try p.lex();
+        return p.peeked.?;
+    }
+
+    fn next(p: *Parser) (Error || Allocator.Error)!Token {
+        const t = try p.peek();
+        p.peeked = null;
+        return t;
+    }
+
+    fn expect(p: *Parser, tag: Tag) (Error || Allocator.Error)!Token {
+        const t = try p.next();
+        if (t.tag != tag) return p.fail(error.Malformed, t.line, t.text);
+        return t;
+    }
+
+    fn lex(p: *Parser) (Error || Allocator.Error)!Token {
+        const s = p.src;
+        while (p.pos < s.len) {
+            const c = s[p.pos];
+            if (c == '\n') {
+                p.line += 1;
+                p.pos += 1;
+            } else if (c == ' ' or c == '\t' or c == '\r') {
+                p.pos += 1;
+            } else if (c == '/' and p.pos + 1 < s.len and s[p.pos + 1] == '/') {
+                const start = p.pos + 2;
+                const end = std.mem.findScalarPos(u8, s, start, '\n') orelse s.len;
+                const comment = std.mem.trim(u8, s[start..end], " \t\r");
+                if (!std.unicode.utf8ValidateSlice(comment)) return p.fail(error.Malformed, p.line, "");
+                try p.pending.append(p.a, comment);
+                p.pos = end;
+            } else break;
+        }
+        const start = p.pos;
+        const line = p.line;
+        if (start >= s.len) return .{ .tag = .eof, .text = "", .line = line };
+        const c = s[start];
+        p.pos += 1;
+        const tag: Tag = switch (c) {
+            '{' => .l_brace,
+            '}' => .r_brace,
+            '[', '(' => .l_bracket,
+            ':' => .colon,
+            ',' => .comma,
+            '=' => .equals,
+            '@' => .at,
+            '"' => blk: {
+                while (true) {
+                    if (p.pos >= s.len or s[p.pos] == '\n') return p.fail(error.Malformed, line, "unterminated string");
+                    const d = s[p.pos];
+                    p.pos += 1;
+                    if (d == '"') break;
+                    if (d == '\\') p.pos += 1;
+                }
+                break :blk .string;
+            },
+            '#' => blk: {
+                while (p.pos < s.len and std.ascii.isAlphanumeric(s[p.pos])) p.pos += 1;
+                break :blk .color;
+            },
+            '.' => blk: {
+                while (p.pos < s.len and isIdentChar(s[p.pos])) p.pos += 1;
+                break :blk .enum_literal;
+            },
+            else => blk: {
+                if (c == '-' or std.ascii.isDigit(c)) {
+                    while (p.pos < s.len and (std.ascii.isAlphanumeric(s[p.pos]) or s[p.pos] == '.' or
+                        ((s[p.pos] == '-' or s[p.pos] == '+') and (s[p.pos - 1] == 'e' or s[p.pos - 1] == 'E')))) p.pos += 1;
+                    break :blk .number;
+                }
+                if (std.ascii.isAlphabetic(c) or c == '_') {
+                    while (p.pos < s.len and (isIdentChar(s[p.pos]) or s[p.pos] == '.')) p.pos += 1;
+                    break :blk .ident;
+                }
+                return p.fail(error.Malformed, line, s[start..@min(start + 1, s.len)]);
+            },
+        };
+        return .{ .tag = tag, .text = s[start..p.pos], .line = line };
+    }
+
+    fn parseFile(p: *Parser, src: *Source) (Error || Allocator.Error)!void {
+        while (true) {
+            var t = try p.next();
+            if (t.tag == .eof) break;
+            if (t.tag == .at) return p.fail(error.Unsupported, t.line, (try p.peek()).text);
+            if (t.tag != .ident) return p.fail(error.Malformed, t.line, t.text);
+            const comments = try p.takeComments();
+            if (std.mem.eql(u8, t.text, "import")) return p.fail(error.Unsupported, t.line, "import");
+            if (std.mem.eql(u8, t.text, "artboard") and (try p.peek()).tag == .l_brace) {
+                if (src.artboard() != null) return p.fail(error.Malformed, t.line, "artboard");
+                _ = try p.next();
+                const n = try p.a.create(Node);
+                n.* = .{ .name = "artboard", .comments = comments, .line = t.line };
+                try p.parseBody(n, .artboard, 0);
+                try src.items.append(p.a, .{ .artboard = n });
+                continue;
+            }
+            var exported = false;
+            if (std.mem.eql(u8, t.text, "export")) {
+                exported = true;
+                t = try p.expect(.ident);
+            }
+            const name = try p.identifier(t);
+            if (src.findTop(name) != null) return p.fail(error.Malformed, t.line, name);
+            _ = try p.expect(.equals);
+            const kind_token = try p.expect(.ident);
+            if (std.mem.eql(u8, kind_token.text, "tokens")) {
+                _ = try p.expect(.l_brace);
+                const g = try p.a.create(Group);
+                g.* = .{ .name = name, .exported = exported, .comments = comments, .line = t.line };
+                try p.parseTokens(g);
+                try src.items.append(p.a, .{ .group = g });
+            } else {
+                const n = try p.parseLayer(name, kind_token, comments, t.line, 0);
+                n.exported = exported;
+                n.top_level = true;
+                try src.items.append(p.a, .{ .layer = n });
+            }
+        }
+        src.trailing = try p.takeComments();
+    }
+
+    fn identifier(p: *Parser, t: Token) Error![]const u8 {
+        if (t.tag != .ident or std.mem.findScalar(u8, t.text, '.') != null) return p.fail(error.Malformed, t.line, t.text);
+        return t.text;
+    }
+
+    /// Parses `kind [: base] { body }` after `name =`.
+    fn parseLayer(p: *Parser, name: []const u8, kind_token: Token, comments: []const []const u8, line: usize, depth: usize) (Error || Allocator.Error)!*Node {
+        const kind = parseKind(kind_token.text) orelse return p.fail(error.Unsupported, kind_token.line, kind_token.text);
+        const n = try p.a.create(Node);
+        n.* = .{ .name = name, .kind = kind, .comments = comments, .line = line };
+        var t = try p.next();
+        if (t.tag == .colon) {
+            n.base = try p.identifier(try p.next());
+            t = try p.next();
+        }
+        if (t.tag != .l_brace) return p.fail(error.Malformed, t.line, t.text);
+        try p.parseBody(n, if (n.base == null) .layer else .instance, depth);
+        return n;
+    }
+
+    /// What a body may contain besides properties: child layers in a
+    /// plain frame, override blocks in an instance or override.
+    const Body = enum { artboard, layer, instance, override };
+
+    fn parseBody(p: *Parser, n: *Node, body: Body, depth: usize) (Error || Allocator.Error)!void {
+        if (depth > max_depth) return p.fail(error.Unsupported, n.line, "nesting too deep");
+        while (true) {
+            const t = try p.next();
+            switch (t.tag) {
+                .r_brace => break,
+                .comma => continue,
+                .at => return p.fail(error.Unsupported, t.line, (try p.peek()).text),
+                .ident => {},
+                else => return p.fail(error.Malformed, t.line, t.text),
+            }
+            const comments = try p.takeComments();
+            const after = try p.next();
+            switch (after.tag) {
+                .colon => {
+                    const key = Key.parse(t.text) orelse return p.fail(error.Unsupported, t.line, t.text);
+                    if (n.prop(key) != null) return p.fail(error.Malformed, t.line, t.text);
+                    const value = try p.parseValue(t.line, false);
+                    if (value.valueType()) |vt| if (vt != key.valueType()) return p.fail(error.TypeMismatch, t.line, t.text);
+                    try n.props.append(p.a, .{ .key = key, .value = value, .comments = comments, .line = t.line });
+                },
+                .equals => {
+                    const name = try p.identifier(t);
+                    // Instances list what differs; they cannot add layers yet.
+                    if (body == .instance or body == .override) return p.fail(error.Unsupported, t.line, name);
+                    if (body != .layer or n.kind.? != .rect) return p.fail(error.Malformed, t.line, name);
+                    if (n.child(name) != null) return p.fail(error.Malformed, t.line, name);
+                    try n.children.append(p.a, try p.parseLayer(name, try p.expect(.ident), comments, t.line, depth + 1));
+                },
+                .l_brace => {
+                    const name = try p.identifier(t);
+                    // Overrides only make sense inside an instance.
+                    if (body == .artboard or body == .layer) return p.fail(error.UnknownReference, t.line, name);
+                    if (n.child(name) != null) return p.fail(error.Malformed, t.line, name);
+                    const o = try p.a.create(Node);
+                    o.* = .{ .name = name, .comments = comments, .line = t.line };
+                    try p.parseBody(o, .override, depth + 1);
+                    try n.children.append(p.a, o);
+                },
+                else => return p.fail(error.Malformed, after.line, after.text),
+            }
+        }
+        n.trailing = try p.takeComments();
+    }
+
+    fn parseTokens(p: *Parser, g: *Group) (Error || Allocator.Error)!void {
+        while (true) {
+            const t = try p.next();
+            switch (t.tag) {
+                .r_brace => break,
+                .comma => continue,
+                .ident => {},
+                else => return p.fail(error.Malformed, t.line, t.text),
+            }
+            const name = try p.identifier(t);
+            if (g.find(name) != null) return p.fail(error.Malformed, t.line, name);
+            const comments = try p.takeComments();
+            _ = try p.expect(.colon);
+            const value = try p.parseValue(t.line, true);
+            switch (value) {
+                .number, .color, .string, .ref => {},
+                else => return p.fail(error.TypeMismatch, t.line, name),
+            }
+            try g.entries.append(p.a, .{ .name = name, .value = value, .comments = comments, .line = t.line });
+        }
+        g.trailing = try p.takeComments();
+    }
+
+    fn parseValue(p: *Parser, line: usize, in_tokens: bool) (Error || Allocator.Error)!Value {
+        const t = try p.next();
+        switch (t.tag) {
+            .number => {
+                const digits = if (std.mem.endsWith(u8, t.text, "px")) t.text[0 .. t.text.len - 2] else t.text;
+                const v = std.fmt.parseFloat(f32, digits) catch return p.fail(error.Malformed, t.line, t.text);
+                if (!std.math.isFinite(v)) return p.fail(error.Malformed, t.line, t.text);
+                return .{ .number = v };
+            },
+            .string => return .{ .string = try p.unescape(t) },
+            .color => return .{ .color = parseColor(t.text) orelse return p.fail(error.Malformed, t.line, t.text) },
+            .enum_literal => {
+                const v = std.meta.stringToEnum(TextAlign, t.text[1..]) orelse return p.fail(error.Unsupported, t.line, t.text);
+                return .{ .text_align = v };
+            },
+            .ident => {
+                if (std.mem.eql(u8, t.text, "none")) return .{ .color = null };
+                if (std.mem.eql(u8, t.text, "true")) return .{ .boolean = true };
+                if (std.mem.eql(u8, t.text, "false")) return .{ .boolean = false };
+                var it = std.mem.splitScalar(u8, t.text, '.');
+                const first = it.first();
+                const second = it.next();
+                if (it.next() != null) return p.fail(error.Unsupported, t.line, t.text);
+                if (second) |s| {
+                    if (first.len == 0 or s.len == 0) return p.fail(error.Malformed, t.line, t.text);
+                    return .{ .ref = .{ .group = first, .name = s } };
+                }
+                if (!in_tokens) return p.fail(error.UnknownReference, t.line, t.text);
+                return .{ .ref = .{ .group = "", .name = first } };
+            },
+            // Structured values such as `border: {...}` or `point(0, 4)`.
+            .l_brace, .l_bracket => return p.fail(error.Unsupported, t.line, t.text),
+            else => return p.fail(error.Malformed, if (t.tag == .eof) line else t.line, t.text),
+        }
+    }
+
+    fn unescape(p: *Parser, t: Token) (Error || Allocator.Error)![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 1;
+        while (i < t.text.len - 1) : (i += 1) {
+            const c = t.text[i];
+            if (c != '\\') {
+                try out.append(p.a, c);
+                continue;
+            }
+            i += 1;
+            try out.append(p.a, switch (t.text[i]) {
+                '\\' => '\\',
+                '"' => '"',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                else => return p.fail(error.Malformed, t.line, t.text),
+            });
+        }
+        if (!std.unicode.utf8ValidateSlice(out.items)) return p.fail(error.Malformed, t.line, "");
+        return out.items;
+    }
+};
+
+fn isIdentChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+fn parseKind(s: []const u8) ?Kind {
+    if (std.mem.eql(u8, s, "frame")) return .rect;
+    if (std.mem.eql(u8, s, "ellipse")) return .ellipse;
+    if (std.mem.eql(u8, s, "text")) return .text;
+    return null;
+}
+
+fn kindText(k: Kind) []const u8 {
+    return switch (k) {
+        .rect => "frame",
+        .ellipse => "ellipse",
+        .text => "text",
+    };
+}
+
+/// `#RGB`, `#RRGGBB` or `#RRGGBBAA`.
+fn parseColor(s: []const u8) ?Color {
+    if (s.len < 1 or s[0] != '#') return null;
+    const h = s[1..];
+    const v = std.fmt.parseInt(u32, h, 16) catch return null;
+    return switch (h.len) {
+        3 => .{ .r = @as(u8, @truncate(v >> 8 & 0xF)) * 17, .g = @as(u8, @truncate(v >> 4 & 0xF)) * 17, .b = @as(u8, @truncate(v & 0xF)) * 17 },
+        6 => Color.hex(@truncate(v)),
+        8 => .{ .r = @truncate(v >> 24), .g = @truncate(v >> 16), .b = @truncate(v >> 8), .a = @truncate(v) },
+        else => null,
+    };
+}
+
+// ---- resolving ---------------------------------------------------------
+
+const Resolver = struct {
+    src: *Source,
+    a: Allocator,
+    diag: ?*Diagnostics,
+    layers: usize = 0,
+
+    fn fail(r: *Resolver, err: Error, line: usize, what: []const u8) Error {
+        if (r.diag) |d| d.set(line, what);
+        return err;
+    }
+
+    fn token(r: *Resolver, group_name: []const u8, ref: Ref, line: usize) Error!Value {
+        const g_name = if (ref.group.len == 0) group_name else ref.group;
+        const g = if (r.src.findTop(g_name)) |it| switch (it) {
+            .group => |g| g,
+            else => null,
+        } else null;
+        const e = (if (g) |gg| gg.find(ref.name) else null) orelse {
+            var buf: [64]u8 = undefined;
+            const full = std.mem.print(&buf, "{s}.{s}", .{ g_name, ref.name }) catch ref.name;
+            return r.fail(error.UnknownReference, line, full);
+        };
+        switch (e.state) {
+            .resolved => return e.resolved,
+            .resolving => return r.fail(error.CircularReference, e.line, e.name),
+            .unresolved => {},
+        }
+        e.state = .resolving;
+        e.resolved = switch (e.value) {
+            .ref => |inner| try r.token(g.?.name, inner, e.line),
+            else => e.value,
+        };
+        e.state = .resolved;
+        return e.resolved;
+    }
+
+    fn layer(r: *Resolver, name: []const u8, line: usize) Error!*Node {
+        if (r.src.findTop(name)) |it| if (it == .layer) return it.layer;
+        return r.fail(error.UnknownReference, line, name);
+    }
+
+    /// The node and its bases, most specific first.
+    fn chainOf(r: *Resolver, n: *Node, out: *std.ArrayList(*Node)) (Error || Allocator.Error)!void {
+        var cur = n;
+        while (true) {
+            for (out.items) |seen| if (seen == cur) return r.fail(error.CircularReference, n.line, cur.name);
+            try out.append(r.a, cur);
+            const base_name = cur.base orelse break;
+            const base = try r.layer(base_name, cur.line);
+            if (base.kind != cur.kind) return r.fail(error.TypeMismatch, cur.line, base_name);
+            cur = base;
+        }
+    }
+
+    /// Orders top-level layers so every base comes before its instances.
+    fn order(r: *Resolver, out: *std.ArrayList(*Node)) (Error || Allocator.Error)!void {
+        var state: std.AutoHashMapUnmanaged(*Node, bool) = .empty;
+        for (r.src.items.items) |it| if (it == .layer) try r.visit(it.layer, &state, out);
+    }
+
+    fn visit(r: *Resolver, top: *Node, state: *std.AutoHashMapUnmanaged(*Node, bool), out: *std.ArrayList(*Node)) (Error || Allocator.Error)!void {
+        if (state.get(top)) |done| {
+            if (done) return;
+            return r.fail(error.CircularReference, top.line, top.name);
+        }
+        try state.put(r.a, top, false);
+        try r.visitBases(top, state, out);
+        try state.put(r.a, top, true);
+        try out.append(r.a, top);
+    }
+
+    fn visitBases(r: *Resolver, n: *Node, state: *std.AutoHashMapUnmanaged(*Node, bool), out: *std.ArrayList(*Node)) (Error || Allocator.Error)!void {
+        if (n.base) |b| try r.visit(try r.layer(b, n.line), state, out);
+        for (n.children.items) |c| try r.visitBases(c, state, out);
+    }
+
+    /// Builds the drawn layer for `chain` under `head`, creating empty
+    /// override nodes for copied children so each has a node for its edits.
+    fn expand(r: *Resolver, chain: []*Node, top: *Node) (Error || Allocator.Error)!*Entry {
+        r.layers += 1;
+        if (r.layers > max_layers) return r.fail(error.Unsupported, top.line, "too many layers");
+        const head = chain[0];
+        var kind: ?Kind = null;
+        for (chain) |n| if (n.kind) |k| {
+            kind = k;
+            break;
+        };
+        for (head.props.items) |p| {
+            if (!p.key.allowed(kind.?)) return r.fail(error.Unsupported, p.line, p.key.text());
+            if (p.value == .ref) {
+                const v = try r.token("", p.value.ref, p.line);
+                if (v.valueType().? != p.key.valueType()) return r.fail(error.TypeMismatch, p.line, p.key.text());
+            }
+        }
+
+        // Children: the deepest base's declarations first, then each more
+        // specific node's overrides in front of the chain they override.
+        const Child = struct { name: []const u8, chain: std.ArrayList(*Node) };
+        var kids: std.ArrayList(Child) = .empty;
+        var i = chain.len;
+        while (i > 0) {
+            i -= 1;
+            for (chain[i].children.items) |c| {
+                if (c.kind != null) {
+                    var sub: std.ArrayList(*Node) = .empty;
+                    try r.chainOf(c, &sub);
+                    try kids.append(r.a, .{ .name = c.name, .chain = sub });
+                    continue;
+                }
+                for (kids.items) |*k| if (std.mem.eql(u8, k.name, c.name)) {
+                    try k.chain.insert(r.a, 0, c);
+                    break;
+                } else return r.fail(error.UnknownReference, c.line, c.name);
+            }
+        }
+        for (kids.items) |*k| if (head.child(k.name) != k.chain.items[0]) {
+            const o = try r.a.create(Node);
+            o.* = .{ .name = k.name };
+            try head.children.append(r.a, o);
+            try k.chain.insert(r.a, 0, o);
+        };
+
+        const e = try r.a.create(Entry);
+        e.* = .{ .head = head, .chain = chain, .kind = kind.?, .top = top };
+        head.entry = e;
+        const children = try r.a.alloc(*Entry, kids.items.len);
+        for (kids.items, children) |*k, *c| c.* = try r.expand(k.chain.items, top);
+        e.children = children;
+        return e;
+    }
+};
+
+fn evalValue(src: *Source, v: Value) Value {
+    if (v != .ref) return v;
+    const g = src.findTop(v.ref.group).?.group;
+    return g.find(v.ref.name).?.resolved;
+}
+
+/// The value `chain` gives `key`, or null when no node sets it. A layer's
+/// name and position belong to it and do not pass from a component to its
+/// instances.
+fn lookup(src: *Source, chain: []const *Node, key: Key) ?Value {
+    for (chain) |n| {
+        if (n.prop(key)) |p| return evalValue(src, p.value);
+        if (n.kind != null and isLocal(key)) return if (key == .name) .{ .string = n.name } else null;
+    }
+    return null;
+}
+
+fn isLocal(key: Key) bool {
+    return key == .name or key == .left or key == .top;
+}
+
+fn defaultValue(key: Key) Value {
+    const s: Shape = .{ .id = 0, .kind = .rect, .name = "", .x = 0, .y = 0, .w = 0, .h = 0 };
+    return switch (key) {
+        .left, .top, .width, .height => .{ .number = 0 },
+        .fill => .{ .color = s.fill },
+        .stroke => .{ .color = s.stroke },
+        .stroke_width => .{ .number = s.stroke_width },
+        .opacity => .{ .number = s.opacity },
+        .corner_radius => .{ .number = s.corner_radius },
+        .contents => .{ .string = s.text },
+        .font_size => .{ .number = s.font_size },
+        .@"align" => .{ .text_align = s.text_align },
+        .visible => .{ .boolean = s.visible },
+        .locked => .{ .boolean = s.locked },
+        .name, .background => unreachable,
+    };
+}
+
+fn resolved(src: *Source, chain: []const *Node, key: Key) Value {
+    return lookup(src, chain, key) orelse defaultValue(key);
+}
+
+/// A shape's value for `key`, with positions relative to `px`, `py`.
+fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
+    return switch (key) {
+        .name => .{ .string = s.name },
+        .left => .{ .number = s.x - px },
+        .top => .{ .number = s.y - py },
+        .width => .{ .number = s.w },
+        .height => .{ .number = s.h },
+        .fill => .{ .color = s.fill },
+        .stroke => .{ .color = s.stroke },
+        .stroke_width => .{ .number = s.stroke_width },
+        .opacity => .{ .number = s.opacity },
+        .corner_radius => .{ .number = s.corner_radius },
+        .contents => .{ .string = s.text },
+        .font_size => .{ .number = s.font_size },
+        .@"align" => .{ .text_align = s.text_align },
+        .visible => .{ .boolean = s.visible },
+        .locked => .{ .boolean = s.locked },
+        .background => unreachable,
+    };
+}
+
+fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
+    const c = e.chain;
+    return .{
+        .id = 0,
+        .kind = e.kind,
+        .name = resolved(src, c, .name).string,
+        .x = px + resolved(src, c, .left).number,
+        .y = py + resolved(src, c, .top).number,
+        .w = resolved(src, c, .width).number,
+        .h = resolved(src, c, .height).number,
+        .fill = resolved(src, c, .fill).color,
+        .stroke = resolved(src, c, .stroke).color,
+        .stroke_width = resolved(src, c, .stroke_width).number,
+        .opacity = resolved(src, c, .opacity).number,
+        .corner_radius = if (e.kind == .rect) resolved(src, c, .corner_radius).number else 0,
+        .text = if (e.kind == .text) resolved(src, c, .contents).string else "",
+        .font_size = if (e.kind == .text) resolved(src, c, .font_size).number else 16,
+        .text_align = if (e.kind == .text) resolved(src, c, .@"align").text_align else .left,
+        .visible = resolved(src, c, .visible).boolean,
+        .locked = resolved(src, c, .locked).boolean,
+    };
+}
+
+fn checkShape(r: *Resolver, e: *Entry, s: Shape) Error!void {
+    const line = e.head.line;
+    if (s.w < 0 or s.h < 0 or s.stroke_width < 0 or s.corner_radius < 0 or s.opacity < 0 or s.opacity > 1 or s.font_size <= 0)
+        return r.fail(error.Malformed, line, e.head.name);
+}
+
+fn addShapes(r: *Resolver, doc: *Document, e: *Entry, px: f32, py: f32) (Error || Allocator.Error)!void {
+    const s = shapeOf(r.src, e, px, py);
+    try checkShape(r, e, s);
+    e.id = try doc.insert(s);
+    e.base = try cloneShape(r.a, s);
+    e.base.id = e.id;
+    try r.src.entries.put(r.a, e.id, e);
+    for (e.children) |c| try addShapes(r, doc, c, s.x, s.y);
+}
+
+fn cloneShape(a: Allocator, s: Shape) Allocator.Error!Shape {
+    var c = s;
+    c.name = try a.dupe(u8, s.name);
+    c.text = try a.dupe(u8, s.text);
+    return c;
+}
+
+/// Reads the version 2 text after the header line into a new document and
+/// the source it came from. `first_line` is the line number of `text[0]`.
+pub fn read(gpa: Allocator, text: []const u8, first_line: usize, diag: ?*Diagnostics) (Error || Allocator.Error)!struct { Document, *Source } {
+    const src = try Source.create(gpa);
+    errdefer src.destroy();
+    const a = src.arena();
+
+    var p: Parser = .{ .a = a, .src = text, .line = first_line, .diag = diag };
+    try p.parseFile(src);
+
+    var r: Resolver = .{ .src = src, .a = a, .diag = diag };
+    for (src.items.items) |it| switch (it) {
+        .group => |g| for (g.entries.items) |e| {
+            _ = try r.token(g.name, .{ .group = g.name, .name = e.name }, e.line);
+        },
+        .artboard => |n| for (n.props.items) |pr| {
+            if (!pr.key.allowed(null)) return r.fail(error.Unsupported, pr.line, pr.key.text());
+            if (pr.value == .ref) {
+                const v = try r.token("", pr.value.ref, pr.line);
+                if (v.valueType().? != pr.key.valueType()) return r.fail(error.TypeMismatch, pr.line, pr.key.text());
+            }
+        },
+        .layer => {},
+    };
+
+    var order: std.ArrayList(*Node) = .empty;
+    try r.order(&order);
+    for (order.items) |top| {
+        var chain: std.ArrayList(*Node) = .empty;
+        try r.chainOf(top, &chain);
+        _ = try r.expand(chain.items, top);
+    }
+
+    var doc: Document = .init(gpa);
+    errdefer doc.deinit();
+    try doc.beginEdit();
+    if (src.artboard()) |n| {
+        if (n.prop(.width)) |pr| doc.width = evalValue(src, pr.value).number;
+        if (n.prop(.height)) |pr| doc.height = evalValue(src, pr.value).number;
+        if (n.prop(.background)) |pr| doc.background = evalValue(src, pr.value).color;
+        if (doc.width <= 0 or doc.height <= 0) return r.fail(error.Malformed, n.line, "artboard");
+    }
+    for (src.items.items) |it| if (it == .layer) try addShapes(&r, &doc, it.layer.entry.?, 0, 0);
+    doc.clearHistory();
+    doc.revision = 0;
+    return .{ doc, src };
+}
+
+// ---- writing -----------------------------------------------------------
+
+/// A node as it is written this time: a layer's children can move up when
+/// their parent was deleted, and copies can turn into plain layers.
+const Out = struct {
+    node: *Node,
+    children: std.ArrayList(*Out) = .empty,
+    /// Paint position in the document, to order siblings.
+    key: ?usize,
+    /// Moved here from elsewhere, so it yields its name on a clash.
+    moved: bool = false,
+};
+
+const Merge = struct {
+    src: *Source,
+    doc: *const Document,
+    /// Output-only nodes; the source keeps nothing from here.
+    tmp: Allocator,
+    /// Top-level layers instances still build on.
+    needed: std.AutoHashMapUnmanaged(*Node, void) = .empty,
+
+    fn shape(m: *Merge, e: *Entry) ?Shape {
+        const i = m.doc.indexOf(e.id) orelse return null;
+        return m.doc.shapes.items[i];
+    }
+
+    fn index(m: *Merge, e: *Entry) ?usize {
+        return m.doc.indexOf(e.id);
+    }
+
+    fn persist(m: *Merge, v: Value) Allocator.Error!Value {
+        return switch (v) {
+            .string => |s| .{ .string = try m.src.arena().dupe(u8, s) },
+            else => v,
+        };
+    }
+
+    /// The value `e` would have for `key` if its head did not set it.
+    fn inherited(m: *Merge, e: *Entry, key: Key) Value {
+        if (e.head.kind != null and isLocal(key)) return if (key == .name) .{ .string = e.head.name } else defaultValue(key);
+        return resolved(m.src, e.chain[1..], key);
+    }
+
+    /// Makes `e` resolve `key` to `want`, keeping a token reference or an
+    /// inherited value that already gives it.
+    fn apply(m: *Merge, e: *Entry, key: Key, want: Value) Allocator.Error!void {
+        if (e.head.prop(key)) |p| {
+            if (!evalValue(m.src, p.value).equals(want, key)) p.value = try m.persist(want);
+        } else if (!m.inherited(e, key).equals(want, key)) {
+            try e.head.props.append(m.src.arena(), .{ .key = key, .value = try m.persist(want) });
+        }
+    }
+
+    /// Writes the fields the user changed since the last load or save.
+    fn sync(m: *Merge, e: *Entry, s: Shape, px: f32, py: f32, parent_moved: bool) Allocator.Error!void {
+        for (Key.fields(e.kind)) |key| {
+            const changed = switch (key) {
+                // Visibility is per layer: a hidden component does not
+                // hide the instances the user sees.
+                .visible => true,
+                .left => parent_moved or s.x != e.base.x,
+                .top => parent_moved or s.y != e.base.y,
+                else => !shapeValue(s, key, 0, 0).equals(shapeValue(e.base, key, 0, 0), key),
+            };
+            if (changed) try m.apply(e, key, shapeValue(s, key, px, py));
+        }
+        const a = m.src.arena();
+        const old = e.base;
+        e.base = s;
+        e.base.name = if (std.mem.eql(u8, old.name, s.name)) old.name else try a.dupe(u8, s.name);
+        e.base.text = if (std.mem.eql(u8, old.text, s.text)) old.text else try a.dupe(u8, s.text);
+    }
+
+    fn markNeeded(m: *Merge, e: *Entry, keep: bool) Allocator.Error!bool {
+        var changed = false;
+        if (e.head.kind != null and (keep or m.shape(e) != null)) if (e.head.base) |b| {
+            const base = m.src.findTop(b).?.layer;
+            if (!m.needed.contains(base)) {
+                try m.needed.put(m.tmp, base, {});
+                changed = true;
+            }
+        };
+        for (e.children) |c| changed = try m.markNeeded(c, keep) or changed;
+        return changed;
+    }
+
+    /// Adds `e` to `out`. A deleted layer that something still builds on,
+    /// or a deleted part of an instance, stays but hidden; any other deleted
+    /// layer goes, and its children move up to `out`.
+    fn emit(m: *Merge, e: *Entry, px: f32, py: f32, parent_moved: bool, keep: bool, out: *std.ArrayList(*Out)) Allocator.Error!void {
+        const o = try m.tmp.create(Out);
+        o.* = .{ .node = e.head, .key = m.index(e) };
+        var x: f32 = undefined;
+        var y: f32 = undefined;
+        if (m.shape(e)) |s| {
+            x = s.x;
+            y = s.y;
+        } else if (keep or e.head.kind == null) {
+            x = px + resolved(m.src, e.chain, .left).number;
+            y = py + resolved(m.src, e.chain, .top).number;
+        } else {
+            // Children are now placed relative to a new parent.
+            e.base.x = std.math.nan(f32);
+            e.base.y = std.math.nan(f32);
+            const start = out.items.len;
+            for (e.children) |c| {
+                if (e.head.base != null) try m.materialize(c, px, py, out) else try m.emit(c, px, py, true, keep, out);
+            }
+            for (out.items[start..]) |h| h.moved = true;
+            return;
+        }
+        // Children keep their place on the artboard when this layer moved.
+        const moved = parent_moved or x != e.base.x or y != e.base.y;
+        if (m.shape(e)) |s| {
+            try m.sync(e, s, px, py, parent_moved);
+        } else {
+            try m.apply(e, .visible, .{ .boolean = false });
+            e.base.visible = false;
+            e.base.x = x;
+            e.base.y = y;
+        }
+        for (e.children) |c| try m.emit(c, x, y, moved, keep, &o.children);
+        try out.append(m.tmp, o);
+    }
+
+    /// Adds a plain layer that looks like `e`, for a copied part whose
+    /// instance was deleted. Token references stay where they still apply.
+    fn materialize(m: *Merge, e: *Entry, px: f32, py: f32, out: *std.ArrayList(*Out)) Allocator.Error!void {
+        const s = m.shape(e) orelse {
+            for (e.children) |c| try m.materialize(c, px, py, out);
+            return;
+        };
+        const n = try m.tmp.create(Node);
+        n.* = .{ .name = e.head.name, .kind = e.kind };
+        for (Key.fields(e.kind)) |key| {
+            const want = shapeValue(s, key, px, py);
+            var value = want;
+            for (e.chain) |c| {
+                if (c.prop(key)) |p| {
+                    if (p.value == .ref and evalValue(m.src, p.value).equals(want, key)) value = p.value;
+                    break;
+                }
+                if (c.kind != null and isLocal(key)) break;
+            }
+            const skip = switch (key) {
+                .name => std.mem.eql(u8, want.string, n.name),
+                .left, .top, .width, .height => false,
+                else => value != .ref and want.equals(defaultValue(key), key),
+            };
+            if (!skip) try n.props.append(m.tmp, .{ .key = key, .value = value });
+        }
+        const o = try m.tmp.create(Out);
+        o.* = .{ .node = n, .key = m.index(e), .moved = true };
+        for (e.children) |c| try m.materialize(c, s.x, s.y, &o.children);
+        try out.append(m.tmp, o);
+    }
+
+    /// Adds a top-level layer for a shape the source does not know yet.
+    fn addTop(m: *Merge, s: Shape) Allocator.Error!void {
+        const a = m.src.arena();
+        const n = try a.create(Node);
+        n.* = .{ .name = try m.uniqueTopName(s.name), .kind = s.kind, .top_level = true };
+        const chain = try a.alloc(*Node, 1);
+        chain[0] = n;
+        const e = try a.create(Entry);
+        e.* = .{ .head = n, .chain = chain, .kind = s.kind, .top = n, .id = s.id, .base = s };
+        n.entry = e;
+        for (Key.fields(s.kind)) |key| {
+            const v = shapeValue(s, key, 0, 0);
+            const skip = switch (key) {
+                .name => std.mem.eql(u8, v.string, n.name),
+                .left, .top, .width, .height => false,
+                else => v.equals(defaultValue(key), key),
+            };
+            if (!skip) try n.props.append(a, .{ .key = key, .value = try m.persist(v) });
+        }
+        e.base.name = try a.dupe(u8, s.name);
+        e.base.text = try a.dupe(u8, s.text);
+        try m.src.items.append(a, .{ .layer = n });
+        try m.src.entries.put(a, s.id, e);
+    }
+
+    /// An identifier made from a layer name: "Button label" is
+    /// "button-label", made unique among top-level names.
+    fn uniqueTopName(m: *Merge, name: []const u8) Allocator.Error![]const u8 {
+        var buf: [48]u8 = undefined;
+        var len: usize = 0;
+        for (name) |c| {
+            if (len == buf.len) break;
+            if (std.ascii.isAlphanumeric(c)) {
+                buf[len] = std.ascii.toLower(c);
+                len += 1;
+            } else if (len > 0 and buf[len - 1] != '-') {
+                buf[len] = '-';
+                len += 1;
+            }
+        }
+        while (len > 0 and buf[len - 1] == '-') len -= 1;
+        const stem = if (len == 0 or std.ascii.isDigit(buf[0])) "layer" else buf[0..len];
+        return m.uniqueName(stem, null);
+    }
+
+    fn taken(m: *Merge, name: []const u8, siblings: ?[]const *Out) bool {
+        if (siblings) |list| {
+            for (list) |o| if (std.mem.eql(u8, o.node.name, name)) return true;
+            return false;
+        }
+        if (std.mem.eql(u8, name, "artboard")) return true;
+        return m.src.findTop(name) != null;
+    }
+
+    fn uniqueName(m: *Merge, stem: []const u8, siblings: ?[]const *Out) Allocator.Error![]const u8 {
+        if (!m.taken(stem, siblings)) return m.src.arena().dupe(u8, stem);
+        var i: usize = 2;
+        while (true) : (i += 1) {
+            const candidate = try m.tmp.print("{s}-{d}", .{ stem, i });
+            if (!m.taken(candidate, siblings)) return m.src.arena().dupe(u8, candidate);
+        }
+    }
+
+    /// Orders siblings by paint order and renames layers that moved into a
+    /// level where their name is taken.
+    fn arrange(m: *Merge, list: *std.ArrayList(*Out), sort: bool, reserved: ?[]const *Out) Allocator.Error!void {
+        var prev: usize = 0;
+        for (list.items) |o| {
+            if (o.key) |k| prev = k else o.key = prev;
+        }
+        if (sort) std.mem.sort(*Out, list.items, {}, struct {
+            fn less(_: void, a: *Out, b: *Out) bool {
+                return a.key.? < b.key.?;
+            }
+        }.less);
+        for (list.items, 0..) |o, i| {
+            if (!o.moved) continue;
+            var clash = false;
+            for (list.items, 0..) |other, j| if (j != i and (!other.moved or j < i) and std.mem.eql(u8, other.node.name, o.node.name)) {
+                clash = true;
+            };
+            if (reserved) |r| for (r) |other| if (other != o and std.mem.eql(u8, other.node.name, o.node.name)) {
+                clash = true;
+            };
+            if (!clash) continue;
+            const copy = try m.tmp.create(Node);
+            copy.* = o.node.*;
+            copy.name = try m.uniqueName(o.node.name, list.items);
+            o.node = copy;
+        }
+        for (list.items) |o| try m.arrange(&o.children, o.node.kind != null and o.node.base == null, null);
+    }
+
+    fn syncArtboard(m: *Merge) Allocator.Error!void {
+        const defaults: Document = .{ .gpa = undefined };
+        const n = m.src.artboard() orelse blk: {
+            if (m.doc.width == defaults.width and m.doc.height == defaults.height and std.meta.eql(m.doc.background, defaults.background)) return;
+            const a = m.src.arena();
+            const n = try a.create(Node);
+            n.* = .{ .name = "artboard" };
+            try m.src.items.insert(a, 0, .{ .artboard = n });
+            break :blk n;
+        };
+        const fields = [_]struct { Key, Value, Value }{
+            .{ .width, .{ .number = m.doc.width }, .{ .number = defaults.width } },
+            .{ .height, .{ .number = m.doc.height }, .{ .number = defaults.height } },
+            .{ .background, .{ .color = m.doc.background }, .{ .color = defaults.background } },
+        };
+        for (fields) |f| {
+            if (n.prop(f[0])) |p| {
+                if (!evalValue(m.src, p.value).equals(f[1], f[0])) p.value = f[1];
+            } else if (!f[1].equals(f[2], f[0])) {
+                try n.props.append(m.src.arena(), .{ .key = f[0], .value = f[1] });
+            }
+        }
+    }
+};
+
+/// Merges `doc` into `src` and writes the result as version 2. Fields the
+/// user changed since the last load or save replace what the source had;
+/// everything else keeps its tokens, nesting and instances. Shapes the
+/// source does not know become top-level layers.
+pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error || Io.Writer.Error)!void {
+    var tmp_state: std.heap.ArenaAllocator = .init(src.arena_state.child_allocator);
+    defer tmp_state.deinit();
+    var m: Merge = .{ .src = src, .doc = doc, .tmp = tmp_state.allocator() };
+
+    for (doc.shapes.items) |s| if (!src.entries.contains(s.id)) try m.addTop(s);
+    try m.syncArtboard();
+
+    while (true) {
+        var changed = false;
+        for (src.items.items) |it| if (it == .layer) {
+            const e = it.layer.entry.?;
+            changed = try m.markNeeded(e, m.needed.contains(it.layer)) or changed;
+        };
+        if (!changed) break;
+    }
+
+    var order: std.ArrayList(*Node) = .empty;
+    var r: Resolver = .{ .src = src, .a = m.tmp, .diag = null };
+    r.order(&order) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => unreachable, // checked when read
+    };
+    var outs: std.AutoHashMapUnmanaged(*Node, std.ArrayList(*Out)) = .empty;
+    for (order.items) |top| {
+        var list: std.ArrayList(*Out) = .empty;
+        try m.emit(top.entry.?, 0, 0, false, m.needed.contains(top), &list);
+        try outs.put(m.tmp, top, list);
+    }
+
+    var layers: std.ArrayList(*Out) = .empty;
+    var slots: usize = 0;
+    for (src.items.items) |it| if (it == .layer) {
+        slots += 1;
+        try layers.appendSlice(m.tmp, outs.get(it.layer).?.items);
+    };
+    try m.arrange(&layers, true, null);
+
+    try w.print("kannwas {d}\n", .{version});
+    var next: usize = 0;
+    var slot: usize = 0;
+    for (src.items.items) |it| {
+        switch (it) {
+            .artboard => |n| {
+                try w.writeByte('\n');
+                try printNode(w, n, null, 0);
+            },
+            .group => |g| {
+                try w.writeByte('\n');
+                try printGroup(w, g);
+            },
+            .layer => {
+                slot += 1;
+                // The last slot takes every layer left, such as moved ones.
+                const end = if (slot == slots) layers.items.len else @min(next + 1, layers.items.len);
+                for (layers.items[next..end]) |o| if (!isEmpty(o)) {
+                    try w.writeByte('\n');
+                    try printNode(w, o.node, o, 0);
+                };
+                next = end;
+            },
+        }
+    }
+    if (src.trailing.len > 0) try w.writeByte('\n');
+    try printComments(w, src.trailing, 0);
+}
+
+fn isEmpty(o: *Out) bool {
+    const n = o.node;
+    if (n.kind != null or n.props.items.len > 0 or n.comments.len > 0 or n.trailing.len > 0) return false;
+    for (o.children.items) |c| if (!isEmpty(c)) return false;
+    return true;
+}
+
+fn printComments(w: *Io.Writer, comments: []const []const u8, indent: usize) Io.Writer.Error!void {
+    for (comments) |c| {
+        try w.splatByteAll(' ', indent);
+        try w.print("//{s}{s}\n", .{ if (c.len > 0) " " else "", c });
+    }
+}
+
+fn printValue(w: *Io.Writer, v: Value) Io.Writer.Error!void {
+    switch (v) {
+        .number => |x| try w.print("{d}", .{x}),
+        .color => |c| if (c) |x| {
+            try w.print("#{X:0>2}{X:0>2}{X:0>2}", .{ x.r, x.g, x.b });
+            if (x.a != 255) try w.print("{X:0>2}", .{x.a});
+        } else try w.writeAll("none"),
+        .string => |s| {
+            try w.writeByte('"');
+            for (s) |c| switch (c) {
+                '\\' => try w.writeAll("\\\\"),
+                '"' => try w.writeAll("\\\""),
+                '\n' => try w.writeAll("\\n"),
+                '\t' => try w.writeAll("\\t"),
+                '\r' => try w.writeAll("\\r"),
+                else => try w.writeByte(c),
+            };
+            try w.writeByte('"');
+        },
+        .text_align => |a| try w.print(".{t}", .{a}),
+        .boolean => |b| try w.print("{}", .{b}),
+        .ref => |r| if (r.group.len > 0) try w.print("{s}.{s}", .{ r.group, r.name }) else try w.writeAll(r.name),
+    }
+}
+
+fn printGroup(w: *Io.Writer, g: *Group) Io.Writer.Error!void {
+    try printComments(w, g.comments, 0);
+    try w.print("{s}{s} = tokens {{\n", .{ if (g.exported) "export " else "", g.name });
+    for (g.entries.items, 0..) |e, i| {
+        try printComments(w, e.comments, 2);
+        try w.print("  {s}: ", .{e.name});
+        try printValue(w, e.value);
+        try w.writeAll(if (i + 1 < g.entries.items.len) ",\n" else "\n");
+    }
+    try printComments(w, g.trailing, 2);
+    try w.writeAll("}\n");
+}
+
+/// Writes `n` with the children in `o`, or none for the artboard.
+fn printNode(w: *Io.Writer, n: *Node, o: ?*Out, indent: usize) Io.Writer.Error!void {
+    try printComments(w, n.comments, indent);
+    try w.splatByteAll(' ', indent);
+    var header_buf: [max_line]u8 = undefined;
+    var hw: Io.Writer = .fixed(&header_buf);
+    const header = blk: {
+        if (n.kind) |k| {
+            hw.print("{s}{s} = {s}", .{ if (n.exported and n.top_level) "export " else "", n.name, kindText(k) }) catch break :blk null;
+            if (n.base) |b| hw.print(" : {s}", .{b}) catch break :blk null;
+            hw.writeAll(" {") catch break :blk null;
+        } else hw.print("{s} {{", .{n.name}) catch break :blk null;
+        break :blk hw.buffered();
+    } orelse {
+        // A name too long for one line: write it out and skip the short form.
+        if (n.kind) |k| {
+            try w.print("{s}{s} = {s}", .{ if (n.exported and n.top_level) "export " else "", n.name, kindText(k) });
+            if (n.base) |b| try w.print(" : {s}", .{b});
+            try w.writeAll(" {");
+        } else try w.print("{s} {{", .{n.name});
+        return printBody(w, n, o, indent, "");
+    };
+
+    return printBody(w, n, o, indent, header);
+}
+
+const max_line = 90;
+
+fn printBody(w: *Io.Writer, n: *Node, o: ?*Out, indent: usize, header: []const u8) Io.Writer.Error!void {
+    const children: []const *Out = if (o) |x| x.children.items else &.{};
+    var visible_children: usize = 0;
+    for (children) |c| if (!isEmpty(c)) {
+        visible_children += 1;
+    };
+    var props_have_comments = false;
+    for (n.props.items) |p| if (p.comments.len > 0) {
+        props_have_comments = true;
+    };
+
+    // Short bodies stay on one line: `label {contents: "OK"}`.
+    if (visible_children == 0 and !props_have_comments and n.trailing.len == 0) {
+        var buf: [max_line]u8 = undefined;
+        var line: Io.Writer = .fixed(&buf);
+        const fits = blk: {
+            for (n.props.items, 0..) |p, i| {
+                line.print("{s}{s}: ", .{ if (i > 0) ", " else "", p.key.text() }) catch break :blk false;
+                printValue(&line, p.value) catch break :blk false;
+            }
+            break :blk indent + header.len + line.end + 1 <= max_line;
+        };
+        if (fits) {
+            try w.print("{s}{s}}}\n", .{ header, line.buffered() });
+            return;
+        }
+    }
+
+    try w.print("{s}\n", .{header});
+    for (n.props.items, 0..) |p, i| {
+        try printComments(w, p.comments, indent + 2);
+        try w.splatByteAll(' ', indent + 2);
+        try w.print("{s}: ", .{p.key.text()});
+        try printValue(w, p.value);
+        try w.writeAll(if (i + 1 < n.props.items.len) ",\n" else "\n");
+    }
+    for (children) |c| if (!isEmpty(c)) {
+        // A blank line sets off each child layer; overrides follow directly.
+        if (c.node.kind != null) try w.writeByte('\n');
+        try printNode(w, c.node, c, indent + 2);
+    };
+    try printComments(w, n.trailing, indent + 2);
+    try w.splatByteAll(' ', indent);
+    try w.writeAll("}\n");
+}
+
+// ---- tests -------------------------------------------------------------
+
+const testing = std.testing;
+
+/// Written exactly as `write` formats it, so saving it unchanged must give
+/// the same bytes.
+const sample =
+    \\kannwas 2
+    \\
+    \\colors = tokens {
+    \\  ink: #1F1B16,
+    \\  coral: #FF6B4A,
+    \\  // What layers use.
+    \\  accent: coral
+    \\}
+    \\
+    \\copy = tokens {
+    \\  ok: "OK"
+    \\}
+    \\
+    \\// The component.
+    \\export button = frame {
+    \\  left: 0,
+    \\  top: 500,
+    \\  width: 100,
+    \\  height: 40,
+    \\  fill: colors.ink
+    \\
+    \\  label = text {top: 10, width: 100, height: 20, contents: "Button", fill: #FFFFFF}
+    \\}
+    \\
+    \\card = frame {
+    \\  left: 100,
+    \\  top: 100,
+    \\  width: 400,
+    \\  height: 300,
+    \\  fill: colors.accent
+    \\
+    \\  ok = frame : button {
+    \\    left: 20,
+    \\    top: 200
+    \\    label {contents: copy.ok}
+    \\  }
+    \\
+    \\  cancel = frame : button {
+    \\    left: 140,
+    \\    top: 200
+    \\    label {contents: "Cancel"}
+    \\  }
+    \\}
+    \\
+;
+
+const Loaded = struct {
+    doc: Document,
+    src: *Source,
+
+    fn open(text: []const u8, diag: ?*Diagnostics) !Loaded {
+        const nl = std.mem.findScalar(u8, text, '\n').?;
+        const doc, const src = try read(testing.allocator, text[nl + 1 ..], 2, diag);
+        return .{ .doc = doc, .src = src };
+    }
+
+    fn deinit(l: *Loaded) void {
+        l.doc.deinit();
+        l.src.destroy();
+    }
+
+    /// The caller frees the result.
+    fn save(l: *Loaded) ![]u8 {
+        var out: Io.Writer.Allocating = .init(testing.allocator);
+        errdefer out.deinit();
+        try write(l.src, &l.doc, &out.writer);
+        return out.toOwnedSlice();
+    }
+
+    /// The `nth` shape named `name`, in paint order.
+    fn id(l: *Loaded, name: []const u8, nth: usize) Id {
+        var n = nth;
+        for (l.doc.shapes.items) |s| if (std.mem.eql(u8, s.name, name)) {
+            if (n == 0) return s.id;
+            n -= 1;
+        };
+        std.debug.panic("no shape {s} #{d}", .{ name, nth });
+    }
+
+    fn shape(l: *Loaded, name: []const u8, nth: usize) *Shape {
+        return l.doc.find(l.id(name, nth)).?;
+    }
+};
+
+/// Saves `l`, reopens the result into `reopened`, and returns the text.
+fn saveAndReopen(l: *Loaded, reopened: *Loaded) ![]u8 {
+    const bytes = try l.save();
+    errdefer testing.allocator.free(bytes);
+    var diag: Diagnostics = .{};
+    reopened.* = Loaded.open(bytes, &diag) catch |err| {
+        std.debug.print("{s}\nline {d}: {s}\n", .{ bytes, diag.line, diag.subject() });
+        return err;
+    };
+    return bytes;
+}
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.find(u8, haystack, needle) == null) {
+        std.debug.print("expected to find:\n{s}\nin:\n{s}\n", .{ needle, haystack });
+        return error.TestExpectedContains;
+    }
+}
+
+test "tokens, nesting and instances resolve to plain shapes" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    const names = [_][]const u8{ "button", "label", "card", "ok", "label", "cancel", "label" };
+    try testing.expectEqual(names.len, l.doc.shapes.items.len);
+    for (names, l.doc.shapes.items) |n, s| try testing.expectEqualStrings(n, s.name);
+
+    try testing.expectEqual(Color.hex(0xFF6B4A), l.shape("card", 0).fill.?); // through the alias
+    const ok = l.shape("ok", 0);
+    try testing.expectEqual(Color.hex(0x1F1B16), ok.fill.?); // from the component
+    try testing.expectEqual(@as(f32, 120), ok.x); // card 100 + 20
+    try testing.expectEqual(@as(f32, 300), ok.y);
+    const ok_label = l.shape("label", 1);
+    try testing.expectEqualStrings("OK", ok_label.text);
+    try testing.expectEqual(@as(f32, 120), ok_label.x);
+    try testing.expectEqual(@as(f32, 310), ok_label.y);
+    try testing.expectEqual(Color.hex(0xFFFFFF), ok_label.fill.?);
+    try testing.expectEqualStrings("Cancel", l.shape("label", 2).text);
+    try testing.expectEqualStrings("Button", l.shape("label", 0).text);
+    try testing.expectEqual(@as(f32, 500), l.shape("button", 0).y);
+    try testing.expect(!l.doc.canUndo());
+}
+
+test "an untouched design saves as it was written" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    const bytes = try l.save();
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(sample, bytes);
+    // A second save, with nothing changed in between, is the same too.
+    const again = try l.save();
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings(sample, again);
+}
+
+test "an edited instance label is overridden on that instance only" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    try l.doc.setText(l.id("label", 2), "Later");
+    // Changing a token-styled field writes the new value in its place.
+    (try l.doc.edit(l.id("card", 0))).fill = Color.hex(0x000000);
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes, "label {contents: \"Later\"}");
+    try expectContains(bytes, "label {contents: copy.ok}");
+    try expectContains(bytes, "  fill: #000000\n");
+    try expectContains(bytes, "  fill: colors.ink\n");
+    try expectContains(bytes, "contents: \"Button\"");
+    try testing.expectEqualStrings("Later", r.shape("label", 2).text);
+    try testing.expectEqualStrings("OK", r.shape("label", 1).text);
+    try testing.expectEqualStrings("Button", r.shape("label", 0).text);
+}
+
+test "editing the component reaches every instance that did not override it" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    (try l.doc.edit(l.id("button", 0))).fill = Color.hex(0x2D4A3E);
+    (try l.doc.edit(l.id("label", 0))).font_size = 18;
+    // The instances on the canvas are stale copies, as in the editor.
+    try testing.expectEqual(Color.hex(0x1F1B16), l.shape("ok", 0).fill.?);
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "#2D4A3E"));
+    try testing.expectEqual(Color.hex(0x2D4A3E), r.shape("ok", 0).fill.?);
+    try testing.expectEqual(Color.hex(0x2D4A3E), r.shape("cancel", 0).fill.?);
+    try testing.expectEqual(@as(f32, 18), r.shape("label", 2).font_size);
+    try testing.expectEqualStrings("OK", r.shape("label", 1).text);
+}
+
+test "moving a frame alone leaves its children where they were" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    (try l.doc.edit(l.id("card", 0))).x += 50;
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try testing.expectEqual(@as(f32, 150), r.shape("card", 0).x);
+    try testing.expectEqual(@as(f32, 120), r.shape("ok", 0).x);
+    try testing.expectEqual(@as(f32, 120), r.shape("label", 1).x);
+    try testing.expectEqual(@as(f32, 240), r.shape("cancel", 0).x);
+    // The instance's label still follows its instance.
+    try expectContains(bytes, "label {contents: copy.ok}");
+}
+
+test "moving a frame with its children keeps their offsets" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    try l.doc.beginEdit();
+    for (l.doc.shapes.items[2..]) |*s| {
+        s.x += 7;
+        s.y -= 3;
+    }
+    l.doc.endEdit();
+
+    const bytes = try l.save();
+    defer testing.allocator.free(bytes);
+    const want = try std.mem.replaceOwned(u8, testing.allocator, sample, "  left: 100,\n  top: 100,", "  left: 107,\n  top: 97,");
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, bytes);
+}
+
+test "deleting part of an instance hides it there" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    try l.doc.remove(l.id("label", 1));
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes, "label {contents: copy.ok, visible: false}");
+    try testing.expect(!r.shape("label", 1).visible);
+    try testing.expect(r.shape("label", 2).visible);
+}
+
+test "a deleted component stays hidden while instances use it" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    try l.doc.remove(l.id("label", 0));
+    try l.doc.remove(l.id("button", 0));
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try testing.expect(!r.shape("button", 0).visible);
+    try testing.expect(!r.shape("label", 0).visible);
+    for ([_][]const u8{ "ok", "cancel" }) |n| try testing.expect(r.shape(n, 0).visible);
+    try testing.expect(r.shape("label", 1).visible and r.shape("label", 2).visible);
+    try testing.expectEqualStrings("OK", r.shape("label", 1).text);
+
+    // Once no instance uses it, it goes.
+    try r.doc.remove(r.id("ok", 0));
+    try r.doc.remove(r.id("cancel", 0));
+    try r.doc.remove(r.id("button", 0));
+    try r.doc.remove(r.id("label", 0));
+    const after = try r.save();
+    defer testing.allocator.free(after);
+    try testing.expect(std.mem.find(u8, after, "button") == null);
+}
+
+test "deleting a frame keeps its children in place" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    try l.doc.remove(l.id("card", 0));
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes, "\nok = frame : button {\n  left: 120,\n  top: 300\n  label {contents: copy.ok}\n}\n");
+    try testing.expectEqual(@as(usize, 6), r.doc.shapes.items.len);
+    try testing.expectEqual(@as(f32, 240), r.shape("cancel", 0).x);
+    try testing.expectEqual(@as(f32, 310), r.shape("label", 2).y);
+
+    // Undo after the save puts the frame back around them.
+    _ = try l.doc.undo();
+    var u: Loaded = undefined;
+    const restored = try saveAndReopen(&l, &u);
+    defer testing.allocator.free(restored);
+    defer u.deinit();
+    try testing.expectEqualStrings(sample, restored);
+}
+
+test "a deleted instance leaves its surviving parts as plain layers" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    try l.doc.remove(l.id("ok", 0));
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes, "  label = text {\n    left: 20,\n    top: 210,\n    width: 100,\n    height: 20,\n    contents: copy.ok,");
+    const label = r.shape("label", 1);
+    try testing.expectEqualStrings("OK", label.text);
+    try testing.expectEqual(@as(f32, 120), label.x);
+    try testing.expectEqual(@as(f32, 310), label.y);
+    try testing.expectEqualStrings("Cancel", r.shape("label", 2).text);
+}
+
+test "new layers, paint order, undo and redo survive saves" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    const added = try l.doc.addShape(.ellipse, 10, 20, 30, 40);
+    try l.doc.arrange(l.id("card", 0), .back);
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes, "\nellipse-8 = ellipse {\n  name: \"Ellipse 8\",\n  left: 10,\n  top: 20,\n  width: 30,\n  height: 40,\n  fill: #FF6B4A\n}\n");
+    try testing.expectEqualStrings("card", r.doc.shapes.items[0].name);
+    try testing.expectEqualStrings("Ellipse 8", r.doc.shapes.items[r.doc.shapes.items.len - 1].name);
+    try testing.expect(std.mem.find(u8, bytes, "card = frame").? < std.mem.find(u8, bytes, "button = frame").?);
+
+    _ = try l.doc.undo();
+    _ = try l.doc.undo();
+    const undone = try l.save();
+    defer testing.allocator.free(undone);
+    try testing.expectEqualStrings(sample, undone);
+
+    _ = try l.doc.redo();
+    const redone = try l.save();
+    defer testing.allocator.free(redone);
+    try expectContains(redone, "ellipse-8 = ellipse");
+    try testing.expect(l.doc.find(added) != null);
+}
+
+test "a design saved as version 2 for the first time" {
+    var doc = try Document.example(testing.allocator);
+    defer doc.deinit();
+    doc.background = null;
+    const src = try Source.create(testing.allocator);
+    defer src.destroy();
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try write(src, &doc, &out.writer);
+
+    var r = try Loaded.open(out.written(), null);
+    defer r.deinit();
+    try testing.expectEqual(doc.shapes.items.len, r.doc.shapes.items.len);
+    try testing.expect(r.doc.background == null);
+    for (doc.shapes.items, r.doc.shapes.items) |a, b| {
+        try testing.expectEqualStrings(a.name, b.name);
+        try testing.expectEqualStrings(a.text, b.text);
+        var x = a;
+        var y = b;
+        x.name = "";
+        x.text = "";
+        x.id = 0;
+        y.name = "";
+        y.text = "";
+        y.id = 0;
+        try testing.expectEqual(x, y);
+    }
+}
+
+test "invalid references and unsupported constructs name their line" {
+    const head = "kannwas 2\nsizes = tokens {pill: 32}\nb = frame {label = text {}}\n";
+    const cases = [_]struct { src: []const u8, err: anyerror, line: usize, subject: []const u8 }{
+        .{ .src = head ++ "x = frame {fill: colors.ink}\n", .err = error.UnknownReference, .line = 4, .subject = "colors.ink" },
+        .{ .src = head ++ "x = frame {fill: sizes.huge}\n", .err = error.UnknownReference, .line = 4, .subject = "sizes.huge" },
+        .{ .src = head ++ "x = frame {fill: sizes.pill}\n", .err = error.TypeMismatch, .line = 4, .subject = "fill" },
+        .{ .src = head ++ "x = frame {fill: pill}\n", .err = error.UnknownReference, .line = 4, .subject = "pill" },
+        .{ .src = head ++ "t = tokens {\n  a: b,\n  b: a\n}\n", .err = error.CircularReference, .line = 5, .subject = "a" },
+        .{ .src = head ++ "t = tokens {a: nope}\n", .err = error.UnknownReference, .line = 4, .subject = "t.nope" },
+        .{ .src = head ++ "x = frame : nope {}\n", .err = error.UnknownReference, .line = 4, .subject = "nope" },
+        .{ .src = head ++ "x = frame : sizes {}\n", .err = error.UnknownReference, .line = 4, .subject = "sizes" },
+        .{ .src = head ++ "x = frame : x {}\n", .err = error.CircularReference, .line = 4, .subject = "x" },
+        .{ .src = head ++ "x = frame {\n  y = frame : x {}\n}\n", .err = error.CircularReference, .line = 4, .subject = "x" },
+        .{ .src = head ++ "x = text : b {}\n", .err = error.TypeMismatch, .line = 4, .subject = "b" },
+        .{ .src = head ++ "x = frame : b {\n  caption {contents: \"x\"}\n}\n", .err = error.UnknownReference, .line = 5, .subject = "caption" },
+        .{ .src = head ++ "x = frame : b {\n  label {corner-radius: 3}\n}\n", .err = error.Unsupported, .line = 5, .subject = "corner-radius" },
+        .{ .src = head ++ "x = frame : b {extra = frame {}}\n", .err = error.Unsupported, .line = 4, .subject = "extra" },
+        .{ .src = head ++ "x = frame {label {}}\n", .err = error.UnknownReference, .line = 4, .subject = "label" },
+        .{ .src = head ++ "x = text {contents: 5}\n", .err = error.TypeMismatch, .line = 4, .subject = "contents" },
+        .{ .src = head ++ "x = text {align: .justify}\n", .err = error.Unsupported, .line = 4, .subject = ".justify" },
+        .{ .src = head ++ "x = text {y = frame {}}\n", .err = error.Malformed, .line = 4, .subject = "y" },
+        .{ .src = head ++ "x = ellipse {corner-radius: 2}\n", .err = error.Unsupported, .line = 4, .subject = "corner-radius" },
+        .{ .src = head ++ "x = frame {padding: 12}\n", .err = error.Unsupported, .line = 4, .subject = "padding" },
+        .{ .src = head ++ "x = frame {fill: #FFF, fill: #000}\n", .err = error.Malformed, .line = 4, .subject = "fill" },
+        .{ .src = head ++ "x = frame {width: -1}\n", .err = error.Malformed, .line = 4, .subject = "x" },
+        .{ .src = head ++ "x = frame {fill: #12345}\n", .err = error.Malformed, .line = 4, .subject = "#12345" },
+        .{ .src = head ++ "x = frame {name: \"open}\n", .err = error.Malformed, .line = 4, .subject = "unterminated string" },
+        .{ .src = head ++ "x = asset {}\n", .err = error.Unsupported, .line = 4, .subject = "asset" },
+        .{ .src = head ++ "b = frame {}\n", .err = error.Malformed, .line = 4, .subject = "b" },
+        .{ .src = head ++ "import \"tokens/colors.elyx\" as Colors\n", .err = error.Unsupported, .line = 4, .subject = "import" },
+        .{ .src = head ++ "@variants(x)\nx = frame {}\n", .err = error.Unsupported, .line = 4, .subject = "variants" },
+        .{ .src = head ++ "x = frame {\n  border: {color: #FFF}\n}\n", .err = error.Unsupported, .line = 5, .subject = "border" },
+        .{ .src = head ++ "x = frame {\n", .err = error.Malformed, .line = 5, .subject = "" },
+    };
+    for (cases) |c| {
+        var diag: Diagnostics = .{};
+        testing.expectError(c.err, Loaded.open(c.src, &diag)) catch |e| {
+            std.debug.print("source:\n{s}\n", .{c.src});
+            return e;
+        };
+        testing.expectEqual(c.line, diag.line) catch |e| {
+            std.debug.print("source:\n{s}\n", .{c.src});
+            return e;
+        };
+        testing.expectEqualStrings(c.subject, diag.subject()) catch |e| {
+            std.debug.print("source:\n{s}\n", .{c.src});
+            return e;
+        };
+    }
+}
+
+test "running out of memory while reading or saving leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: Allocator) !void {
+            const doc, const src = try read(gpa, sample["kannwas 2\n".len..], 2, null);
+            var d = doc;
+            defer d.deinit();
+            defer src.destroy();
+            try d.remove(d.shapes.items[2].id);
+            _ = try d.addShape(.text, 1, 2, 3, 4);
+            var out: Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            write(src, &d, &out.writer) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+                else => |e| return e,
+            };
+        }
+    }.run, .{});
+}

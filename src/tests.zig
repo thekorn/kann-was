@@ -10,6 +10,7 @@ test {
     _ = @import("canvas.zig");
     _ = @import("render.zig");
     _ = @import("storage.zig");
+    _ = @import("source.zig");
     _ = @import("svg.zig");
     _ = @import("panels.zig");
     _ = @import("wasm.zig");
