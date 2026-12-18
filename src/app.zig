@@ -50,6 +50,11 @@ pub const App = struct {
     text_buf: ui.TextBuffer = .{},
 
     pending: ?Action = null,
+    /// A system dialog is open: its loop also runs MCP calls, which wait.
+    modal: bool = false,
+    /// Folders the user opened or saved a design in this session, resolved
+    /// (owned): the only folders MCP clients may read and write designs in.
+    folders: std.ArrayList([:0]u8) = .empty,
     status_buf: [200]u8 = undefined,
     status_len: usize = 0,
     title_buf: [160]u8 = undefined,
@@ -67,6 +72,32 @@ pub const App = struct {
         s.panels.deinit();
         s.text_buf.deinit();
         if (s.path) |p| s.gpa.free(p);
+        for (s.folders.items) |f| s.gpa.free(f);
+        s.folders.deinit(s.gpa);
+    }
+
+    /// Whether the user is in the middle of something an MCP call must not
+    /// interleave with: a pointer gesture, a dialog or a file action.
+    pub fn busy(s: *const App) bool {
+        return s.pressing or s.modal or s.pending != null;
+    }
+
+    /// Finishes what the user is typing, in place or in the inspector, as
+    /// its own undo step before an MCP call changes the design.
+    pub fn settleForAgent(s: *App) void {
+        s.commitEdit();
+        s.panels.endSession(&s.doc);
+    }
+
+    /// Lets MCP clients use the folder of `path`, a design the user chose.
+    fn authorize(s: *App, path: []const u8) void {
+        const dir = std.Io.Dir.path.dirname(path) orelse ".";
+        const real = std.Io.Dir.cwd().realPathFileAlloc(s.io, dir, s.gpa) catch return;
+        for (s.folders.items) |f| if (std.mem.eql(u8, f, real)) {
+            s.gpa.free(real);
+            return;
+        };
+        s.folders.append(s.gpa, real) catch s.gpa.free(real);
     }
 
     pub fn dirty(s: *const App) bool {
@@ -473,7 +504,9 @@ pub const App = struct {
         const s: *App = @ptrCast(@alignCast(ctx));
         const a = s.pending orelse return;
         s.pending = null;
+        s.modal = true;
         s.perform(a);
+        s.modal = false;
         if (s.window) |w| w.redraw();
     }
 
@@ -535,7 +568,7 @@ pub const App = struct {
         return r.button == 0;
     }
 
-    fn replaceDocument(s: *App, opened: storage.Opened, path: ?[]const u8) void {
+    pub fn replaceDocument(s: *App, opened: storage.Opened, path: ?[]const u8) void {
         s.editing = null;
         s.pressing = false;
         s.panels.deinit();
@@ -566,16 +599,23 @@ pub const App = struct {
             return s.setStatus("Couldn't open {s}: {s}", .{ name, why.buffered() });
         };
         s.replaceDocument(opened, path);
+        s.authorize(path);
         s.setStatus("Opened {s}", .{std.Io.Dir.path.basename(path)});
     }
 
     pub fn saveTo(s: *App, path: []const u8) void {
-        s.commitEdit();
-        storage.saveToFile(s.io, s.gpa, &s.doc, s.source, path) catch |e|
+        s.trySave(path) catch |e|
             return s.setStatus("Couldn't save {s}: {t}", .{ std.Io.Dir.path.basename(path), e });
+        s.setStatus("Saved {s}", .{std.Io.Dir.path.basename(path)});
+    }
+
+    /// Saves to `path`, which becomes the design's file.
+    pub fn trySave(s: *App, path: []const u8) storage.SaveError!void {
+        s.commitEdit();
+        try storage.saveToFile(s.io, s.gpa, &s.doc, s.source, path);
         s.saved_revision = s.doc.revision;
         if (s.path == null or !std.mem.eql(u8, s.path.?, path)) s.setPath(path);
-        s.setStatus("Saved {s}", .{std.Io.Dir.path.basename(path)});
+        s.authorize(path);
     }
 
     pub fn exportSvg(s: *App, path: []const u8) void {

@@ -17,6 +17,9 @@ test {
     _ = @import("lsp.zig");
     _ = @import("mcp_tool.zig");
     _ = @import("mcp_edit.zig");
+    _ = @import("mcp.zig");
+    _ = @import("mcp_socket.zig");
+    _ = @import("mcp_desktop.zig");
 }
 
 const gpa = std.testing.allocator;

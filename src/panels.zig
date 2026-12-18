@@ -432,7 +432,7 @@ pub const Panels = struct {
         }
     }
 
-    fn endSession(p: *Panels, doc: *Document) void {
+    pub fn endSession(p: *Panels, doc: *Document) void {
         if (p.session != null) doc.endEdit();
         p.session = null;
     }
