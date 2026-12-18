@@ -1118,18 +1118,39 @@ const Merge = struct {
         try out.append(m.tmp, o);
     }
 
-    /// Adds a top-level layer for a shape the source does not know yet.
-    fn addTop(m: *Merge, s: Shape) Allocator.Error!void {
+    /// Adds a layer for a shape the source does not know yet: inside its
+    /// parent when that is a plain frame, such as the copy of a duplicated
+    /// frame, else at the top level.
+    fn addLayer(m: *Merge, s: Shape) Allocator.Error!void {
+        if (m.src.entries.contains(s.id)) return;
         const a = m.src.arena();
+        var parent: ?*Entry = null;
+        var px: f32 = 0;
+        var py: f32 = 0;
+        if (s.parent) |pid| if (m.doc.indexOf(pid)) |i| {
+            const ps = m.doc.shapes.items[i];
+            // A copied child can come before its copied parent; add that first.
+            try m.addLayer(ps);
+            const pe = m.src.entries.get(pid).?;
+            if (pe.kind == .rect and pe.head.kind != null and pe.head.base == null) {
+                parent = pe;
+                px = ps.x;
+                py = ps.y;
+            }
+        };
         const n = try a.create(Node);
-        n.* = .{ .name = try m.uniqueTopName(s.name), .kind = s.kind, .top_level = true };
+        n.* = .{
+            .name = try m.newName(s.name, if (parent) |pe| pe.head else null),
+            .kind = s.kind,
+            .top_level = parent == null,
+        };
         const chain = try a.alloc(*Node, 1);
         chain[0] = n;
         const e = try a.create(Entry);
-        e.* = .{ .head = n, .chain = chain, .kind = s.kind, .top = n, .id = s.id, .base = s };
+        e.* = .{ .head = n, .chain = chain, .kind = s.kind, .top = if (parent) |pe| pe.top else n, .id = s.id, .base = s };
         n.entry = e;
         for (Key.fields(s.kind)) |key| {
-            const v = shapeValue(s, key, 0, 0);
+            const v = shapeValue(s, key, px, py);
             const skip = switch (key) {
                 .name => std.mem.eql(u8, v.string, n.name),
                 .left, .top, .width, .height => false,
@@ -1139,13 +1160,22 @@ const Merge = struct {
         }
         e.base.name = try a.dupe(u8, s.name);
         e.base.text = try a.dupe(u8, s.text);
-        try m.src.items.append(a, .{ .layer = n });
+        if (parent) |pe| {
+            try pe.head.children.append(a, n);
+            const kids = try a.alloc(*Entry, pe.children.len + 1);
+            @memcpy(kids[0..pe.children.len], pe.children);
+            kids[pe.children.len] = e;
+            pe.children = kids;
+        } else {
+            try m.src.items.append(a, .{ .layer = n });
+        }
         try m.src.entries.put(a, s.id, e);
     }
 
     /// An identifier made from a layer name: "Button label" is
-    /// "button-label", made unique among top-level names.
-    fn uniqueTopName(m: *Merge, name: []const u8) Allocator.Error![]const u8 {
+    /// "button-label", made unique among the children of `scope`, or among
+    /// top-level names when it is null.
+    fn newName(m: *Merge, name: []const u8, scope: ?*Node) Allocator.Error![]const u8 {
         var buf: [48]u8 = undefined;
         var len: usize = 0;
         for (name) |c| {
@@ -1160,7 +1190,12 @@ const Merge = struct {
         }
         while (len > 0 and buf[len - 1] == '-') len -= 1;
         const stem = if (len == 0 or std.ascii.isDigit(buf[0])) "layer" else buf[0..len];
-        return m.uniqueName(stem, null);
+        const parent = scope orelse return m.uniqueName(stem, null);
+        var i: usize = 1;
+        while (true) : (i += 1) {
+            const candidate = if (i == 1) stem else try m.tmp.print("{s}-{d}", .{ stem, i });
+            if (parent.child(candidate) == null) return m.src.arena().dupe(u8, candidate);
+        }
     }
 
     fn taken(m: *Merge, name: []const u8, siblings: ?[]const *Out) bool {
@@ -1245,7 +1280,7 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
     defer tmp_state.deinit();
     var m: Merge = .{ .src = src, .doc = doc, .tmp = tmp_state.allocator() };
 
-    for (doc.shapes.items) |s| if (!src.entries.contains(s.id)) try m.addTop(s);
+    for (doc.shapes.items) |s| try m.addLayer(s);
     try m.syncArtboard();
 
     while (true) {
@@ -1524,6 +1559,12 @@ const Loaded = struct {
     }
 };
 
+/// The shape in `doc` with the name and position of `s`.
+fn findLike(doc: *const Document, s: Shape) Shape {
+    for (doc.shapes.items) |o| if (std.mem.eql(u8, o.name, s.name) and o.x == s.x and o.y == s.y) return o;
+    std.debug.panic("no shape like {s} at {d},{d}", .{ s.name, s.x, s.y });
+}
+
 /// Saves `l`, reopens the result into `reopened`, and returns the text.
 fn saveAndReopen(l: *Loaded, reopened: *Loaded) ![]u8 {
     const bytes = try l.save();
@@ -1771,6 +1812,40 @@ test "new layers, paint order, undo and redo survive saves" {
     defer testing.allocator.free(redone);
     try expectContains(redone, "ellipse-8 = ellipse");
     try testing.expect(l.doc.find(added) != null);
+}
+
+test "a duplicated frame keeps its copied children nested" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    const new_parent = try l.doc.addShape(.rect, 600, 100, 200, 100);
+    _ = try l.doc.addShape(.text, 620, 130, 80, 20);
+    l.doc.shapes.items[l.doc.shapes.items.len - 1].parent = new_parent;
+    try l.doc.select(l.id("card", 0));
+    for (l.doc.shapes.items[3..7]) |sh| try l.doc.addToSelection(sh.id);
+    try l.doc.duplicateSelection();
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    // The new text sits in the new frame, relative to it.
+    try expectContains(bytes, "rectangle-8 = frame {\n  name: \"Rectangle 8\",\n  left: 600,\n  top: 100,\n  width: 200,\n  height: 100,\n  fill: #D9D4CC,\n  corner-radius: 8\n\n  text-9 = text {\n    name: \"Text 9\",\n    left: 20,\n    top: 30,");
+    try testing.expectEqual(r.id("Rectangle 8", 0), r.shape("Text 9", 0).parent.?);
+    // Every layer, including the copied card and its children, reopens at
+    // the same place under the same parent. Paint order is per tree: the
+    // duplicate draws each copy right above its original, which nesting
+    // cannot express.
+    try testing.expectEqual(l.doc.shapes.items.len, r.doc.shapes.items.len);
+    for (l.doc.shapes.items) |a| {
+        const b = findLike(&r.doc, a);
+        const pa = if (a.parent) |p| l.doc.shapes.items[l.doc.indexOf(p).?] else null;
+        const pb = if (b.parent) |p| r.doc.shapes.items[r.doc.indexOf(p).?] else null;
+        try testing.expectEqual(pa == null, pb == null);
+        if (pa) |x| try testing.expectEqual(findLike(&r.doc, x).id, pb.?.id);
+    }
+    // The copied card holds its copied buttons, which hold their labels.
+    try expectContains(bytes, "\n  ok = frame {\n");
+    try expectContains(bytes, "\n    label = text {\n");
 }
 
 test "a design saved as version 2 for the first time" {
