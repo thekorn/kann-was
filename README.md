@@ -17,6 +17,19 @@ In a checkout, `nix run .` does the same with your local sources, and `nix build
 
 The Nix code lives in `nix/`: `nix/zig.nix` pins Zig for both the flake and devenv, and `nix/package.nix` builds the app. When the dependencies in `build.zig.zon` change, set `hash` in `nix/package.nix` to `lib.fakeHash`, run `nix build`, and copy the hash Nix reports. `nix flake update` moves the flake to newer packages; it has its own `flake.lock`, separate from `devenv.lock`.
 
+## Web editor
+
+The editor also runs in the browser. The document and canvas logic are the same Zig code as the desktop app, compiled to WebAssembly (`src/wasm.zig`, with its JavaScript API in `web/bridge.js`). WebGL draws the canvas (`web/renderer.js`), and the toolbar, layers, inspector and status bar are HTML and JavaScript (`web/app.js`). The web editor opens the same example poster and has the same tools, shortcuts, layers, inspector and undo. It opens, saves and exports the same `.kannwas` and SVG files.
+
+`zig build` builds it into `zig-out/web/` along with the desktop app, and `zig build web` builds only the web editor. Serve that directory with any static file server and open it in a browser that supports WebGL 2:
+
+```sh
+zig build web
+python3 -m http.server 8000 -d zig-out/web   # then open http://localhost:8000
+```
+
+Opening `index.html` straight from disk doesn't work, because browsers load WebAssembly and JavaScript modules only over HTTP. Save and Export SVG download the file. Open… picks a `.kannwas` file, and you can also drop one on the window. Shortcuts use ⌘ on macOS and Ctrl elsewhere. `web/renderer-test.html` draws the poster without the WebAssembly core, for checking the renderer alone.
+
 ## Development environment
 
 The toolchain comes from [devenv](https://devenv.sh), so everyone gets the same Zig (0.17) and zls, pinned in `devenv.lock`. Install [Nix](https://nixos.org/download) and [devenv](https://devenv.sh/getting-started/), then work from the repository root.
