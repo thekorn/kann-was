@@ -61,6 +61,10 @@ pub const Shape = struct {
     visible: bool = true,
     /// Locked shapes are drawn but not hit, so the canvas cannot grab them.
     locked: bool = false,
+    /// The frame or instance this shape belongs to, or null at the top
+    /// level. Positions stay absolute; `moveBy` and `moveSelectionBy` carry
+    /// descendants along with their parent.
+    parent: ?Id = null,
 
     /// Whether the point lies inside the shape (ellipses use their outline).
     pub fn contains(s: Shape, px: f32, py: f32) bool {
@@ -391,17 +395,93 @@ pub const Document = struct {
         slot.* = copy;
     }
 
+    /// Whether `ancestor` is the parent of `id`, or its parent's parent, etc.
+    pub fn isDescendant(d: *const Document, id: Id, ancestor: Id) bool {
+        var cur = d.parentOf(id);
+        var depth: usize = 0;
+        while (cur) |p| : (depth += 1) {
+            if (p == ancestor) return true;
+            if (depth > d.shapes.items.len) return false; // cycle guard
+            cur = d.parentOf(p);
+        }
+        return false;
+    }
+
+    fn parentOf(d: *const Document, id: Id) ?Id {
+        const i = d.indexOf(id) orelse return null;
+        return d.shapes.items[i].parent;
+    }
+
+    /// Whether `id` or one of its ancestors is selected.
+    fn underSelection(d: *const Document, id: Id) bool {
+        for (d.selection.items) |sel| {
+            if (sel == id or d.isDescendant(id, sel)) return true;
+        }
+        return false;
+    }
+
+    /// Moves a shape and all its descendants by (dx, dy). One undo step,
+    /// or part of the open edit.
+    pub fn moveBy(d: *Document, id: Id, dx: f32, dy: f32) Error!void {
+        if (d.indexOf(id) == null) return error.UnknownShape;
+        if (dx == 0 and dy == 0) return;
+        try d.record();
+        for (d.shapes.items) |*s| {
+            if (s.id == id or d.isDescendant(s.id, id)) {
+                s.x += dx;
+                s.y += dy;
+            }
+        }
+    }
+
+    /// Moves a shape's top-left corner to (x, y), carrying its descendants,
+    /// as the inspector's X and Y fields need.
+    pub fn moveTo(d: *Document, id: Id, x: f32, y: f32) Error!void {
+        const i = d.indexOf(id) orelse return error.UnknownShape;
+        const s = d.shapes.items[i];
+        try d.moveBy(id, x - s.x, y - s.y);
+    }
+
+    /// Moves every selected shape and its descendants by (dx, dy), each one
+    /// once even when a shape and its parent are both selected. For drags
+    /// and nudges; call it inside beginEdit/endEdit to join the gesture.
+    pub fn moveSelectionBy(d: *Document, dx: f32, dy: f32) Allocator.Error!void {
+        if (d.selection.items.len == 0 or (dx == 0 and dy == 0)) return;
+        try d.record();
+        for (d.shapes.items) |*s| {
+            if (d.underSelection(s.id)) {
+                s.x += dx;
+                s.y += dy;
+            }
+        }
+    }
+
+    /// Children of removed shapes move up to the nearest surviving
+    /// ancestor, keeping their place on the artboard.
+    fn reparentOrphans(d: *Document, removed: []const Id) void {
+        for (d.shapes.items) |*s| {
+            while (s.parent) |p| {
+                if (std.mem.findScalar(Id, removed, p) == null) break;
+                s.parent = d.parentOf(p);
+            }
+        }
+    }
+
+    /// Removes one shape. Its children stay and join its parent.
     pub fn remove(d: *Document, id: Id) Error!void {
         const i = d.indexOf(id) orelse return error.UnknownShape;
         try d.record();
+        d.reparentOrphans(&.{id});
         d.shapes.orderedRemove(i).deinit(d.gpa);
         if (std.mem.findScalar(Id, d.selection.items, id)) |j| _ = d.selection.orderedRemove(j);
     }
 
-    /// Removes every selected shape as one undo step.
+    /// Removes every selected shape as one undo step. Children that are
+    /// not selected stay and join the nearest surviving ancestor.
     pub fn deleteSelection(d: *Document) Allocator.Error!void {
         if (d.selection.items.len == 0) return;
         try d.record();
+        d.reparentOrphans(d.selection.items);
         var i: usize = 0;
         while (i < d.shapes.items.len) {
             if (d.isSelected(d.shapes.items[i].id)) {
@@ -412,12 +492,15 @@ pub const Document = struct {
     }
 
     /// Copies every selected shape directly above its original, offset by
-    /// 16 units, and selects the copies. One undo step.
+    /// 16 units, and selects the copies. A copied child whose parent was
+    /// copied too belongs to the parent's copy. One undo step.
     pub fn duplicateSelection(d: *Document) Allocator.Error!void {
         if (d.selection.items.len == 0) return;
         try d.record();
         var copies: std.ArrayList(Id) = .empty;
         defer copies.deinit(d.gpa);
+        var sources: std.ArrayList(Id) = .empty;
+        defer sources.deinit(d.gpa);
         var i: usize = 0;
         while (i < d.shapes.items.len) : (i += 1) {
             const src = d.shapes.items[i];
@@ -428,10 +511,17 @@ pub const Document = struct {
             copy.x += 16;
             copy.y += 16;
             try copies.ensureUnusedCapacity(d.gpa, 1);
+            try sources.ensureUnusedCapacity(d.gpa, 1);
             try d.shapes.insert(d.gpa, i + 1, copy);
             d.next_id += 1;
             copies.appendAssumeCapacity(copy.id);
+            sources.appendAssumeCapacity(src.id);
             i += 1; // skip the copy
+        }
+        for (copies.items) |id| {
+            const s = d.find(id).?;
+            const p = s.parent orelse continue;
+            if (std.mem.findScalar(Id, sources.items, p)) |k| s.parent = copies.items[k];
         }
         d.selection.clearRetainingCapacity();
         try d.selection.appendSlice(d.gpa, copies.items);
@@ -715,6 +805,81 @@ test "revision tracks changes, undo and redo but not selection" {
     d.find(a).?.y = 9;
     d.endEdit();
     try testing.expect(d.revision > edited);
+}
+
+fn frameWithChildren(d: *Document) !void {
+    // 1 = frame, 2 = child of 1, 3 = grandchild via 2, 4 = top level.
+    _ = try d.insert(.{ .id = 1, .kind = .rect, .name = "Frame", .x = 100, .y = 100, .w = 200, .h = 100 });
+    _ = try d.insert(.{ .id = 2, .kind = .rect, .name = "Pill", .x = 120, .y = 130, .w = 80, .h = 30, .parent = 1 });
+    _ = try d.insert(.{ .id = 3, .kind = .text, .name = "Label", .x = 130, .y = 135, .w = 60, .h = 20, .parent = 2 });
+    _ = try d.insert(.{ .id = 4, .kind = .ellipse, .name = "Free", .x = 0, .y = 0, .w = 10, .h = 10 });
+    d.clearHistory();
+}
+
+fn expectAt(d: *Document, id: Id, x: f32, y: f32) !void {
+    try testing.expectEqual(x, d.find(id).?.x);
+    try testing.expectEqual(y, d.find(id).?.y);
+}
+
+test "moving a parent carries every descendant once" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    try frameWithChildren(&d);
+    try d.select(1);
+    try d.addToSelection(3); // a selected descendant must not move twice
+    try d.beginEdit();
+    try d.moveSelectionBy(5, -2);
+    try d.moveSelectionBy(5, -2);
+    d.endEdit();
+    try expectAt(&d, 1, 110, 96);
+    try expectAt(&d, 2, 130, 126);
+    try expectAt(&d, 3, 140, 131);
+    try expectAt(&d, 4, 0, 0);
+    try testing.expectEqual(@as(usize, 1), d.undo_stack.items.len);
+
+    try d.moveTo(2, 200, 200); // inspector X/Y on a child moves its subtree only
+    try expectAt(&d, 1, 110, 96);
+    try expectAt(&d, 3, 210, 205);
+    _ = try d.undo();
+    _ = try d.undo();
+    try expectAt(&d, 1, 100, 100);
+    try expectAt(&d, 3, 130, 135);
+    try testing.expectError(error.UnknownShape, d.moveBy(99, 1, 1));
+}
+
+test "deleting a frame keeps its children under the next ancestor" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    try frameWithChildren(&d);
+    try d.remove(2);
+    try testing.expectEqual(@as(?Id, 1), d.find(3).?.parent);
+    try expectAt(&d, 3, 130, 135);
+    _ = try d.undo();
+    try testing.expectEqual(@as(?Id, 2), d.find(3).?.parent);
+
+    try d.select(1);
+    try d.addToSelection(2);
+    try d.deleteSelection();
+    try testing.expectEqual(@as(?Id, null), d.find(3).?.parent);
+    try testing.expectEqual(@as(usize, 2), d.shapes.items.len);
+}
+
+test "duplicating a frame with its child links the copies" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    try frameWithChildren(&d);
+    try d.select(1);
+    try d.addToSelection(2);
+    try d.duplicateSelection();
+    const frame_copy = d.selection.items[0];
+    const pill_copy = d.selection.items[1];
+    try testing.expectEqual(@as(?Id, null), d.find(frame_copy).?.parent);
+    try testing.expectEqual(@as(?Id, frame_copy), d.find(pill_copy).?.parent);
+    try testing.expectEqual(@as(?Id, 2), d.find(3).?.parent); // original untouched
+
+    try d.select(3); // a lone copied child stays in the same parent
+    try d.duplicateSelection();
+    try testing.expectEqual(@as(?Id, 2), d.find(d.selection.items[0]).?.parent);
 }
 
 test "selection set operations" {
