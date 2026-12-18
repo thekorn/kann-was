@@ -319,3 +319,27 @@ test "moving a component instance carries its label, in the editor and the saved
     try std.testing.expect(std.mem.find(u8, saved, "left: 261,") != null);
     try std.testing.expect(std.mem.find(u8, saved, "label {contents: copy.cancel, fill: colors.ink}") != null);
 }
+
+test "the wheel pans the canvas and a pinch zooms about the fingers" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const start = state.cv.pan;
+
+    t.move(600, 400); // a move rebuilds the frame; the canvas must still ask for the wheel
+    t.scroll(600, 400, 2); // two wheel lines of about 40 points
+    t.settle(0.1);
+    try std.testing.expectEqual(start.x, state.cv.pan.x);
+    try std.testing.expectEqual(start.y + 80, state.cv.pan.y);
+
+    const zoom = state.cv.zoom;
+    const under = state.cv.toDoc(.{ .x = 300, .y = 500 });
+    t.pinch(300, 500, 1.5, 0, 0);
+    t.settle(0.1);
+    try std.testing.expectApproxEqAbs(zoom * 1.5, state.cv.zoom, 1e-4);
+    try std.testing.expectApproxEqAbs(under.x, state.cv.toDoc(.{ .x = 300, .y = 500 }).x, 0.01);
+    try std.testing.expectApproxEqAbs(under.y, state.cv.toDoc(.{ .x = 300, .y = 500 }).y, 0.01);
+    try std.testing.expect(!state.dirty());
+}

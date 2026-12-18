@@ -254,6 +254,9 @@ pub const App = struct {
             s.cv.fitArtboard(&s.doc, .{ .x = area.w, .y = area.h });
             s.cv.pan = s.cv.pan.add(.{ .x = area.x, .y = area.y });
         }
+        // Every pass asks again: a rebuild pass starts without these.
+        if (it.hovered or s.pressing) c.wants_moves = true;
+        if (it.hovered) c.wants_wheel = true;
         if (s.input_frame != c.frame) {
             s.input_frame = c.frame;
             s.pointer(c, it.hovered);
@@ -294,8 +297,6 @@ pub const App = struct {
     fn pointer(s: *App, c: *ui.Context, inside: bool) void {
         const in = &c.input;
         const pos: Vec2 = .{ .x = in.mouse.x, .y = in.mouse.y };
-        if (inside or s.pressing) c.wants_moves = true;
-        if (inside) c.wants_wheel = true;
         const m = s.mods(c);
         var changed = false;
 
