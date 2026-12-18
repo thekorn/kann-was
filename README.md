@@ -2,6 +2,19 @@
 
 A design tool built with Zig and NanoUI.
 
+## Run it with Nix
+
+With [Nix](https://nixos.org/download) and flakes enabled, start the editor without cloning or setting anything up:
+
+```sh
+nix run github:thekorn/kann-was
+nix run github:thekorn/kann-was -- design.kannwas   # open a design
+```
+
+In a checkout, `nix run .` does the same with your local sources, and `nix build` puts the app in `./result/bin/kann-was`. The flake builds with the same Zig as the development environment and wraps the app with the GTK 4, OpenGL, and X11 libraries NanoUI loads at startup on Linux. Builds on macOS have not been tested yet.
+
+The Nix code lives in `nix/`: `nix/zig.nix` pins Zig for both the flake and devenv, and `nix/package.nix` builds the app. When the dependencies in `build.zig.zon` change, set `hash` in `nix/package.nix` to `lib.fakeHash`, run `nix build`, and copy the hash Nix reports. `nix flake update` moves the flake to newer packages; it has its own `flake.lock`, separate from `devenv.lock`.
+
 ## Development environment
 
 The toolchain comes from [devenv](https://devenv.sh), so everyone gets the same Zig (0.17) and zls, pinned in `devenv.lock`. Install [Nix](https://nixos.org/download) and [devenv](https://devenv.sh/getting-started/), then work from the repository root.

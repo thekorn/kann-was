@@ -15,3 +15,7 @@ devenv.local.yaml
 
 # Zig package cache
 zig-pkg/
+
+# Nix
+result
+result-*
