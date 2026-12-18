@@ -19,3 +19,8 @@ zig-pkg/
 # Nix
 result
 result-*
+
+# Zed extension build output (editors/zed/stage.sh stages into zig-out/)
+editors/zed/target/
+editors/zed/extension.wasm
+editors/zed/grammars/

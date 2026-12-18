@@ -4,13 +4,15 @@
 default:
     @just --list
 
-# Check the Zig pin, build, test, lint and spell check; `devenv test` runs this
+# Check the Zig pin, build, test, lint, spell check and build the Zed extension; `devenv test` runs this
 test:
     zig version | grep -q '^0\.17\.'
     zig build
     zig build test
     zig build lint
     codebook-lsp lint --unique .
+    cargo fmt --check --manifest-path editors/zed/Cargo.toml
+    cargo build --quiet --release --target wasm32-wasip2 --manifest-path editors/zed/Cargo.toml
 
 # Start the desktop editor, passing any arguments on, such as a design to open
 run-app *args:
@@ -20,3 +22,8 @@ run-app *args:
 run-web port="8000":
     zig build web
     python3 -m http.server {{ port }} -d zig-out/web
+
+# Build the Zed extension and stage it for "zed: install dev extension", by default in zig-out/zed-kannwas
+zed-extension dir="":
+    zig build
+    editors/zed/stage.sh {{ dir }}

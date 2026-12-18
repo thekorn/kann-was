@@ -1,0 +1,11 @@
+name = "Kannwas"
+grammar = "kannwas"
+path_suffixes = ["kannwas"]
+line_comments = ["// "]
+tab_size = 2
+# Property names such as corner-radius are one word, as are hex colors.
+word_characters = ["-", "#"]
+brackets = [
+  { start = "{", end = "}", close = true, newline = true },
+  { start = "\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+]

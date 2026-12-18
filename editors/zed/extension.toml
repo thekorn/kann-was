@@ -1,0 +1,22 @@
+id = "kannwas"
+name = "Kannwas"
+description = "Syntax highlighting, color swatches and completion for kann-was .kannwas design files (version 2)."
+version = "0.1.0"
+schema_version = 1
+authors = ["thekorn"]
+repository = "https://github.com/thekorn/kann-was"
+
+# Zed clones this repository at `rev` and compiles tree-sitter-kannwas/src/parser.c.
+# `just zed-extension` stages a copy that reads the grammar from your checkout
+# instead, so a dev install works without access to the private repository.
+[grammars.kannwas]
+repository = "https://github.com/thekorn/kann-was"
+rev = "6236224ad54eb697fecadb71c33a4119a7fc6cb5"
+path = "tree-sitter-kannwas"
+
+[language_servers.kannwas-lsp]
+name = "kannwas-lsp"
+languages = ["Kannwas"]
+
+[language_servers.kannwas-lsp.language_ids]
+"Kannwas" = "kannwas"
