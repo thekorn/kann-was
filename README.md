@@ -7,9 +7,11 @@ A design tool built with Zig and NanoUI.
 With [Nix](https://nixos.org/download) and flakes enabled, start the editor without cloning or setting anything up:
 
 ```sh
-nix run github:thekorn/kann-was
-nix run github:thekorn/kann-was -- design.kannwas   # open a design
+nix run git+ssh://git@github.com/thekorn/kann-was
+nix run git+ssh://git@github.com/thekorn/kann-was -- design.kannwas   # open a design
 ```
+
+The repository is private, so Nix fetches it with your Git credentials. The shorter `github:thekorn/kann-was` works only with a GitHub token in `access-tokens` in `nix.conf`, or after the repository is public.
 
 In a checkout, `nix run .` does the same with your local sources, and `nix build` puts the app in `./result/bin/kann-was`. The flake builds with the same Zig as the development environment and wraps the app with the GTK 4, OpenGL, and X11 libraries NanoUI loads at startup on Linux. Builds on macOS have not been tested yet.
 
