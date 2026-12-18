@@ -1076,3 +1076,171 @@ test "the state JSON carries what the web UI and renderer read" {
     try testing.expectEqualStrings("Draft", json.str(json.at(json.at(a, "shapes").array.items[1], "text")));
     try testing.expect(!json.at(a, "dirty").bool);
 }
+
+test "Escape and a cancelled pointer undo the gesture under way, and undo waits for it" {
+    var e = try testEditor();
+    defer e.deinit();
+    const id = try e.doc.addShape(.rect, 100, 100, 50, 50);
+    const steps = e.doc.undo_stack.items.len;
+
+    try e.pointerDown(.{ .x = 120, .y = 120 }, .left, .{});
+    try e.pointerMove(.{ .x = 160, .y = 170 }, .{});
+    try testing.expectEqual(.{ 140, 150 }, .{ e.doc.find(id).?.x, e.doc.find(id).?.y });
+    try testing.expectEqual(.handled, try e.key("Escape", .{}, .{}));
+    try testing.expectEqual(.{ 100, 100 }, .{ e.doc.find(id).?.x, e.doc.find(id).?.y });
+    try testing.expectEqual(steps, e.doc.undo_stack.items.len);
+    // The cancelled gesture keeps the selection.
+    try testing.expectEqualSlices(Id, &.{id}, e.doc.selection.items);
+
+    // A cancelled draw (pointercancel) leaves no shape and the select tool.
+    e.cv.tool = .rect;
+    try e.pointerDown(.{ .x = 300, .y = 300 }, .left, .{});
+    try e.pointerMove(.{ .x = 340, .y = 360 }, .{});
+    try testing.expectEqual(2, e.doc.shapes.items.len);
+    e.cancel();
+    try testing.expectEqual(1, e.doc.shapes.items.len);
+    try testing.expectEqual(.select, e.cv.tool);
+
+    // Undo during a drag does nothing; the finished drag is one step.
+    try e.pointerDown(.{ .x = 120, .y = 120 }, .left, .{});
+    try e.pointerMove(.{ .x = 130, .y = 140 }, .{});
+    try e.undo();
+    try testing.expectEqual(110, e.doc.find(id).?.x);
+    try e.pointerUp(.{ .x = 130, .y = 140 }, .{});
+    try e.undo();
+    try testing.expectEqual(100, e.doc.find(id).?.x);
+    try e.redo();
+    try testing.expectEqual(110, e.doc.find(id).?.x);
+}
+
+test "a double-clicked text is edited in place, with shortcuts left to the field" {
+    var e = try testEditor();
+    defer e.deinit();
+    const rect = try e.doc.addShape(.rect, 300, 0, 50, 50);
+    const t = try e.doc.addShape(.text, 10, 10, 200, 40);
+    e.doc.clearSelection();
+    const steps = e.doc.undo_stack.items.len;
+
+    try e.doubleClick(.{ .x = 320, .y = 20 });
+    try testing.expectEqual(null, e.editing);
+    try e.setEditText("ignored");
+    try testing.expectEqualStrings("Text", e.doc.find(t).?.text);
+    // A shape that is gone opens nothing.
+    try e.startTextEdit(999);
+    try testing.expectEqual(null, e.editing);
+
+    try e.doubleClick(.{ .x = 20, .y = 20 });
+    try testing.expectEqual(t, e.editing.?);
+    try testing.expectEqualStrings("Text", e.edit_text.items);
+    try e.setEditText("Hi");
+    // Delete, undo and tools belong to the text field while it is open.
+    e.doc.clearSelection();
+    try e.select(rect, .replace);
+    try testing.expectEqual(.unhandled, try e.key("Backspace", .{}, .{}));
+    try testing.expectEqual(.unhandled, try e.key("z", .{ .ctrl = true }, .{}));
+    try testing.expectEqual(.unhandled, try e.key("r", .{}, .{}));
+    try testing.expectEqual(2, e.doc.shapes.items.len);
+    try testing.expectEqual(.select, e.cv.tool);
+    // Zoom still works.
+    try testing.expectEqual(.handled, try e.key("=", .{ .ctrl = true }, .{ .x = 800, .y = 600 }));
+    try testing.expectEqual(1.25, e.cv.zoom);
+    try testing.expectEqual(t, e.editing.?);
+
+    try testing.expectEqual(.handled, try e.key("Escape", .{}, .{}));
+    try testing.expectEqual(null, e.editing);
+    try testing.expectEqual(null, e.cv.feedback(&e.doc).edit_text);
+    try testing.expectEqualStrings("Hi", e.doc.find(t).?.text);
+    try testing.expectEqual(steps + 1, e.doc.undo_stack.items.len);
+    try e.undo();
+    try testing.expectEqualStrings("Text", e.doc.find(t).?.text);
+}
+
+test "zoom shortcuts zoom about the view center, ⌘0 resets and ⌘1 fits the artboard" {
+    var e = try testEditor();
+    defer e.deinit();
+    const vp: Vec2 = .{ .x = 800, .y = 600 };
+    try testing.expectEqual(.handled, try e.key("+", .{ .ctrl = true, .shift = true }, vp));
+    try testing.expectEqual(.{ 1.25, -100, -75 }, .{ e.cv.zoom, e.cv.pan.x, e.cv.pan.y });
+    try testing.expectEqual(.handled, try e.key("-", .{ .ctrl = true }, vp));
+    try testing.expectApproxEqAbs(1, e.cv.zoom, 1e-6);
+    try testing.expectApproxEqAbs(0, e.cv.pan.x, 1e-3);
+
+    _ = try e.key("=", .{ .ctrl = true }, vp);
+    _ = try e.key("=", .{ .ctrl = true }, vp);
+    try testing.expectEqual(.unhandled, try e.key("0", .{ .ctrl = true, .shift = true }, vp));
+    try testing.expectEqual(.unhandled, try e.key("0", .{ .ctrl = true, .alt = true }, vp));
+    try testing.expectEqual(1.5625, e.cv.zoom);
+    try testing.expectEqual(.handled, try e.key("0", .{ .ctrl = true }, vp));
+    try testing.expectApproxEqAbs(1, e.cv.zoom, 1e-6);
+    // The document point at the center stays there.
+    try testing.expectApproxEqAbs(0, e.cv.toDoc(vp.scale(0.5)).x - 400, 1e-3);
+    try testing.expectApproxEqAbs(0, e.cv.toDoc(vp.scale(0.5)).y - 300, 1e-3);
+
+    // 1280 × 800 in 800 × 600 with 48 px margins: (800 - 96) / 1280 wins.
+    try testing.expectEqual(.handled, try e.key("1", .{ .ctrl = true }, vp));
+    try testing.expectApproxEqAbs(0.55, e.cv.zoom, 1e-6);
+    try testing.expectApproxEqAbs(48, e.cv.pan.x, 1e-3);
+    try testing.expectApproxEqAbs(80, e.cv.pan.y, 1e-3);
+}
+
+test "plain and ⌘ shortcuts pick tools, select, duplicate, redo and hold Space" {
+    var e = try testEditor();
+    defer e.deinit();
+    const vp: Vec2 = .{ .x = 800, .y = 600 };
+    inline for (.{ .{ "t", .text }, .{ "e", .ellipse }, .{ "R", .rect }, .{ "o", .ellipse }, .{ "v", .select } }) |k| {
+        try testing.expectEqual(.handled, try e.key(k[0], .{}, vp));
+        try testing.expectEqual(k[1], e.cv.tool);
+    }
+    try testing.expectEqual(.unhandled, try e.key("r", .{ .alt = true }, vp));
+    try testing.expectEqual(.unhandled, try e.key("AVeryLongKeyName!", .{}, vp));
+    try testing.expectEqual(.unhandled, try e.key("F5", .{}, vp));
+    try testing.expectEqual(.select, e.cv.tool);
+    try testing.expectEqual(.open, try e.key("o", .{ .ctrl = true }, vp));
+    try testing.expectEqual(.new, try e.key("n", .{ .ctrl = true }, vp));
+    try testing.expectEqual(.unhandled, try e.key("n", .{ .ctrl = true, .shift = true }, vp));
+
+    const a = try e.doc.addShape(.rect, 0, 0, 10, 10);
+    const hidden = try e.doc.addShape(.rect, 20, 0, 10, 10);
+    try e.set(hidden, .visible, .{ .flag = false });
+    e.endUpdate();
+    try testing.expectEqual(.handled, try e.key("a", .{ .ctrl = true }, vp));
+    try testing.expectEqualSlices(Id, &.{a}, e.doc.selection.items);
+    try testing.expectEqual(.handled, try e.key("ArrowUp", .{}, vp));
+    try testing.expectEqual(-1, e.doc.find(a).?.y);
+    try testing.expectEqual(.handled, try e.key("ArrowDown", .{ .shift = true }, vp));
+    try testing.expectEqual(9, e.doc.find(a).?.y);
+
+    try testing.expectEqual(.handled, try e.key("d", .{ .ctrl = true }, vp));
+    try testing.expectEqual(3, e.doc.shapes.items.len);
+    const copy = e.doc.selection.items[0];
+    try testing.expect(copy != a and copy != hidden);
+    try testing.expectEqual(.handled, try e.key("z", .{ .ctrl = true }, vp));
+    try testing.expectEqual(null, e.doc.indexOf(copy));
+    try testing.expectEqual(.handled, try e.key("y", .{ .ctrl = true }, vp));
+    try testing.expect(e.doc.indexOf(copy) != null);
+
+    // Enter edits text only; Escape drops the selection and the tool.
+    try testing.expectEqual(.handled, try e.key("Enter", .{}, vp));
+    try testing.expectEqual(null, e.editing);
+    e.cv.tool = .rect;
+    try testing.expectEqual(.handled, try e.key("Escape", .{}, vp));
+    try testing.expectEqual(0, e.doc.selection.items.len);
+    try testing.expectEqual(.select, e.cv.tool);
+    try testing.expectEqual(.handled, try e.key("Delete", .{}, vp));
+    try testing.expectEqual(3, e.doc.shapes.items.len);
+
+    // Space held makes a left drag pan, and survives opening another design.
+    try testing.expectEqual(.handled, try e.key(" ", .{}, vp));
+    try e.exampleDocument();
+    try testing.expect(e.doc.shapes.items.len > 0 and !e.dirty() and !e.doc.canUndo());
+    try testing.expect(e.cv.space);
+    try e.pointerDown(.{ .x = 10, .y = 10 }, .left, .{ .space = true });
+    try e.pointerMove(.{ .x = 40, .y = 30 }, .{ .space = true });
+    try e.pointerUp(.{ .x = 40, .y = 30 }, .{ .space = true });
+    try testing.expectEqual(.{ 30, 20 }, .{ e.cv.pan.x, e.cv.pan.y });
+    try testing.expect(!e.dirty());
+    try testing.expect(!e.keyUp("Shift"));
+    try testing.expect(e.cv.space);
+    try testing.expect(e.keyUp(" "));
+    try testing.expect(!e.cv.space);
+}
