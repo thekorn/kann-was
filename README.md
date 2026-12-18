@@ -30,6 +30,33 @@ python3 -m http.server 8000 -d zig-out/web   # then open http://localhost:8000
 
 Opening `index.html` straight from disk doesn't work, because browsers load WebAssembly and JavaScript modules only over HTTP. Save and Export SVG download the file. Open… picks a `.kannwas` file, and you can also drop one on the window. Shortcuts use ⌘ on macOS and Ctrl elsewhere. `web/renderer-test.html` draws the poster without the WebAssembly core, for checking the renderer alone.
 
+## Design files
+
+Designs are `.kannwas` files: plain UTF-8 text that diffs and merges well in Git. The first line names the version.
+
+Version 2, modeled on the [Elyx format](https://elyx.design/docs/get-started/the-elyx-format), keeps the structure of a design. It has named token groups for colors, numbers and strings, and layers nested in frames. Any top-level layer is a component: an instance names it after `:` and lists only what differs, including overrides of its children's properties. `examples/components.kannwas` shows all of it:
+
+```text
+colors = tokens {ink: #1F1B16, coral: #FF6B4A, accent: coral}
+
+export button = frame {
+  width: 220,
+  height: 64,
+  fill: colors.ink
+
+  label = text {top: 20, width: 220, height: 24, contents: "Button", align: .center}
+}
+
+cancel = frame : button {
+  left: 250,
+  label {contents: "Maybe later"}
+}
+```
+
+The editor still works on a flat list of layers, so saving merges your edits back into that structure. A field you change is written where it belongs: on the instance when you edit an instance, or on the component, which every instance that doesn't override the field follows on reopen. Fields you don't touch keep their token references. A deleted layer that instances still need is kept hidden instead of removed. A deleted frame passes its children up, and a deleted instance turns its remaining parts into plain layers. New layers go at the top level.
+
+The editor refuses any file it couldn't save without losing something, and names the line and the reason. That includes unknown or circular references, values of the wrong type, and Elyx constructs it can't keep yet, such as `import`, `@variants` or `padding`. Version 1 files, with one shape per line, still open, and save as version 1. New designs are saved as version 1 for now.
+
 ## Development environment
 
 The toolchain comes from [devenv](https://devenv.sh), so everyone gets the same Zig (0.17) and zls, pinned in `devenv.lock`. Install [Nix](https://nixos.org/download) and [devenv](https://devenv.sh/getting-started/), then work from the repository root.
