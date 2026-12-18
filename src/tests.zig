@@ -165,3 +165,44 @@ test "moving a frame with arrows or the inspector carries its children" {
     try std.testing.expectEqual(121, state.doc.find(child).?.x);
     try std.testing.expectEqual(101, state.doc.find(frame).?.x);
 }
+
+test "moving a component instance carries its label, in the editor and the saved file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const path = try std.mem.print(&buf, ".zig-cache/tmp/{s}/components.kannwas", .{tmp.sub_path});
+    const orig = try std.Io.Dir.cwd().readFileAlloc(io, "examples/components.kannwas", gpa, .limited(1 << 20));
+    defer gpa.free(orig);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = orig });
+
+    var state = try App.init(gpa, io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    state.openPath(path);
+    t.settle(0.1);
+    var cancel: ?u32 = null;
+    for (state.doc.shapes.items) |sh| if (std.mem.eql(u8, sh.name, "cancel")) {
+        cancel = sh.id;
+    };
+    var label: ?u32 = null;
+    for (state.doc.shapes.items) |sh| if (sh.parent == cancel.?) {
+        label = sh.id;
+    };
+    const button_x = state.doc.find(cancel.?).?.x;
+    const label_x = state.doc.find(label.?).?.x;
+
+    try state.doc.select(cancel.?);
+    t.key(.right); // GTK delivers arrows as named keys
+    _ = t.shortcut(.{ .key = ui.Shortcut.right, .shift = true });
+    try std.testing.expectEqual(button_x + 11, state.doc.find(cancel.?).?.x);
+    try std.testing.expectEqual(label_x + 11, state.doc.find(label.?).?.x);
+
+    state.saveTo(path);
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+    defer gpa.free(saved);
+    try std.testing.expect(std.mem.find(u8, saved, "left: 261,") != null);
+    try std.testing.expect(std.mem.find(u8, saved, "label {contents: copy.cancel, fill: colors.ink}") != null);
+}
