@@ -566,3 +566,115 @@ test "an instance overrides any child of its component, not only the first" {
     try testing.expectEqualStrings("News", shapeNamed(&r.doc, "title", 1).text);
     try testing.expectEqualStrings("Hello", shapeNamed(&r.doc, "body", 1).text);
 }
+
+test "short value forms open as full values and save in one form" {
+    const text =
+        \\kannwas 2
+        \\
+        \\x = frame {left: 12px, top: -2.5, width: 1e1, height: 4, fill: #FFF, stroke: #11223344}
+        \\
+        \\t = text {width: 10, height: 10, contents: "a\tb \"q\"\\", fill: none, align: .center}
+        \\
+    ;
+    var o = try openOk(text);
+    defer o.deinit();
+    const x = shapeNamed(&o.doc, "x", 0);
+    try testing.expectEqual(@as(f32, 12), x.x);
+    try testing.expectEqual(@as(f32, -2.5), x.y);
+    try testing.expectEqual(@as(f32, 10), x.w);
+    try testing.expectEqual(document.Color.hex(0xFFFFFF), x.fill.?);
+    try testing.expectEqual(document.Color{ .r = 0x11, .g = 0x22, .b = 0x33, .a = 0x44 }, x.stroke.?);
+    const t = shapeNamed(&o.doc, "t", 0);
+    try testing.expectEqualStrings("a\tb \"q\"\\", t.text);
+    try testing.expect(t.fill == null);
+    try testing.expectEqual(document.TextAlign.center, t.text_align);
+
+    const bytes = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(
+        \\kannwas 2
+        \\
+        \\x = frame {left: 12, top: -2.5, width: 10, height: 4, fill: #FFFFFF, stroke: #11223344}
+        \\
+        \\t = text {width: 10, height: 10, contents: "a\tb \"q\"\\", fill: none, align: .center}
+        \\
+    , bytes);
+}
+
+test "comments stay with what they precede when the design is edited" {
+    const text =
+        \\kannwas 2
+        \\
+        \\// Brand colors.
+        \\colors = tokens {
+        \\  // The darkest ink.
+        \\  ink: #111111
+        \\  // More to come.
+        \\}
+        \\
+        \\// The card.
+        \\card = frame {
+        \\  // Kept wide for the title.
+        \\  width: 300,
+        \\  height: 200,
+        \\  fill: colors.ink
+        \\
+        \\  // The heading.
+        \\  title = text {width: 300, height: 20, contents: "Hi"}
+        \\  // End of card.
+        \\}
+        \\
+        \\// End of file.
+        \\
+    ;
+    var o = try openOk(text);
+    defer o.deinit();
+    const untouched = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(untouched);
+    try testing.expectEqualStrings(text, untouched);
+
+    (try o.doc.edit(shapeNamed(&o.doc, "card", 0).id)).h = 250;
+    try o.doc.setText(shapeNamed(&o.doc, "title", 0).id, "Hello");
+    const bytes = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(bytes);
+    const taller = try std.mem.replaceOwned(u8, testing.allocator, text, "height: 200", "height: 250");
+    defer testing.allocator.free(taller);
+    const want = try std.mem.replaceOwned(u8, testing.allocator, taller, "\"Hi\"", "\"Hello\"");
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, bytes);
+}
+
+test "artboard edits keep the token references they did not change" {
+    const text =
+        \\kannwas 2
+        \\
+        \\colors = tokens {
+        \\  paper: #F5F1EA
+        \\}
+        \\
+        \\sizes = tokens {
+        \\  wide: 1280
+        \\}
+        \\
+        \\artboard {width: sizes.wide, height: 800, background: colors.paper}
+        \\
+    ;
+    var o = try openOk(text);
+    defer o.deinit();
+    try testing.expectEqual(@as(f32, 1280), o.doc.width);
+    try testing.expectEqual(@as(f32, 800), o.doc.height);
+    try testing.expectEqual(document.Color.hex(0xF5F1EA), o.doc.background.?);
+
+    o.doc.background = document.Color.hex(0x000000);
+    const bytes = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(bytes);
+    try expectContains(bytes, "\nartboard {width: sizes.wide, height: 800, background: #000000}\n");
+
+    // A design without an artboard gains one, first, once it differs.
+    var plain = try openOk("kannwas 2\n\nx = frame {width: 1, height: 1}\n");
+    defer plain.deinit();
+    plain.doc.height = 900;
+    const grown = try saveToString(&plain.doc, plain.source);
+    defer testing.allocator.free(grown);
+    try testing.expectEqualStrings("kannwas 2\n\nartboard {height: 900}\n\nx = frame {width: 1, height: 1}\n", grown);
+}
