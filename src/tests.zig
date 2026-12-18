@@ -16,6 +16,7 @@ test {
     _ = @import("wasm.zig");
     _ = @import("lsp.zig");
     _ = @import("mcp_tool.zig");
+    _ = @import("mcp_edit.zig");
 }
 
 const gpa = std.testing.allocator;

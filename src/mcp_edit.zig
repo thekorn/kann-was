@@ -1,0 +1,1275 @@
+//! MCP tools that edit the design open in the editor, live: create, change,
+//! move, nest, reorder, duplicate and delete layers, select them, set up the
+//! artboard, undo and redo, and compose whole designs in one batch.
+//!
+//! Every call that changes the design is one undo step, a batch included.
+//! A call that fails changes nothing: not the design, not its history and
+//! not its unsaved state. Layers use the field names the inspection tools
+//! report, with absolute positions in document units.
+//!
+//! Edits keep what a v2 save can express. Layers nest only in plain
+//! frames, never inside a component instance, and a layer the design file
+//! already places keeps its parent. Reordering moves a layer with all its
+//! children among its siblings, so the order survives saving.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const json = std.json;
+const document = @import("document.zig");
+const Document = document.Document;
+const Shape = document.Shape;
+const Color = document.Color;
+const Kind = document.Kind;
+const TextAlign = document.TextAlign;
+const Id = document.Id;
+const source = @import("source.zig");
+const storage = @import("storage.zig");
+const mcp_tool = @import("mcp_tool.zig");
+const Live = mcp_tool.Live;
+const Tool = mcp_tool.Tool;
+const Result = mcp_tool.Result;
+
+/// The most operations one `apply_batch` call may hold.
+pub const max_batch = 1000;
+
+// ---- tools -------------------------------------------------------------
+
+const Op = enum {
+    create_layer,
+    update_layer,
+    move_layers,
+    set_parent,
+    reorder_layer,
+    duplicate_layers,
+    delete_layers,
+    set_selection,
+    set_canvas,
+    undo,
+    redo,
+    apply_batch,
+};
+
+pub const tools: []const Tool = &.{
+    .{
+        .name = "create_layer",
+        .title = "Create a layer",
+        .description = "Adds a frame, ellipse or text layer on top of the design, or on top of the children of `parent`, and selects it. " ++
+            "Positions are absolute document units. Unset properties take the editor's defaults for the kind. " ++
+            "`children` creates layers inside a new frame, later ones on top. Returns the new `id` and every created id in `ids`.",
+        .input_schema = obj(create_props, "[\"kind\"]"),
+        .read_only = false,
+        .call = callFor(.create_layer),
+    },
+    .{
+        .name = "update_layer",
+        .title = "Change a layer",
+        .description = "Sets any of a layer's properties: name, text, style, position or size. " ++
+            "Setting x or y moves the layer's children with it; width and height do not scale them. " ++
+            "corner_radius applies to frames only; text, font_size and align to text only. Returns the layer.",
+        .input_schema = obj(layer_target ++ "," ++ style_props, "[]"),
+        .read_only = false,
+        .idempotent = true,
+        .call = callFor(.update_layer),
+    },
+    .{
+        .name = "move_layers",
+        .title = "Move layers",
+        .description = "Moves layers by dx, dy, each with its children, and each once even when a layer and its parent are both listed.",
+        .input_schema = obj(
+            \\"ids":{"type":"array","items":
+        ++ layer_ref ++
+            \\,"minItems":1},"dx":{"type":"number"},"dy":{"type":"number"}
+        , "[\"ids\"]"),
+        .read_only = false,
+        .call = callFor(.move_layers),
+    },
+    .{
+        .name = "set_parent",
+        .title = "Nest or unnest a layer",
+        .description = "Puts a layer, with its children, inside frame `parent` on top of its children, or at the top level when parent is null. " ++
+            "The layer keeps its place on the artboard. Only plain frames hold layers: not ellipses, text or component instances. " ++
+            "A layer the design file already places keeps its parent; duplicate it and nest the copy instead.",
+        .input_schema = obj(layer_target ++
+            \\,"parent":{"description":"A frame, or null for the top level","oneOf":[{"type":"null"},
+        ++ layer_ref ++ "]}", "[\"parent\"]"),
+        .read_only = false,
+        .idempotent = true,
+        .call = callFor(.set_parent),
+    },
+    .{
+        .name = "reorder_layer",
+        .title = "Reorder a layer",
+        .description = "Changes a layer's paint order among its siblings, the layers with the same parent, carrying its children along. " ++
+            "Give `position` (front, back, forward or backward), or a sibling to go directly `above` or `below`. Returns the new paint index.",
+        .input_schema = obj(layer_target ++
+            \\,"position":{"enum":["front","back","forward","backward"]},"above":
+        ++ layer_ref ++
+            \\,"below":
+        ++ layer_ref, "[]"),
+        .read_only = false,
+        .call = callFor(.reorder_layer),
+    },
+    .{
+        .name = "duplicate_layers",
+        .title = "Duplicate layers",
+        .description = "Copies layers with all their children, offset by dx, dy (16 each by default), each copy directly above its original, " ++
+            "and selects the copies. Copies of component instances become plain layers. Returns the copies' ids in the order given.",
+        .input_schema = obj(
+            \\"ids":{"type":"array","items":
+        ++ layer_ref ++
+            \\,"minItems":1},"dx":{"type":"number"},"dy":{"type":"number"}
+        , "[\"ids\"]"),
+        .read_only = false,
+        .call = callFor(.duplicate_layers),
+    },
+    .{
+        .name = "delete_layers",
+        .title = "Delete layers",
+        .description = "Deletes layers and everything inside them. With keep_children, children stay where they are " ++
+            "and join the nearest surviving parent. Undo brings the layers back.",
+        .input_schema = obj(
+            \\"ids":{"type":"array","items":
+        ++ layer_ref ++
+            \\,"minItems":1},"keep_children":{"type":"boolean"}
+        , "[\"ids\"]"),
+        .read_only = false,
+        .destructive = true,
+        .idempotent = true,
+        .call = callFor(.delete_layers),
+    },
+    .{
+        .name = "set_selection",
+        .title = "Select layers",
+        .description = "Replaces the editor's selection with `ids`, or adds or removes them. The last id becomes the primary selection, " ++
+            "which the inspector shows. Selection is not an undoable change. Returns the selection.",
+        .input_schema = obj(
+            \\"ids":{"type":"array","items":
+        ++ layer_ref ++
+            \\},"mode":{"enum":["replace","add","remove"]}
+        , "[\"ids\"]"),
+        .read_only = false,
+        .idempotent = true,
+        .call = callFor(.set_selection),
+    },
+    .{
+        .name = "set_canvas",
+        .title = "Set up the artboard",
+        .description = "Sets the width, height and background color of the artboard (null for transparent).",
+        .input_schema = obj(canvas_props, "[]"),
+        .read_only = false,
+        .idempotent = true,
+        .call = callFor(.set_canvas),
+    },
+    .{
+        .name = "undo",
+        .title = "Undo",
+        .description = "Undoes the last change, made in the editor or by a tool. A batch undoes as one step.",
+        .input_schema = obj("", "[]"),
+        .read_only = false,
+        .call = callFor(.undo),
+    },
+    .{
+        .name = "redo",
+        .title = "Redo",
+        .description = "Redoes the last undone change.",
+        .input_schema = obj("", "[]"),
+        .read_only = false,
+        .call = callFor(.redo),
+    },
+    .{
+        .name = "apply_batch",
+        .title = "Apply a batch of edits",
+        .description = "Runs edit operations in order as one undo step, to compose or rework a whole design at once. " ++
+            "Each operation names a `tool` (create_layer, update_layer, move_layers, set_parent, reorder_layer, duplicate_layers, " ++
+            "delete_layers, set_selection or set_canvas) and takes that tool's arguments. A create_layer can set `ref`, a name that later " ++
+            "operations use in place of the new layer's id. When any operation fails, nothing changes and the error names it. " ++
+            "Returns each operation's result and the ids of the refs.",
+        .input_schema = obj(
+            \\"operations":{"type":"array","minItems":1,"maxItems":1000,"items":{"type":"object","properties":{"tool":{"enum":
+            \\["create_layer","update_layer","move_layers","set_parent","reorder_layer","duplicate_layers","delete_layers","set_selection","set_canvas"]}},
+            \\"required":["tool"]}}
+        , "[\"operations\"]"),
+        .read_only = false,
+        .call = callFor(.apply_batch),
+    },
+};
+
+/// A layer: its id, its v2 path such as "card/ok/label", or a batch ref.
+const layer_ref =
+    \\{"oneOf":[{"type":"integer","minimum":1},{"type":"string","minLength":1}],"description":"A layer id, its v2 path such as \"card/ok\", or a ref from earlier in the batch"}
+;
+
+const layer_target =
+    \\"id":
+++ layer_ref ++
+    \\,"path":{"type":"string","description":"The layer's v2 path, in place of id"}
+;
+
+const color =
+    \\{"type":["string","null"],"pattern":"^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$","description":"#RRGGBB or #RRGGBBAA, or null for none"}
+;
+
+const style_props =
+    \\"name":{"type":"string","minLength":1},
+    \\"x":{"type":"number"},"y":{"type":"number"},
+    \\"width":{"type":"number","minimum":0},"height":{"type":"number","minimum":0},
+    \\"fill":
+++ color ++
+    \\,"stroke":
+++ color ++
+    \\,"stroke_width":{"type":"number","minimum":0},
+    \\"opacity":{"type":"number","minimum":0,"maximum":1},
+    \\"corner_radius":{"type":"number","minimum":0,"description":"Frames only"},
+    \\"text":{"type":"string","description":"Text layers only"},
+    \\"font_size":{"type":"number","exclusiveMinimum":0,"description":"Text layers only"},
+    \\"align":{"enum":["left","center","right"],"description":"Text layers only"},
+    \\"visible":{"type":"boolean"},"locked":{"type":"boolean"}
+;
+
+const create_props =
+    \\"kind":{"enum":["frame","ellipse","text"]},
+    \\"parent":
+++ layer_ref ++
+    \\,"ref":{"type":"string","minLength":1,"description":"A name for this layer that later batch operations can use as its id"},
+    \\"children":{"type":"array","items":{"type":"object"},"description":"create_layer arguments for layers inside this frame, without parent"},
+++ style_props;
+
+const canvas_props =
+    \\"width":{"type":"number","exclusiveMinimum":0},"height":{"type":"number","exclusiveMinimum":0},"background":
+++ color;
+
+fn obj(comptime props: []const u8, comptime required: []const u8) []const u8 {
+    return "{\"type\":\"object\",\"properties\":{" ++ props ++ "},\"required\":" ++ required ++ ",\"additionalProperties\":false}";
+}
+
+fn callFor(comptime op: Op) mcp_tool.Call {
+    return struct {
+        fn call(live: *Live, arena: Allocator, args: json.Value) Allocator.Error!Result {
+            return run(live, arena, op, args);
+        }
+    }.call;
+}
+
+// ---- running a call ----------------------------------------------------
+
+const Failure = error{ Invalid, WriteFailed } || Allocator.Error;
+
+const Ctx = struct {
+    live: *Live,
+    doc: *Document,
+    a: Allocator,
+    out: *json.Stringify,
+    /// Batch refs: names for layers created earlier in the call.
+    refs: std.array_hash_map.String(Id) = .empty,
+    message: []const u8 = "",
+
+    /// Records why the call fails, in the caller's terms.
+    fn fail(c: *Ctx, comptime fmt: []const u8, args: anytype) Failure {
+        c.message = try c.a.print(fmt, args);
+        return error.Invalid;
+    }
+};
+
+fn run(live: *Live, arena: Allocator, op: Op, args: json.Value) Allocator.Error!Result {
+    const d = live.doc;
+    if (d.editing) return .{ .fail = "the editor is in the middle of another edit; try again" };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var s: json.Stringify = .{ .writer = &out.writer };
+    var c: Ctx = .{ .live = live, .doc = d, .a = arena, .out = &s };
+
+    // Undo, redo and selection record no edit of their own.
+    const transact = switch (op) {
+        .undo, .redo, .set_selection => false,
+        else => true,
+    };
+    var t: ?Document.Transaction = if (transact) try d.begin() else null;
+    dispatch(&c, op, args) catch |err| {
+        if (t) |*tr| d.abort(tr);
+        return switch (err) {
+            error.Invalid => .{ .fail = c.message },
+            error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
+        };
+    };
+    if (t) |*tr| _ = d.commit(tr);
+    return .{ .ok = out.written() };
+}
+
+fn dispatch(c: *Ctx, op: Op, value: json.Value) Failure!void {
+    const args = try Args.init(c, value, @tagName(op));
+    switch (op) {
+        .create_layer => {
+            var ids: std.ArrayList(Id) = .empty;
+            const id = try create(c, args, null, &ids);
+            try c.out.beginObject();
+            try c.out.objectField("id");
+            try c.out.write(id);
+            try c.out.objectField("ids");
+            try c.out.write(ids.items);
+            try c.out.endObject();
+        },
+        .update_layer => try update(c, args),
+        .move_layers => try moveLayers(c, args),
+        .set_parent => try setParent(c, args),
+        .reorder_layer => try reorder(c, args),
+        .duplicate_layers => try duplicate(c, args),
+        .delete_layers => try delete(c, args),
+        .set_selection => try setSelection(c, args),
+        .set_canvas => try setCanvas(c, args),
+        .undo, .redo => try history(c, args, op == .undo),
+        .apply_batch => try batch(c, args),
+    }
+}
+
+// ---- arguments ---------------------------------------------------------
+
+const Args = struct {
+    c: *Ctx,
+    map: ?json.ObjectMap,
+    /// The tool or batch operation, for messages.
+    what: []const u8,
+
+    fn init(c: *Ctx, value: json.Value, what: []const u8) Failure!Args {
+        return switch (value) {
+            .null => .{ .c = c, .map = null, .what = what },
+            .object => |m| .{ .c = c, .map = m, .what = what },
+            else => c.fail("{s} takes an object of arguments", .{what}),
+        };
+    }
+
+    fn get(a: Args, key: []const u8) ?json.Value {
+        const m = a.map orelse return null;
+        return m.get(key);
+    }
+
+    /// Fails on any argument not in `allowed`, so a misspelled property is
+    /// not silently ignored.
+    fn only(a: Args, allowed: []const []const u8) Failure!void {
+        const m = a.map orelse return;
+        next: for (m.keys()) |k| {
+            for (allowed) |x| if (std.mem.eql(u8, k, x)) continue :next;
+            return a.c.fail("{s} has no argument \"{s}\"", .{ a.what, k });
+        }
+    }
+
+    fn number(a: Args, key: []const u8) Failure!?f32 {
+        const v = a.get(key) orelse return null;
+        const f: f64 = switch (v) {
+            .integer => |i| @floatFromInt(i),
+            .float => |x| x,
+            else => return a.c.fail("{s} needs a number for {s}", .{ a.what, key }),
+        };
+        const x: f32 = @floatCast(f);
+        if (!std.math.isFinite(x)) return a.c.fail("{s} is too large in {s}", .{ key, a.what });
+        return x;
+    }
+
+    /// A number from `min` up, or above `min` when `exclusive`.
+    fn atLeast(a: Args, key: []const u8, min: f32, exclusive: bool) Failure!?f32 {
+        const x = try a.number(key) orelse return null;
+        if (x < min or (exclusive and x == min))
+            return a.c.fail("{s} must be {s} {d}, not {d}", .{ key, if (exclusive) "more than" else "at least", min, x });
+        return x;
+    }
+
+    fn string(a: Args, key: []const u8) Failure!?[]const u8 {
+        const v = a.get(key) orelse return null;
+        if (v != .string) return a.c.fail("{s} needs a string for {s}", .{ a.what, key });
+        return v.string;
+    }
+
+    fn boolean(a: Args, key: []const u8) Failure!?bool {
+        const v = a.get(key) orelse return null;
+        if (v != .bool) return a.c.fail("{s} needs true or false for {s}", .{ a.what, key });
+        return v.bool;
+    }
+
+    fn oneOf(a: Args, comptime E: type, key: []const u8) Failure!?E {
+        const s = try a.string(key) orelse return null;
+        return std.meta.stringToEnum(E, s) orelse a.c.fail("{s} can't be \"{s}\"", .{ key, s });
+    }
+
+    /// Absent is null; JSON null is a color of null (none).
+    fn color(a: Args, key: []const u8) Failure!??Color {
+        const v = a.get(key) orelse return null;
+        if (v == .null) return @as(?Color, null);
+        if (v == .string) if (source.parseColor(v.string)) |col| return col;
+        return a.c.fail("{s} must be a color such as \"#FF6B4A\" or \"#FF6B4A80\", or null", .{key});
+    }
+
+    /// The layer an argument names, or null when it is absent or null.
+    fn layer(a: Args, key: []const u8) Failure!?Id {
+        const v = a.get(key) orelse return null;
+        if (v == .null) return null;
+        return try resolve(a.c, v);
+    }
+
+    fn layers(a: Args, key: []const u8) Failure![]Id {
+        const v = a.get(key) orelse return a.c.fail("{s} needs {s}", .{ a.what, key });
+        if (v != .array) return a.c.fail("{s} needs a list of layers for {s}", .{ a.what, key });
+        const ids = try a.c.a.alloc(Id, v.array.items.len);
+        for (v.array.items, ids) |item, *id| id.* = try resolve(a.c, item);
+        return ids;
+    }
+
+    /// The layer the call is about: `id`, or `path`.
+    fn target(a: Args) Failure!Id {
+        if (a.get("id")) |v| return resolve(a.c, v);
+        if (a.get("path")) |v| return resolve(a.c, v);
+        return a.c.fail("{s} needs the layer's id or path", .{a.what});
+    }
+};
+
+/// A layer from an id, a batch ref or a v2 path.
+fn resolve(c: *Ctx, v: json.Value) Failure!Id {
+    switch (v) {
+        .integer => |i| {
+            if (i >= 1 and i <= std.math.maxInt(Id)) if (c.doc.indexOf(@intCast(i)) != null) return @intCast(i);
+            return c.fail("no layer with id {d}", .{i});
+        },
+        .string => |s| {
+            if (c.refs.get(s)) |id| {
+                if (c.doc.indexOf(id) == null) return c.fail("layer \"{s}\" was deleted earlier in the batch", .{s});
+                return id;
+            }
+            if (findPath(c.live.source, s)) |id| if (c.doc.indexOf(id) != null) return id;
+            return c.fail("no layer with the path or ref \"{s}\"", .{s});
+        },
+        else => return c.fail("a layer is an id number, a path or a ref string", .{}),
+    }
+}
+
+/// The layer at a v2 path such as "card/ok/label": a top-level layer, then
+/// the names of children down from it. Layers added since the design was
+/// last opened or saved have no path yet.
+fn findPath(src: *storage.Source, path: []const u8) ?Id {
+    var it = std.mem.splitScalar(u8, path, '/');
+    const first = it.first();
+    var e = for (src.items.items) |item| {
+        if (item == .layer and std.mem.eql(u8, item.layer.name, first)) break item.layer.entry orelse return null;
+    } else return null;
+    while (it.next()) |name| {
+        e = for (e.children) |child| {
+            if (std.mem.eql(u8, child.head.name, name)) break child;
+        } else return null;
+    }
+    return if (e.id == 0) null else e.id;
+}
+
+// ---- operations --------------------------------------------------------
+
+const style_keys = [_][]const u8{ "name", "x", "y", "width", "height", "fill", "stroke", "stroke_width", "opacity", "corner_radius", "text", "font_size", "align", "visible", "locked" };
+const target_keys = [_][]const u8{ "id", "path" };
+
+/// Drops the UnknownShape a Document method cannot return for a layer the
+/// call has already found.
+fn must(result: anytype) Allocator.Error!@typeInfo(@TypeOf(result)).error_union.payload {
+    return result catch |err| switch (err) {
+        error.UnknownShape => unreachable,
+        else => |e| e,
+    };
+}
+
+fn shapeOf(c: *Ctx, id: Id) *Shape {
+    return c.doc.find(id).?;
+}
+
+fn kindName(k: Kind) []const u8 {
+    return switch (k) {
+        .rect => "frame",
+        .ellipse => "ellipse",
+        .text => "text",
+    };
+}
+
+/// Whether layers put inside `id` stay inside it when the design is saved:
+/// it is a frame, and not a component instance or part of one, whose
+/// contents come from its component.
+fn checkNest(c: *Ctx, id: Id) Failure!void {
+    const s = shapeOf(c, id);
+    if (s.kind != .rect) return c.fail("only frames hold layers, and \"{s}\" ({d}) is {s}", .{ s.name, id, if (s.kind == .text) "text" else "an ellipse" });
+    const e = c.live.source.entries.get(id) orelse return;
+    if (e.head.base) |base| return c.fail("\"{s}\" ({d}) is an instance of the component \"{s}\", whose layers come from the component", .{ s.name, id, base });
+    if (e.head.kind == null) return c.fail("\"{s}\" ({d}) is part of a component instance, whose layers come from the component", .{ s.name, id });
+}
+
+/// Whether one of `ids` other than `id` is an ancestor of `id`.
+fn insideAny(d: *const Document, ids: []const Id, id: Id) bool {
+    for (ids) |other| if (other != id and d.isDescendant(id, other)) return true;
+    return false;
+}
+
+fn create(c: *Ctx, args: Args, parent_frame: ?Id, ids: *std.ArrayList(Id)) Failure!Id {
+    const d = c.doc;
+    try args.only(&(style_keys ++ [_][]const u8{ "kind", "parent", "ref", "children" }));
+    const kind_name = try args.string("kind") orelse return c.fail("{s} needs kind: frame, ellipse or text", .{args.what});
+    const kind = source.parseKind(kind_name) orelse return c.fail("kind must be frame, ellipse or text, not \"{s}\"", .{kind_name});
+    var parent = parent_frame;
+    if (args.get("parent") != null) {
+        if (parent_frame != null) return c.fail("layers in children are inside the frame that lists them, so they take no parent", .{});
+        parent = try args.layer("parent");
+    }
+    if (parent) |p| try checkNest(c, p);
+    const ref = try args.string("ref");
+    if (ref) |r| if (c.refs.contains(r)) return c.fail("the ref \"{s}\" is already taken", .{r});
+
+    const x = try args.number("x") orelse 0;
+    const y = try args.number("y") orelse 0;
+    const w = try args.atLeast("width", 0, false) orelse if (kind == .text) @as(f32, 240) else 100;
+    const h = try args.atLeast("height", 0, false) orelse if (kind == .text) @as(f32, 32) else 100;
+    const id = try d.addShape(kind, x, y, w, h);
+    try applyStyle(c, args, id);
+    if (parent) |p| {
+        (try must(d.edit(id))).parent = p;
+        try moveBlock(c, id, p, true);
+    }
+    if (ref) |r| try c.refs.put(c.a, r, id);
+    try ids.append(c.a, id);
+
+    if (args.get("children")) |children| {
+        if (children != .array) return c.fail("children must be a list of layers", .{});
+        if (children.array.items.len > 0 and kind != .rect) return c.fail("only frames have children, and this is {s}", .{kindName(kind)});
+        for (children.array.items) |child| _ = try create(c, try Args.init(c, child, "a child layer"), id, ids);
+    }
+    return id;
+}
+
+fn applyStyle(c: *Ctx, args: Args, id: Id) Failure!void {
+    const d = c.doc;
+    const kind = shapeOf(c, id).kind;
+    if (kind != .rect and args.get("corner_radius") != null) return c.fail("corner_radius applies to frames only", .{});
+    if (kind != .text) for ([_][]const u8{ "text", "font_size", "align" }) |key| {
+        if (args.get(key) != null) return c.fail("{s} applies to text layers only", .{key});
+    };
+
+    if (try args.string("name")) |name| {
+        if (name.len == 0) return c.fail("a layer's name can't be empty", .{});
+        try must(d.setName(id, name));
+    }
+    if (try args.string("text")) |text| try must(d.setText(id, text));
+    const x = try args.number("x");
+    const y = try args.number("y");
+    if (x != null or y != null) {
+        const s = shapeOf(c, id);
+        try must(d.moveTo(id, x orelse s.x, y orelse s.y));
+    }
+    if (try args.atLeast("width", 0, false)) |w| (try must(d.edit(id))).w = w;
+    if (try args.atLeast("height", 0, false)) |h| (try must(d.edit(id))).h = h;
+    if (try args.color("fill")) |fill| (try must(d.edit(id))).fill = fill;
+    if (try args.color("stroke")) |stroke| (try must(d.edit(id))).stroke = stroke;
+    if (try args.atLeast("stroke_width", 0, false)) |sw| (try must(d.edit(id))).stroke_width = sw;
+    if (try args.atLeast("opacity", 0, false)) |o| {
+        if (o > 1) return c.fail("opacity must be at most 1, not {d}", .{o});
+        (try must(d.edit(id))).opacity = o;
+    }
+    if (try args.atLeast("corner_radius", 0, false)) |r| (try must(d.edit(id))).corner_radius = r;
+    if (try args.atLeast("font_size", 0, true)) |f| (try must(d.edit(id))).font_size = f;
+    if (try args.oneOf(TextAlign, "align")) |a| (try must(d.edit(id))).text_align = a;
+    if (try args.boolean("visible")) |v| (try must(d.edit(id))).visible = v;
+    if (try args.boolean("locked")) |v| (try must(d.edit(id))).locked = v;
+}
+
+fn update(c: *Ctx, args: Args) Failure!void {
+    try args.only(&(target_keys ++ style_keys));
+    const id = try args.target();
+    try applyStyle(c, args, id);
+    try writeLayer(c, shapeOf(c, id).*);
+}
+
+fn moveLayers(c: *Ctx, args: Args) Failure!void {
+    try args.only(&.{ "ids", "dx", "dy" });
+    const ids = try args.layers("ids");
+    const dx = try args.number("dx") orelse 0;
+    const dy = try args.number("dy") orelse 0;
+    for (ids, 0..) |id, i| {
+        // Once each, and not again inside a moved parent.
+        if (std.mem.findScalar(Id, ids[0..i], id) != null or insideAny(c.doc, ids, id)) continue;
+        try must(c.doc.moveBy(id, dx, dy));
+    }
+    try writeIds(c, "ids", ids);
+}
+
+fn setParent(c: *Ctx, args: Args) Failure!void {
+    const d = c.doc;
+    try args.only(&(target_keys ++ [_][]const u8{"parent"}));
+    const id = try args.target();
+    if (args.get("parent") == null) return c.fail("set_parent needs parent: a frame, or null for the top level", .{});
+    const parent = try args.layer("parent");
+    const s = shapeOf(c, id);
+    if (std.meta.eql(s.parent, parent)) return writeLayer(c, s.*);
+    if (c.live.source.entries.contains(id)) return c.fail("\"{s}\" ({d}) keeps its parent because the design file places it there, " ++
+        "and a save would put it back; duplicate it and nest the copy instead", .{ s.name, id });
+    if (parent) |p| {
+        if (p == id or d.isDescendant(p, id)) return c.fail("a layer can't go inside itself or its own children", .{});
+        try checkNest(c, p);
+    }
+    // Into a frame: on top of its children. Out to the top level: directly
+    // above the tree it left, so it looks the same.
+    var anchor = parent orelse id;
+    if (parent == null) while (shapeOf(c, anchor).parent) |p| {
+        anchor = p;
+    };
+    (try must(d.edit(id))).parent = parent;
+    try moveBlock(c, id, anchor, true);
+    try writeLayer(c, shapeOf(c, id).*);
+}
+
+const Position = enum { front, back, forward, backward };
+
+fn reorder(c: *Ctx, args: Args) Failure!void {
+    const d = c.doc;
+    try args.only(&(target_keys ++ [_][]const u8{ "position", "above", "below" }));
+    const id = try args.target();
+    const parent = shapeOf(c, id).parent;
+    var given: usize = 0;
+    for ([_][]const u8{ "position", "above", "below" }) |k| given += @intFromBool(args.get(k) != null);
+    if (given != 1) return c.fail("reorder_layer needs exactly one of position, above or below", .{});
+
+    var anchor: ?Id = null;
+    var above = true;
+    if (try args.oneOf(Position, "position")) |pos| {
+        const at = d.indexOf(id).?;
+        var first: ?Id = null;
+        var last: ?Id = null;
+        var before: ?Id = null;
+        var after: ?Id = null;
+        for (d.shapes.items, 0..) |s, i| {
+            if (s.id == id or !std.meta.eql(s.parent, parent)) continue;
+            if (first == null) first = s.id;
+            last = s.id;
+            if (i < at) before = s.id;
+            if (i > at and after == null) after = s.id;
+        }
+        anchor, above = switch (pos) {
+            .front => .{ last, true },
+            .back => .{ first, false },
+            .forward => .{ after, true },
+            .backward => .{ before, false },
+        };
+    } else {
+        above = args.get("above") != null;
+        const other = (try args.layer(if (above) "above" else "below")) orelse return c.fail("give the sibling as an id, path or ref", .{});
+        if (other == id) return c.fail("a layer can't go above or below itself", .{});
+        if (!std.meta.eql(shapeOf(c, other).parent, parent))
+            return c.fail("\"{s}\" and \"{s}\" have different parents; reorder_layer moves a layer among its siblings, and set_parent changes its parent", .{ shapeOf(c, id).name, shapeOf(c, other).name });
+        anchor = other;
+    }
+    if (anchor) |a| try moveBlock(c, id, a, above);
+    try c.out.beginObject();
+    try c.out.objectField("id");
+    try c.out.write(id);
+    try c.out.objectField("index");
+    try c.out.write(d.indexOf(id).?);
+    try c.out.endObject();
+}
+
+/// Moves `id` and its descendants, keeping their order, directly above the
+/// topmost layer of `anchor`'s tree, or directly below `anchor`.
+fn moveBlock(c: *Ctx, id: Id, anchor: Id, above: bool) Failure!void {
+    const d = c.doc;
+    const before = try c.a.alloc(Id, d.shapes.items.len);
+    for (d.shapes.items, before) |s, *b| b.* = s.id;
+    var members: std.ArrayList(bool) = .empty;
+    for (d.shapes.items) |s| try members.append(c.a, s.id == id or d.isDescendant(s.id, id));
+    var block: std.ArrayList(Shape) = .empty;
+    var keep: usize = 0;
+    for (d.shapes.items, members.items) |s, member| {
+        if (member) {
+            try block.append(c.a, s);
+        } else {
+            d.shapes.items[keep] = s;
+            keep += 1;
+        }
+    }
+    d.shapes.items.len = keep;
+    var at = d.indexOf(anchor).?;
+    if (above) {
+        for (d.shapes.items, 0..) |s, i| if (s.id == anchor or d.isDescendant(s.id, anchor)) {
+            at = i;
+        };
+        at += 1;
+    }
+    // The removed layers left room, so this cannot allocate.
+    d.shapes.insertSliceAssumeCapacity(at, block.items);
+    for (d.shapes.items, before) |s, b| if (s.id != b) {
+        d.revision += 1;
+        break;
+    };
+}
+
+fn duplicate(c: *Ctx, args: Args) Failure!void {
+    const d = c.doc;
+    try args.only(&.{ "ids", "dx", "dy" });
+    const ids = try args.layers("ids");
+    const dx = try args.number("dx") orelse 16;
+    const dy = try args.number("dy") orelse 16;
+    for (ids) |id| {
+        const p = shapeOf(c, id).parent orelse continue;
+        if (insideAny(d, ids, id)) continue;
+        checkNest(c, p) catch |err| {
+            if (err != error.Invalid) return err;
+            return c.fail("a copy of \"{s}\" ({d}) could not stay where it is: {s}", .{ shapeOf(c, id).name, id, c.message });
+        };
+    }
+    d.clearSelection();
+    for (ids) |id| try d.addToSelection(id);
+    try d.duplicateSelection();
+    try d.moveSelectionBy(dx - 16, dy - 16);
+    try writeIds(c, "ids", d.selection.items);
+}
+
+fn delete(c: *Ctx, args: Args) Failure!void {
+    const d = c.doc;
+    try args.only(&.{ "ids", "keep_children" });
+    const ids = try args.layers("ids");
+    const keep_children = try args.boolean("keep_children") orelse false;
+    var gone: std.ArrayList(Id) = .empty;
+    for (d.shapes.items) |s| {
+        const listed = std.mem.findScalar(Id, ids, s.id) != null;
+        if (listed or (!keep_children and insideAny(d, ids, s.id))) try gone.append(c.a, s.id);
+    }
+    for (gone.items) |id| try must(d.remove(id));
+    try writeIds(c, "deleted", gone.items);
+}
+
+fn setSelection(c: *Ctx, args: Args) Failure!void {
+    const d = c.doc;
+    try args.only(&.{ "ids", "mode" });
+    const ids = try args.layers("ids");
+    const mode = try args.oneOf(enum { replace, add, remove }, "mode") orelse .replace;
+    if (mode == .replace) d.clearSelection();
+    for (ids) |id| switch (mode) {
+        .replace, .add => try d.addToSelection(id),
+        .remove => if (d.isSelected(id)) try d.toggleSelected(id),
+    };
+    try writeIds(c, "selection", d.selection.items);
+}
+
+fn setCanvas(c: *Ctx, args: Args) Failure!void {
+    const d = c.doc;
+    try args.only(&.{ "width", "height", "background" });
+    const w = try args.atLeast("width", 0, true);
+    const h = try args.atLeast("height", 0, true);
+    const bg = try args.color("background");
+    // Direct writes: the open transaction holds the undo step.
+    if (w) |x| if (x != d.width) {
+        d.width = x;
+        d.revision += 1;
+    };
+    if (h) |x| if (x != d.height) {
+        d.height = x;
+        d.revision += 1;
+    };
+    if (bg) |x| if (!std.meta.eql(x, d.background)) {
+        d.background = x;
+        d.revision += 1;
+    };
+    try c.out.beginObject();
+    try c.out.objectField("width");
+    try c.out.print("{d}", .{d.width});
+    try c.out.objectField("height");
+    try c.out.print("{d}", .{d.height});
+    try c.out.objectField("background");
+    try writeColor(c, d.background);
+    try c.out.endObject();
+}
+
+fn history(c: *Ctx, args: Args, back: bool) Failure!void {
+    const d = c.doc;
+    try args.only(&.{});
+    const changed = if (back) try d.undo() else try d.redo();
+    try c.out.beginObject();
+    try c.out.objectField("changed");
+    try c.out.write(changed);
+    try c.out.objectField("can_undo");
+    try c.out.write(d.canUndo());
+    try c.out.objectField("can_redo");
+    try c.out.write(d.canRedo());
+    try c.out.endObject();
+}
+
+fn batch(c: *Ctx, args: Args) Failure!void {
+    try args.only(&.{"operations"});
+    const ops = args.get("operations") orelse return c.fail("apply_batch needs operations", .{});
+    if (ops != .array or ops.array.items.len == 0) return c.fail("operations must be a list of one or more operations", .{});
+    if (ops.array.items.len > max_batch) return c.fail("a batch holds at most {d} operations, not {d}", .{ max_batch, ops.array.items.len });
+    try c.out.beginObject();
+    try c.out.objectField("results");
+    try c.out.beginArray();
+    for (ops.array.items, 1..) |item, n| {
+        runOperation(c, item) catch |err| {
+            if (err != error.Invalid) return err;
+            const tool = if (item == .object) if (item.object.get("tool")) |t| if (t == .string) t.string else "" else "" else "";
+            return c.fail("operation {d}{s}{s}{s} failed, so the batch changed nothing: {s}", .{ n, if (tool.len > 0) " (" else "", tool, if (tool.len > 0) ")" else "", c.message });
+        };
+    }
+    try c.out.endArray();
+    try c.out.objectField("refs");
+    try c.out.beginObject();
+    for (c.refs.keys(), c.refs.values()) |name, id| {
+        try c.out.objectField(name);
+        try c.out.write(id);
+    }
+    try c.out.endObject();
+    try c.out.endObject();
+}
+
+fn runOperation(c: *Ctx, item: json.Value) Failure!void {
+    if (item != .object) return c.fail("an operation is an object with a tool and its arguments", .{});
+    const tool = item.object.get("tool") orelse return c.fail("the operation needs a tool", .{});
+    if (tool != .string) return c.fail("tool must be a tool's name", .{});
+    const op = std.meta.stringToEnum(Op, tool.string) orelse return c.fail("there is no tool \"{s}\"", .{tool.string});
+    switch (op) {
+        .undo, .redo, .apply_batch => return c.fail("{s} can't run inside a batch", .{tool.string}),
+        else => {},
+    }
+    // The operation's arguments are the object without its tool.
+    var copy = item;
+    copy.object = try item.object.clone(c.a);
+    _ = copy.object.orderedRemove("tool");
+    try dispatch(c, op, copy);
+}
+
+// ---- results -----------------------------------------------------------
+
+fn writeIds(c: *Ctx, key: []const u8, ids: []const Id) Failure!void {
+    try c.out.beginObject();
+    try c.out.objectField(key);
+    try c.out.write(ids);
+    try c.out.endObject();
+}
+
+fn writeColor(c: *Ctx, col: ?Color) Failure!void {
+    const x = col orelse return c.out.write(null);
+    if (x.a == 255) {
+        try c.out.print("\"#{X:0>2}{X:0>2}{X:0>2}\"", .{ x.r, x.g, x.b });
+    } else try c.out.print("\"#{X:0>2}{X:0>2}{X:0>2}{X:0>2}\"", .{ x.r, x.g, x.b, x.a });
+}
+
+/// A layer with the fields and names the inspection tools report.
+fn writeLayer(c: *Ctx, s: Shape) Failure!void {
+    const o = c.out;
+    try o.beginObject();
+    try o.objectField("id");
+    try o.write(s.id);
+    try o.objectField("kind");
+    try o.write(kindName(s.kind));
+    try o.objectField("name");
+    try o.write(s.name);
+    try o.objectField("parent");
+    try o.write(s.parent);
+    inline for (.{ "x", "y", "width", "height", "stroke_width", "opacity" }, .{ s.x, s.y, s.w, s.h, s.stroke_width, s.opacity }) |name, v| {
+        try o.objectField(name);
+        try o.print("{d}", .{v});
+    }
+    try o.objectField("fill");
+    try writeColor(c, s.fill);
+    try o.objectField("stroke");
+    try writeColor(c, s.stroke);
+    if (s.kind == .rect) {
+        try o.objectField("corner_radius");
+        try o.print("{d}", .{s.corner_radius});
+    }
+    if (s.kind == .text) {
+        try o.objectField("text");
+        try o.write(s.text);
+        try o.objectField("font_size");
+        try o.print("{d}", .{s.font_size});
+        try o.objectField("align");
+        try o.write(@tagName(s.text_align));
+    }
+    try o.objectField("visible");
+    try o.write(s.visible);
+    try o.objectField("locked");
+    try o.write(s.locked);
+    try o.endObject();
+}
+
+// ---- tests -------------------------------------------------------------
+
+const testing = std.testing;
+
+/// A design open as in the editor, with the tools called as the server
+/// calls them.
+const Harness = struct {
+    opened: storage.Opened,
+    live: Live,
+    arena: std.heap.ArenaAllocator,
+
+    fn open(gpa: Allocator, text: ?[]const u8) !*Harness {
+        const h = try gpa.create(Harness);
+        errdefer gpa.destroy(h);
+        h.opened = if (text) |t| try storage.open(gpa, t, null) else .{ .doc = .init(gpa), .source = try storage.newSource(gpa) };
+        h.live = .{ .gpa = gpa, .doc = &h.opened.doc, .source = h.opened.source };
+        h.arena = .init(gpa);
+        return h;
+    }
+
+    fn deinit(h: *Harness) void {
+        const gpa = h.live.gpa;
+        h.arena.deinit();
+        h.opened.deinit();
+        gpa.destroy(h);
+    }
+
+    fn call(h: *Harness, name: []const u8, args: []const u8) !Result {
+        _ = h.arena.reset(.retain_capacity);
+        const a = h.arena.allocator();
+        const v = try json.parseFromSliceLeaky(json.Value, a, args, .{});
+        for (tools) |t| if (std.mem.eql(u8, t.name, name)) return t.call(&h.live, a, v);
+        return error.NoSuchTool;
+    }
+
+    /// The result of a call that must succeed, parsed.
+    fn ok(h: *Harness, name: []const u8, args: []const u8) !json.Value {
+        switch (try h.call(name, args)) {
+            .ok => |text| return json.parseFromSliceLeaky(json.Value, h.arena.allocator(), text, .{}),
+            .fail => |message| {
+                std.debug.print("{s} failed: {s}\n", .{ name, message });
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+
+    /// A call that must fail, changing nothing, with a message that says `why`.
+    fn fails(h: *Harness, name: []const u8, args: []const u8, why: []const u8) !void {
+        const d = h.live.doc;
+        const shapes = d.shapes.items.len;
+        const undo = d.undo_stack.items.len;
+        const redo = d.redo_stack.items.len;
+        const revision = d.revision;
+        switch (try h.call(name, args)) {
+            .ok => |text| {
+                std.debug.print("{s} should have failed but gave {s}\n", .{ name, text });
+                return error.TestUnexpectedResult;
+            },
+            .fail => |message| if (std.mem.find(u8, message, why) == null) {
+                std.debug.print("expected \"{s}\" in: {s}\n", .{ why, message });
+                return error.TestUnexpectedResult;
+            },
+        }
+        try testing.expectEqual(shapes, d.shapes.items.len);
+        try testing.expectEqual(undo, d.undo_stack.items.len);
+        try testing.expectEqual(redo, d.redo_stack.items.len);
+        try testing.expectEqual(revision, d.revision);
+        try testing.expect(!d.editing);
+    }
+
+    /// The caller frees the result.
+    fn save(h: *Harness) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        errdefer out.deinit();
+        try storage.save(h.live.doc, h.live.source, &out.writer);
+        return out.toOwnedSlice();
+    }
+
+    fn named(h: *Harness, name: []const u8) *Shape {
+        for (h.live.doc.shapes.items) |*s| if (std.mem.eql(u8, s.name, name)) return s;
+        std.debug.panic("no layer {s}", .{name});
+    }
+
+    /// Layer names in paint order, joined by spaces, from `a`.
+    fn order(h: *Harness) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(h.arena.allocator());
+        for (h.live.doc.shapes.items, 0..) |s, i| try out.writer.print("{s}{s}", .{ if (i > 0) " " else "", s.name });
+        return out.written();
+    }
+};
+
+fn field(v: json.Value, name: []const u8) json.Value {
+    return v.object.get(name).?;
+}
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.find(u8, haystack, needle) == null) {
+        std.debug.print("expected to find:\n{s}\nin:\n{s}\n", .{ needle, haystack });
+        return error.TestExpectedContains;
+    }
+}
+
+const with_instance =
+    \\kannwas 2
+    \\
+    \\export button = frame {
+    \\  left: 0,
+    \\  top: 500,
+    \\  width: 100,
+    \\  height: 40
+    \\
+    \\  label = text {top: 10, width: 100, height: 20, contents: "Button"}
+    \\}
+    \\
+    \\card = frame {
+    \\  left: 100,
+    \\  top: 100,
+    \\  width: 400,
+    \\  height: 300
+    \\
+    \\  ok = frame : button {left: 20, top: 200}
+    \\
+    \\  dot = ellipse {left: 10, top: 10, width: 8, height: 8}
+    \\}
+    \\
+;
+
+test "every tool has a unique name and its schemas are JSON objects" {
+    for (tools, 0..) |t, i| {
+        for (tools[0..i]) |other| try testing.expect(!std.mem.eql(u8, t.name, other.name));
+        const parsed = try json.parseFromSlice(json.Value, testing.allocator, t.input_schema, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("object", field(parsed.value, "type").string);
+        try testing.expect(!t.read_only);
+        _ = std.meta.stringToEnum(Op, t.name).?;
+    }
+    try testing.expectEqual(std.enums.values(Op).len, tools.len);
+}
+
+test "a batch composes a nested design as one undo step that saves as v2" {
+    const h = try Harness.open(testing.allocator, null);
+    defer h.deinit();
+    const result = try h.ok("apply_batch",
+        \\{"operations":[
+        \\ {"tool":"set_canvas","width":800,"height":600,"background":"#F5F1EA"},
+        \\ {"tool":"create_layer","kind":"frame","ref":"card","name":"Card","x":100,"y":50,"width":400,"height":300,"fill":"#FFFFFF","corner_radius":24,
+        \\  "children":[
+        \\   {"kind":"text","ref":"title","name":"Title","x":120,"y":70,"width":300,"height":40,"text":"Hello","font_size":32,"fill":"#1F1B16"},
+        \\   {"kind":"frame","ref":"button","name":"Button","x":120,"y":250,"width":160,"height":48,"fill":"#FF6B4A80"}]},
+        \\ {"tool":"create_layer","kind":"text","parent":"button","name":"Label","x":130,"y":262,"width":140,"height":24,"text":"Go","align":"center"},
+        \\ {"tool":"update_layer","id":"title","text":"Hello, world"},
+        \\ {"tool":"create_layer","kind":"ellipse","name":"Sun","x":600,"y":40,"width":120,"height":120}
+        \\]}
+    );
+    try testing.expectEqual(@as(usize, 5), field(result, "results").array.items.len);
+    const refs = field(result, "refs");
+    try testing.expectEqual(@as(i64, 1), field(refs, "card").integer);
+    try testing.expectEqual(@as(i64, 3), field(refs, "button").integer);
+
+    const d = h.live.doc;
+    try testing.expectEqualStrings("Card Title Button Label Sun", try h.order());
+    try testing.expectEqual(@as(f32, 800), d.width);
+    try testing.expectEqual(@as(?Id, 3), h.named("Label").parent);
+    try testing.expectEqual(@as(?Id, 1), h.named("Button").parent);
+    try testing.expectEqual(@as(usize, 1), d.undo_stack.items.len);
+
+    // The file nests the layers, with positions relative to their parent.
+    const bytes = try h.save();
+    defer testing.allocator.free(bytes);
+    try expectContains(bytes, "artboard {width: 800, height: 600, background: #F5F1EA}");
+    try expectContains(bytes, "  title = text {\n    name: \"Title\",\n    left: 20,\n    top: 20,");
+    try expectContains(bytes, "contents: \"Hello, world\"");
+    try expectContains(bytes, "fill: #FF6B4A80");
+    try expectContains(bytes, "    label = text {\n      name: \"Label\",\n      left: 10,\n      top: 12,");
+    var reopened = try storage.open(testing.allocator, bytes, null);
+    defer reopened.deinit();
+    try testing.expectEqual(d.shapes.items.len, reopened.doc.shapes.items.len);
+    for (d.shapes.items, reopened.doc.shapes.items) |a, b| {
+        try testing.expectEqualStrings(a.name, b.name);
+        try testing.expectEqual(a.x, b.x);
+        try testing.expectEqual(a.y, b.y);
+        try testing.expectEqual(a.parent, b.parent);
+    }
+
+    const undone = try h.ok("undo", "{}");
+    try testing.expect(field(undone, "changed").bool and !field(undone, "can_undo").bool);
+    try testing.expectEqual(@as(usize, 0), d.shapes.items.len);
+    try testing.expectEqual(@as(f32, 1280), d.width);
+    _ = try h.ok("redo", "{}");
+    try testing.expectEqualStrings("Card Title Button Label Sun", try h.order());
+    try testing.expect(!field(try h.ok("redo", "{}"), "changed").bool);
+}
+
+test "a failing batch changes nothing and names the operation" {
+    const h = try Harness.open(testing.allocator, null);
+    defer h.deinit();
+    _ = try h.ok("create_layer", "{\"kind\":\"frame\",\"name\":\"Kept\"}");
+    _ = try h.ok("create_layer", "{\"kind\":\"ellipse\"}");
+    _ = try h.ok("undo", "{}"); // leaves a redo step the failure must keep
+    try h.fails("apply_batch",
+        \\{"operations":[{"tool":"create_layer","kind":"text","ref":"t"},{"tool":"update_layer","id":"t","corner_radius":4}]}
+    , "operation 2 (update_layer) failed, so the batch changed nothing: corner_radius applies to frames only");
+    try h.fails("apply_batch",
+        \\{"operations":[{"tool":"delete_layers","ids":[1]},{"tool":"update_layer","id":1,"name":"Gone"}]}
+    , "no layer with id 1");
+    try h.fails("apply_batch", "{\"operations\":[{\"tool\":\"undo\"}]}", "undo can't run inside a batch");
+    try h.fails("apply_batch", "{\"operations\":[{\"tool\":\"create_layer\",\"kind\":\"frame\",\"ref\":\"a\"},{\"tool\":\"create_layer\",\"kind\":\"frame\",\"ref\":\"a\"}]}", "ref \"a\" is already taken");
+    try testing.expectEqualStrings("Kept", h.named("Kept").name);
+    try testing.expect(field(try h.ok("redo", "{}"), "changed").bool);
+}
+
+test "update_layer checks every value and moves children with their frame" {
+    const h = try Harness.open(testing.allocator, with_instance);
+    defer h.deinit();
+    const revision = h.live.doc.revision;
+    try h.fails("update_layer", "{\"path\":\"card/dot\",\"opacity\":2}", "opacity must be at most 1");
+    try h.fails("update_layer", "{\"path\":\"card/dot\",\"text\":\"x\"}", "text applies to text layers only");
+    try h.fails("update_layer", "{\"path\":\"card/dot\",\"background\":\"#000000\"}", "no argument \"background\"");
+    try h.fails("update_layer", "{\"path\":\"card/dot\",\"fill\":\"red\"}", "fill must be a color");
+    try h.fails("update_layer", "{\"path\":\"card/dot\",\"width\":-1}", "width must be at least 0");
+    try h.fails("update_layer", "{\"path\":\"card/nope\",\"x\":1}", "no layer with the path or ref \"card/nope\"");
+    try h.fails("update_layer", "{\"id\":99,\"x\":1}", "no layer with id 99");
+    try h.fails("update_layer", "{\"x\":1}", "needs the layer's id or path");
+    try testing.expectEqual(revision, h.live.doc.revision);
+
+    const card = try h.ok("update_layer", "{\"path\":\"card\",\"x\":150,\"fill\":null,\"stroke\":\"#11223344\",\"name\":\"Main card\"}");
+    try testing.expectEqualStrings("#11223344", field(card, "stroke").string);
+    try testing.expect(field(card, "fill") == .null);
+    try testing.expectEqualStrings("frame", field(card, "kind").string);
+    // The children came along, the instance's label too.
+    try testing.expectEqual(@as(f32, 160), h.named("dot").x);
+    try testing.expectEqual(@as(f32, 170), h.live.doc.find(findPath(h.live.source, "card/ok/label").?).?.x);
+    try testing.expectEqual(@as(usize, 1), h.live.doc.undo_stack.items.len);
+
+    // An instance's child takes an override, keeping the instance.
+    _ = try h.ok("update_layer", "{\"path\":\"card/ok/label\",\"text\":\"OK\",\"align\":\"center\"}");
+    const bytes = try h.save();
+    defer testing.allocator.free(bytes);
+    try expectContains(bytes, "ok = frame : button {\n    left: 20,\n    top: 200\n    label {contents: \"OK\", align: .center}\n  }");
+}
+
+test "nesting keeps to what v2 can save" {
+    const h = try Harness.open(testing.allocator, with_instance);
+    defer h.deinit();
+    try h.fails("set_parent", "{\"path\":\"card/dot\",\"parent\":null}", "keeps its parent because the design file places it there");
+    try h.fails("create_layer", "{\"kind\":\"text\",\"parent\":\"card/ok\"}", "is an instance of the component \"button\"");
+    try h.fails("create_layer", "{\"kind\":\"text\",\"parent\":\"card/ok/label\"}", "only frames hold layers");
+    try h.fails("create_layer", "{\"kind\":\"ellipse\",\"children\":[{\"kind\":\"text\"}]}", "only frames have children");
+    try h.fails("create_layer", "{\"kind\":\"frame\",\"children\":[{\"kind\":\"text\",\"parent\":1}]}", "take no parent");
+    try h.fails("duplicate_layers", "{\"ids\":[\"card/ok/label\"]}", "could not stay where it is");
+
+    // New layers nest in plain frames and move between them.
+    const id = field(try h.ok("create_layer", "{\"kind\":\"frame\",\"name\":\"Badge\",\"x\":400,\"y\":120,\"width\":40,\"height\":40}"), "id").integer;
+    try testing.expectEqual(@as(i64, 7), id);
+    try h.fails("set_parent", "{\"id\":7,\"parent\":7}", "inside itself");
+    _ = try h.ok("create_layer", "{\"kind\":\"text\",\"name\":\"Count\",\"x\":410,\"y\":130,\"parent\":7}");
+    _ = try h.ok("set_parent", "{\"id\":7,\"parent\":\"card\"}");
+    // On top of the card's tree, carrying its text along.
+    try testing.expectEqualStrings("button label card ok label dot Badge Count", try h.order());
+    try h.fails("create_layer", "{\"kind\":\"ellipse\",\"parent\":8}", "only frames hold layers, and \"Count\" (8) is text");
+    try h.fails("set_parent", "{\"id\":7,\"parent\":8}", "inside itself or its own children");
+    // Back to the top level, directly above the tree it left.
+    const top = try h.ok("set_parent", "{\"id\":7,\"parent\":null}");
+    try testing.expect(field(top, "parent") == .null);
+    try testing.expectEqual(@as(f32, 400), h.named("Badge").x);
+    try testing.expectEqualStrings("button label card ok label dot Badge Count", try h.order());
+
+    _ = try h.ok("set_parent", "{\"id\":7,\"parent\":\"card\"}");
+    const nested = try h.save();
+    defer testing.allocator.free(nested);
+    try expectContains(nested, "  badge = frame {\n    name: \"Badge\",\n    left: 300,\n    top: 20,");
+    try expectContains(nested, "    count = text {\n      name: \"Count\",\n      left: 10,");
+    // Saved, the file places it, and it has a path.
+    try h.fails("set_parent", "{\"path\":\"card/badge\",\"parent\":null}", "keeps its parent");
+}
+
+test "reordering moves a layer with its children among its siblings" {
+    const h = try Harness.open(testing.allocator, null);
+    defer h.deinit();
+    _ = try h.ok("apply_batch",
+        \\{"operations":[
+        \\ {"tool":"create_layer","kind":"frame","name":"A","children":[{"kind":"text","name":"a1"},{"kind":"ellipse","name":"a2"}]},
+        \\ {"tool":"create_layer","kind":"frame","name":"B","children":[{"kind":"frame","name":"b1","children":[{"kind":"text","name":"b1x"}]}]},
+        \\ {"tool":"create_layer","kind":"ellipse","name":"C"}
+        \\]}
+    );
+    const steps = h.live.doc.undo_stack.items.len;
+    try testing.expectEqualStrings("A a1 a2 B b1 b1x C", try h.order());
+    _ = try h.ok("reorder_layer", "{\"id\":1,\"position\":\"front\"}");
+    try testing.expectEqualStrings("B b1 b1x C A a1 a2", try h.order());
+    _ = try h.ok("reorder_layer", "{\"id\":1,\"position\":\"backward\"}");
+    try testing.expectEqualStrings("B b1 b1x A a1 a2 C", try h.order());
+    const r = try h.ok("reorder_layer", "{\"id\":7,\"below\":4}");
+    try testing.expectEqual(@as(i64, 0), field(r, "index").integer);
+    try testing.expectEqualStrings("C B b1 b1x A a1 a2", try h.order());
+    _ = try h.ok("reorder_layer", "{\"id\":4,\"above\":1}");
+    try testing.expectEqualStrings("C A a1 a2 B b1 b1x", try h.order());
+    _ = try h.ok("reorder_layer", "{\"id\":2,\"position\":\"forward\"}");
+    try testing.expectEqualStrings("C A a2 a1 B b1 b1x", try h.order());
+    try testing.expectEqual(steps + 5, h.live.doc.undo_stack.items.len);
+
+    // Already in front: no change and no undo step.
+    _ = try h.ok("reorder_layer", "{\"id\":4,\"position\":\"front\"}");
+    _ = try h.ok("reorder_layer", "{\"id\":5,\"position\":\"back\"}");
+    try testing.expectEqual(steps + 5, h.live.doc.undo_stack.items.len);
+    try h.fails("reorder_layer", "{\"id\":2,\"above\":5}", "have different parents");
+    try h.fails("reorder_layer", "{\"id\":2,\"position\":\"top\"}", "position can't be \"top\"");
+    try h.fails("reorder_layer", "{\"id\":2,\"position\":\"front\",\"above\":3}", "exactly one of");
+
+    // The order survives saving.
+    const bytes = try h.save();
+    defer testing.allocator.free(bytes);
+    var reopened = try storage.open(testing.allocator, bytes, null);
+    defer reopened.deinit();
+    for (h.live.doc.shapes.items, reopened.doc.shapes.items) |a, b| try testing.expectEqualStrings(a.name, b.name);
+}
+
+test "move, duplicate, delete and select by id, path and ref" {
+    const h = try Harness.open(testing.allocator, with_instance);
+    defer h.deinit();
+    const d = h.live.doc;
+    // A frame and its own child listed together move once.
+    _ = try h.ok("move_layers", "{\"ids\":[\"card\",\"card/dot\",\"card\"],\"dx\":5,\"dy\":-5}");
+    try testing.expectEqual(@as(f32, 115), h.named("dot").x);
+    try testing.expectEqual(@as(f32, 105), h.named("card").x);
+
+    const copies = try h.ok("duplicate_layers", "{\"ids\":[\"card/dot\"],\"dx\":0,\"dy\":30}");
+    const copy: Id = @intCast(field(copies, "ids").array.items[0].integer);
+    try testing.expectEqual(@as(f32, 115), d.find(copy).?.x);
+    try testing.expectEqual(@as(f32, 135), d.find(copy).?.y);
+    try testing.expectEqual(h.named("card").id, d.find(copy).?.parent.?);
+    try testing.expectEqualSlices(Id, &.{copy}, d.selection.items);
+
+    const sel = try h.ok("set_selection", "{\"ids\":[\"card\",\"card/ok\"],\"mode\":\"add\"}");
+    try testing.expectEqual(@as(usize, 3), field(sel, "selection").array.items.len);
+    _ = try h.ok("set_selection", "{\"ids\":[\"card\"],\"mode\":\"remove\"}");
+    try testing.expectEqual(h.named("ok").id, d.primarySelected().?.id);
+    const steps = d.undo_stack.items.len;
+    _ = try h.ok("set_selection", "{\"ids\":[]}");
+    try testing.expectEqual(@as(usize, 0), d.selection.items.len);
+    try testing.expectEqual(steps, d.undo_stack.items.len);
+
+    // keep_children keeps the card's contents; without it they go too.
+    const kept = try h.ok("delete_layers", "{\"ids\":[\"card\"],\"keep_children\":true}");
+    try testing.expectEqual(@as(usize, 1), field(kept, "deleted").array.items.len);
+    try testing.expectEqual(@as(?Id, null), h.named("dot").parent);
+    _ = try h.ok("undo", "{}");
+    const gone = try h.ok("delete_layers", "{\"ids\":[\"card\"]}");
+    try testing.expectEqual(@as(usize, 5), field(gone, "deleted").array.items.len);
+    try testing.expectEqualStrings("button label", try h.order());
+    try h.fails("delete_layers", "{\"ids\":[\"card\"]}", "no layer with the path or ref \"card\"");
+    try h.fails("set_canvas", "{\"width\":0}", "width must be more than 0");
+    _ = try h.ok("set_canvas", "{\"background\":null}");
+    try testing.expectEqual(@as(?Color, null), d.background);
+}
+
+test "the tools wait while the editor is mid-gesture" {
+    const h = try Harness.open(testing.allocator, null);
+    defer h.deinit();
+    try h.live.doc.beginEdit();
+    defer h.live.doc.endEdit();
+    const r = try h.call("create_layer", "{\"kind\":\"frame\"}");
+    try testing.expect(r == .fail);
+    try testing.expectEqual(@as(usize, 0), h.live.doc.shapes.items.len);
+}
+
+test "running out of memory mid-batch leaks nothing and leaves the design whole" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: Allocator) !void {
+            const h = try Harness.open(gpa, with_instance);
+            defer h.deinit();
+            const before = h.live.doc.shapes.items.len;
+            const r = h.call("apply_batch",
+                \\{"operations":[
+                \\ {"tool":"create_layer","kind":"frame","ref":"f","children":[{"kind":"text","text":"Hi"}]},
+                \\ {"tool":"set_parent","id":"f","parent":"card"},
+                \\ {"tool":"duplicate_layers","ids":["card"]},
+                \\ {"tool":"reorder_layer","path":"card","position":"back"},
+                \\ {"tool":"delete_layers","ids":["card/dot"]}
+                \\]}
+            ) catch |err| {
+                try testing.expectEqual(before, h.live.doc.shapes.items.len);
+                try testing.expect(!h.live.doc.editing);
+                return err;
+            };
+            try testing.expect(r == .ok);
+        }
+    }.run, .{});
+}
