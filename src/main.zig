@@ -1,9 +1,22 @@
+//! kann-was: a native design editor. One window showing the view in app.zig.
 const std = @import("std");
-const kann_was = @import("kann_was");
+const nanoui = @import("nanoui");
+const App = @import("app.zig").App;
 
-pub fn main(init: std.process.Init) !void {
-    var buffer: [256]u8 = undefined;
-    var stdout: std.Io.File.Writer = .init(.stdout(), init.io, &buffer);
-    try stdout.interface.print("{s}\n", .{kann_was.name});
-    try stdout.interface.flush();
+pub const panic = nanoui.panic;
+pub const std_options = nanoui.std_options;
+pub const std_options_debug_threaded_io = nanoui.std_options_debug_threaded_io;
+
+pub fn main(init: nanoui.Init) void {
+    const app = nanoui.App.create(init, .{ .name = "kann-was" }) catch return;
+    defer app.destroy();
+    var state = App.init(app.gpa, app.io) catch return;
+    defer state.deinit();
+    state.window = app.newWindow(.{
+        .title = "kann-was",
+        .width = 1360,
+        .height = 860,
+        .content = .{ .view = .init(&state, App.view) },
+    }) catch return;
+    app.run() catch return;
 }

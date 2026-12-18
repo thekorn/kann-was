@@ -12,3 +12,6 @@ devenv.local.yaml
 # Amp
 .amp/portals/*
 .amp/in/
+
+# Zig package cache
+zig-pkg/
