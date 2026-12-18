@@ -31,6 +31,19 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run the editor (opens its window)").dependOn(&run.step);
 
+    // The language server for .kannwas files, for editors such as Zed:
+    // LSP over stdin and stdout, no arguments needed.
+    const lsp = b.addExecutable(.{
+        .name = "kannwas-lsp",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/lsp.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.installArtifact(lsp);
+    b.step("lsp", "Build the language server into zig-out/bin/").dependOn(&b.addInstallArtifact(lsp, .{}).step);
+
     // The editor rendered offscreen to a PNG: `zig build snapshot -- out.png`.
     const snapshot = b.addRunArtifact(b.addExecutable(.{
         .name = "kann-was-snapshot",

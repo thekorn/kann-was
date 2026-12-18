@@ -14,6 +14,7 @@ test {
     _ = @import("svg.zig");
     _ = @import("panels.zig");
     _ = @import("wasm.zig");
+    _ = @import("lsp.zig");
 }
 
 const gpa = std.testing.allocator;
