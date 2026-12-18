@@ -481,3 +481,40 @@ test "edits to a chain of components land on the layer that owns them" {
     try testing.expectEqual(document.Color.hex(0x00FF00), shapeNamed(&r.doc, "big", 0).fill.?);
     try testing.expectEqual(document.Color.hex(0x111111), shapeNamed(&r.doc, "base", 0).fill.?);
 }
+
+test "an instance overrides any child of its component, not only the first" {
+    const text =
+        \\kannwas 2
+        \\
+        \\card = frame {
+        \\  width: 200,
+        \\  height: 100
+        \\
+        \\  title = text {width: 200, height: 20, contents: "Title"}
+        \\
+        \\  body = text {top: 30, width: 200, height: 20, contents: "Body"}
+        \\}
+        \\
+        \\news = frame : card {
+        \\  top: 300
+        \\  body {contents: "Hello"}
+        \\}
+        \\
+    ;
+    var o = try openOk(text);
+    defer o.deinit();
+    try testing.expectEqualStrings("Hello", shapeNamed(&o.doc, "body", 1).text);
+    try testing.expectEqualStrings("Title", shapeNamed(&o.doc, "title", 1).text);
+    try testing.expectEqual(@as(f32, 330), shapeNamed(&o.doc, "body", 1).y);
+    try testing.expectEqualStrings("Body", shapeNamed(&o.doc, "body", 0).text);
+
+    // An edit to the first child adds its override, in the component's order.
+    try o.doc.setText(shapeNamed(&o.doc, "title", 1).id, "News");
+    const bytes = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(bytes);
+    try expectContains(bytes, "news = frame : card {\n  top: 300\n  title {contents: \"News\"}\n  body {contents: \"Hello\"}\n}\n");
+    var r = try openOk(bytes);
+    defer r.deinit();
+    try testing.expectEqualStrings("News", shapeNamed(&r.doc, "title", 1).text);
+    try testing.expectEqualStrings("Hello", shapeNamed(&r.doc, "body", 1).text);
+}

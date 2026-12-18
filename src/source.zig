@@ -775,9 +775,11 @@ const Resolver = struct {
                     try kids.append(r.a, .{ .name = c.name, .chain = sub });
                     continue;
                 }
-                for (kids.items) |*k| if (std.mem.eql(u8, k.name, c.name)) {
-                    try k.chain.insert(r.a, 0, c);
-                    break;
+                for (kids.items) |*k| {
+                    if (std.mem.eql(u8, k.name, c.name)) {
+                        try k.chain.insert(r.a, 0, c);
+                        break;
+                    }
                 } else return r.fail(error.UnknownReference, c.line, c.name);
             }
         }
