@@ -96,6 +96,7 @@ just test                                # run every check, as devenv test does
 just run-app                             # start the desktop editor
 just run-app examples/components.kannwas # start it on a design
 just run-web                             # build and serve the web editor
+just coverage                            # run the tests and report coverage
 ```
 
 The Zig build steps work there too: `zig build` builds into `zig-out/`, `zig build run` starts the editor, and `zig build test` runs the tests. On Linux, `just run-app` also gives the editor the GTK 4, OpenGL and X11 libraries from the devenv shell, which `zig build run` alone finds only when they are installed on the system.
@@ -107,6 +108,36 @@ To run a single command without entering the shell, put it after `--`, such as `
 With [direnv](https://direnv.net), the included `.envrc` loads the environment when you enter the directory; run `direnv allow` once.
 
 To move to newer packages, run `devenv update` and commit the changed `devenv.lock`.
+
+## Test coverage
+
+`just coverage` runs the tests under [zig-cov](https://github.com/ericsssan/zcov) and prints line coverage for each file in `src/`. Coverage is opt-in: `just test`, `devenv test` and `zig build test` never instrument the tests. The first run builds zig-cov with Nix, which takes about two minutes. Later runs reuse the build and take about as long as compiling the tests.
+
+```sh
+just coverage                                                  # summary table
+just coverage --format=html --output=zig-out/coverage.html    # source view in a browser
+just coverage --format=lcov --output=zig-out/coverage.lcov    # for editors and coverage services
+just coverage -- -Dtest-filter=undo                           # only some tests
+```
+
+```text
+File                                    Lines                 Functions
+/home/user/workspace/repo/src/app.zig   74.6% (276/370)       100.0% (0/0)
+/user/workspace/repo/src/canvas.zig     57.0% (289/507)       100.0% (0/0)
+...
+Total                                   60.1% (3147/5237)     100.0% (0/0)
+Blocks (exact)                          55.0% (2792/5073)
+```
+
+Read the report this way:
+
+- **Lines** counts the lines that have machine code, and how many of them ran. Comments, blank lines and code that only runs at compile time are not counted. Functions that no test or other code calls are not compiled, so they are missing from the report rather than counted as missed.
+- **A hit is real, but a miss may not be.** Zig 0.17 needs zig-cov 0.1.0, which assigns each line to the counter just before it in the machine code. The lines after a `try` that succeeded often read as missed even though they ran. For example, the writes after the first `try` in `svg.write` show 0 hits, even though the test that exports SVG runs them. Before you write a test for a missed line, check that the code around it was also missed. Newer zig-cov releases fix this, but they need Zig 0.18.
+- **Blocks (exact)** comes straight from the counters, so it has no such guesswork. A block is a stretch of code with no branches. This figure usually reads lower than Lines because each `try` adds an error path that a passing test never takes.
+- **Functions** always reads 100% (0/0) because zig-cov does not measure functions yet.
+- Long paths are cut from the left so they fit the table. The HTML and LCOV reports have full paths.
+
+The test output appears once the tests have finished. When a test fails, `just coverage` prints no report and exits non-zero, so fix the test first. `--fail-under=<percent>` also makes it fail when line coverage is below that percentage. Under the hood it runs `zig build test -Dcoverage=true`, which builds the tests with the LLVM backend, SanitizerCoverage counters and libc (see the `coverage` option in `build.zig`). It also links zig-cov's runtime, which writes the counters out when the tests exit.
 
 ## Linting
 

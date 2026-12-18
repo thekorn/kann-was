@@ -23,6 +23,9 @@
         {
           default = self.packages.${system}.kann-was;
           kann-was = pkgs.callPackage ./nix/package.nix { zig = import ./nix/zig.nix pkgs; };
+          # `just coverage` builds this on first use, so the devenv shell
+          # does not pay for it.
+          zig-cov = pkgs.callPackage ./nix/zig-cov.nix { zig = import ./nix/zig.nix pkgs; };
         }
       );
     };
