@@ -891,14 +891,16 @@ fn checkShape(r: *Resolver, e: *Entry, s: Shape) Error!void {
         return r.fail(error.Malformed, line, e.head.name);
 }
 
-fn addShapes(r: *Resolver, doc: *Document, e: *Entry, px: f32, py: f32) (Error || Allocator.Error)!void {
-    const s = shapeOf(r.src, e, px, py);
+fn addShapes(r: *Resolver, doc: *Document, e: *Entry, parent: ?Id, px: f32, py: f32) (Error || Allocator.Error)!void {
+    var s = shapeOf(r.src, e, px, py);
+    // Frames carry their children and instances their parts when moved.
+    s.parent = parent;
     try checkShape(r, e, s);
     e.id = try doc.insert(s);
     e.base = try cloneShape(r.a, s);
     e.base.id = e.id;
     try r.src.entries.put(r.a, e.id, e);
-    for (e.children) |c| try addShapes(r, doc, c, s.x, s.y);
+    for (e.children) |c| try addShapes(r, doc, c, e.id, s.x, s.y);
 }
 
 fn cloneShape(a: Allocator, s: Shape) Allocator.Error!Shape {
@@ -953,7 +955,7 @@ pub fn read(gpa: Allocator, text: []const u8, first_line: usize, diag: ?*Diagnos
         if (n.prop(.background)) |pr| doc.background = evalValue(src, pr.value).color;
         if (doc.width <= 0 or doc.height <= 0) return r.fail(error.Malformed, n.line, "artboard");
     }
-    for (src.items.items) |it| if (it == .layer) try addShapes(&r, &doc, it.layer.entry.?, 0, 0);
+    for (src.items.items) |it| if (it == .layer) try addShapes(&r, &doc, it.layer.entry.?, null, 0, 0);
     doc.clearHistory();
     doc.revision = 0;
     return .{ doc, src };
@@ -1562,6 +1564,10 @@ test "tokens, nesting and instances resolve to plain shapes" {
     try testing.expectEqualStrings("Button", l.shape("label", 0).text);
     try testing.expectEqual(@as(f32, 500), l.shape("button", 0).y);
     try testing.expect(!l.doc.canUndo());
+
+    // Each layer's parent is the frame or instance it sits in.
+    const parents = [_]?Id{ null, l.id("button", 0), null, l.id("card", 0), l.id("ok", 0), l.id("card", 0), l.id("cancel", 0) };
+    for (parents, l.doc.shapes.items) |p, sh| try testing.expectEqual(p, sh.parent);
 }
 
 test "an untouched design saves as it was written" {
@@ -1636,18 +1642,27 @@ test "moving a frame alone leaves its children where they were" {
 test "moving a frame with its children keeps their offsets" {
     var l = try Loaded.open(sample, null);
     defer l.deinit();
-    try l.doc.beginEdit();
-    for (l.doc.shapes.items[2..]) |*s| {
-        s.x += 7;
-        s.y -= 3;
-    }
-    l.doc.endEdit();
+    try l.doc.moveBy(l.id("card", 0), 7, -3);
+    try testing.expectEqual(@as(f32, 127), l.shape("label", 1).x);
 
     const bytes = try l.save();
     defer testing.allocator.free(bytes);
     const want = try std.mem.replaceOwned(u8, testing.allocator, sample, "  left: 100,\n  top: 100,", "  left: 107,\n  top: 97,");
     defer testing.allocator.free(want);
     try testing.expectEqualStrings(want, bytes);
+}
+
+test "moving an instance moves its parts with it" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    try l.doc.moveBy(l.id("cancel", 0), 10, 0);
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes, "  cancel = frame : button {\n    left: 150,\n    top: 200\n    label {contents: \"Cancel\"}\n  }\n");
+    try testing.expectEqual(@as(f32, 250), r.shape("label", 2).x);
 }
 
 test "deleting part of an instance hides it there" {
