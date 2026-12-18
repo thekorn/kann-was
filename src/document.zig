@@ -447,6 +447,18 @@ pub const Document = struct {
         d.shapes.insertAssumeCapacity(to, s);
     }
 
+    /// Puts layer `id` directly above or below the layer at paint index
+    /// `target`, as a layer list shows them: a drop in the list.
+    pub fn moveLayer(d: *Document, id: Id, target: usize, above: bool) Error!void {
+        const from = d.indexOf(id) orelse return error.UnknownShape;
+        if (from == target or target >= d.shapes.items.len) return;
+        const to: usize = if (above)
+            (if (from < target) target else target + 1)
+        else
+            (if (from < target) target - 1 else target);
+        try d.moveToIndex(id, to);
+    }
+
     /// Moves every selected layer one step (or all the way) up or down as one
     /// undo step, keeping their order among themselves: a selected layer
     /// stops below another selected one instead of jumping over it.

@@ -422,16 +422,9 @@ fn selectFromList(c: *ui.Context, doc: *Document, id: Id) void {
     }
 }
 
-/// Puts the dragged layer directly above or below the layer at paint index
-/// `target`, as the list shows it (above in the list is higher in paint).
 fn dropLayer(doc: *Document, dragged: Id, target: usize, above: bool) void {
-    const from = doc.indexOf(dragged) orelse return;
-    if (from == target) return;
-    const to: usize = if (above)
-        (if (from < target) target else target + 1)
-    else
-        (if (from < target) target - 1 else target);
-    doc.moveToIndex(dragged, to) catch |e| report(e);
+    if (doc.indexOf(dragged) == target) return;
+    doc.moveLayer(dragged, target, above) catch |e| report(e);
     doc.select(dragged) catch |e| report(e);
 }
 

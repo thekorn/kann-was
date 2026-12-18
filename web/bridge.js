@@ -92,6 +92,8 @@ class Editor {
   #listeners = new Set();
   #state = null;
   #stateRevision = -1;
+  /** The last view size a zoom call named, for zoom shortcuts without one. */
+  #view = [0, 0];
 
   constructor(exports) {
     this.#x = exports;
@@ -177,10 +179,11 @@ class Editor {
   // ---- keys ----------------------------------------------------------------
 
   /** The native shortcut table for one key press. `key` is
-   * `KeyboardEvent.key`; the view size is for zoom shortcuts. Returns
+   * `KeyboardEvent.key`; the view size is for zoom shortcuts, by default the
+   * last one passed to a zoom call. Returns
    * `{handled, action}`, where `action` is 'new', 'open', 'save', 'saveAs'
    * or 'exportSvg' for a file action the UI runs. */
-  keyDown(key, mods, viewW = 0, viewH = 0) {
+  keyDown(key, mods, viewW = this.#view[0], viewH = this.#view[1]) {
     const r = this.#check(this.#withBytes(key, (p, n) => this.#x.kw_key_down(p, n, modBits(mods), viewW, viewH)));
     if (r !== 0) this.#changed();
     return { handled: r !== 0, action: keyActions[r] ?? null };
@@ -204,11 +207,11 @@ class Editor {
   undo() { this.#run('kw_undo'); }
   redo() { this.#run('kw_redo'); }
   /** Zooms by `factor` about the center of a viewW × viewH view. */
-  zoomBy(factor, viewW, viewH) { this.#run('kw_zoom_by', factor, viewW, viewH); }
+  zoomBy(factor, viewW, viewH) { this.#view = [viewW, viewH]; this.#run('kw_zoom_by', factor, viewW, viewH); }
   /** The whole artboard in view, never past 100% (native ⌘1). */
-  zoomToFit(viewW, viewH) { this.#run('kw_zoom_to_fit', viewW, viewH); }
+  zoomToFit(viewW, viewH) { this.#view = [viewW, viewH]; this.#run('kw_zoom_to_fit', viewW, viewH); }
   /** 100% about the center (native ⌘0). */
-  resetZoom(viewW, viewH) { this.#run('kw_reset_zoom', viewW, viewH); }
+  resetZoom(viewW, viewH) { this.#view = [viewW, viewH]; this.#run('kw_reset_zoom', viewW, viewH); }
 
   // ---- layers and inspector -------------------------------------------------
 
@@ -216,6 +219,9 @@ class Editor {
    * layer list: from the primary selection to `id`). */
   select(id, mode = 'replace') { this.#run('kw_select', id, indexOf(selectModes, mode, 'selection mode')); }
   moveToIndex(id, index) { this.#run('kw_move_to_index', id, index); }
+  /** Puts layer `id` directly above or below the layer at paint index
+   * `target`: a drop in a layer list, as native. */
+  moveLayer(id, target, above) { this.#run('kw_move_layer', id, target, above ? 1 : 0); }
   /** One layer, or the whole selection when `id` is null. */
   arrange(id, how) { this.#run('kw_arrange', id ?? 0, indexOf(arrangements, how, 'arrangement')); }
   remove(id) { this.#run('kw_remove', id); }

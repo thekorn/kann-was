@@ -703,6 +703,9 @@ const wasm = struct {
     pub fn moveToIndex(id: u32, index: u32) callconv(.c) i32 {
         return status(editor.doc.moveToIndex(id, index));
     }
+    pub fn moveLayer(id: u32, target: u32, above: bool) callconv(.c) i32 {
+        return status(editor.doc.moveLayer(id, target, above));
+    }
     pub fn arrange(id: u32, how: u32) callconv(.c) i32 {
         const a = std.enums.fromInt(document.Arrange, how) orelse return fail("Unknown arrangement");
         return status(editor.arrange(optId(id), a));
@@ -794,6 +797,7 @@ const wasm = struct {
 comptime {
     if (builtin.target.cpu.arch.isWasm()) {
         // Every public function of `wasm`, as kw_snake_case.
+        @setEvalBranchQuota(20_000);
         for (std.meta.declarations(wasm)) |name| @export(&@field(wasm, name), .{ .name = "kw_" ++ snake(name) });
     }
 }
