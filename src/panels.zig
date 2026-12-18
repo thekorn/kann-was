@@ -110,7 +110,7 @@ pub const Panels = struct {
         // Where a dragged layer would land: a line above or below this row.
         if (ui.dragging(c)) |d| if (it.rect) |r| if (d.payload != id and r.contains(d.point)) {
             const above = d.point.y < r.y + r.h / 2;
-            _ = c.leaf(.{ .absolute = true, .width = .{ .px = r.w - 8 }, .height = .{ .px = 2 }, .radius = 1, .background = theme.accent, .offset = .{ .x = 4, .y = if (above) -1 else r.h - 1 } }, .none, null);
+            _ = c.leaf(.{ .absolute = true, .width = .{ .px = r.w - 8 }, .height = .{ .px = 2 }, .radius = 1, .background = theme.accent, .offset = .{ .x = -4, .y = if (above) -1 else r.h - 1 } }, .none, null);
         };
         if (it.rect) |r| if (ui.dropTarget(c, r)) |payload| {
             const above = c.input.mouse.y < r.y + r.h / 2;
@@ -201,7 +201,7 @@ pub const Panels = struct {
         const n = doc.selection.items.len;
         const kind = s.kind;
 
-        header(c, kindLabel(kind), if (n > 1) c.print("{d} selected", .{n}) else "");
+        if (n > 1) header(c, c.print("{d} layers", .{n}), "") else header(c, kindLabel(kind), "");
         ui.scroll(c, .{ .width = .fill, .grow = 1, .padding = .{ .left = theme.inset + 4, .right = theme.inset + 4, .bottom = 12 }, .gap = 6, .scrollbar = .{ .overlay = theme.muted } });
         defer ui.end(c);
 
