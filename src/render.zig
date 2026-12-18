@@ -319,16 +319,18 @@ test "shapes land on device pixels at a fractional zoom and pan, with handles in
     const sc = t.scale;
 
     try testing.expect(near(pixel(shot, sc, 10, 5), 0x151518)); // backdrop
-    for ([_]f32{ 30, 50, 70 }) |y| {
+    // Rows clear of the top and bottom edges (25.5 and 70.5), whose corner
+    // pixels are antialiased.
+    for ([_]f32{ 30, 50, 69 }) |y| {
         try testing.expect(near(pixel(shot, sc, 35.0, y), 0xFFFFFF));
         try testing.expect(near(pixel(shot, sc, 35.5, y), 0xFF0000));
         try testing.expect(near(pixel(shot, sc, 95.0, y), 0xFF0000));
         try testing.expect(near(pixel(shot, sc, 95.5, y), 0xFFFFFF));
     }
     // Ellipse on screen: 125.3, 25.7, 60 by 30. Filled at its center, not in
-    // its box's corner.
+    // its box's corner, clear of the corner handle.
     try testing.expect(near(pixel(shot, sc, 155.5, 40.5), 0x0000FF));
-    try testing.expect(near(pixel(shot, sc, 128, 28), 0xFFFFFF));
+    try testing.expect(near(pixel(shot, sc, 132, 28), 0xFFFFFF));
     // The hidden rect isn't painted.
     try testing.expect(near(pixel(shot, sc, 60, 120), 0xFFFFFF));
     // The left handle's outer edge (121.5) is accent, its inside white.
