@@ -162,7 +162,7 @@ test "new designs save as version 2, and other versions are refused" {
     const design = try std.mem.print(&buf, ".zig-cache/tmp/{s}/new.kannwas", .{tmp.sub_path});
     var old_buf: [256]u8 = undefined;
     const old = try std.mem.print(&old_buf, ".zig-cache/tmp/{s}/old.kannwas", .{tmp.sub_path});
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "old.kannwas", .data = "kannwas 1\ndocument width=10 height=10 background=none\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "old.kannwas", .data = "kannwas 99\n\nb = frame {width: 10, height: 10}\n" });
 
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();

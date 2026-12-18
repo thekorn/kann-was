@@ -924,7 +924,7 @@ test "a damaged design names its line and keeps the open one" {
     try testing.expectEqual(n, e.doc.shapes.items.len);
     msg.clearRetainingCapacity();
     // Other format versions are refused the same way.
-    try testing.expectError(error.Failed, e.load("kannwas 1\ndocument width=10 height=10 background=none\n", "old.kannwas", &msg.writer));
+    try testing.expectError(error.Failed, e.load("kannwas 99\n\nb = frame {width: 10, height: 10}\n", "old.kannwas", &msg.writer));
     try testing.expectEqualStrings("Couldn't open old.kannwas: uses a format version this kann-was can't read (line 1)", msg.written());
     try testing.expectEqual(n, e.doc.shapes.items.len);
     msg.clearRetainingCapacity();

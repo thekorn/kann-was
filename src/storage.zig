@@ -177,7 +177,7 @@ test "the header must name version 2" {
     try testing.expectEqualStrings("rest\n", try header("kannwas 2\nrest\n"));
     try testing.expectEqualStrings("", try header("kannwas 2\r\n"));
     try testing.expectEqualStrings("", try header("kannwas 2"));
-    try testing.expectError(error.UnsupportedVersion, header("kannwas 1\n"));
+    try testing.expectError(error.UnsupportedVersion, header("kannwas 99\n"));
     try testing.expectError(error.UnsupportedVersion, header("kannwas 3\n"));
     try testing.expectError(error.UnsupportedVersion, header("kannwas 0\n"));
     try testing.expectError(error.BadMagic, header("kannwas\n"));
@@ -259,7 +259,7 @@ test "unsupported headers and bad designs name their line" {
     const cases = [_]struct { src: []const u8, err: anyerror, line: usize, subject: []const u8 = "" }{
         .{ .src = "", .err = error.BadMagic, .line = 1 },
         .{ .src = "{\"shapes\":[]}", .err = error.BadMagic, .line = 1 },
-        .{ .src = "kannwas 1\ndocument width=10 height=10 background=none\n", .err = error.UnsupportedVersion, .line = 1 },
+        .{ .src = "kannwas 99\n\nb = frame {width: 10, height: 10}\n", .err = error.UnsupportedVersion, .line = 1 },
         .{ .src = "kannwas 3\n", .err = error.UnsupportedVersion, .line = 1 },
         .{ .src = "kannwas 2\n\nt = text {fill: c.ink}\n", .err = error.UnknownReference, .line = 3, .subject = "c.ink" },
         .{ .src = "kannwas 2\nrect id=1 name=\"a\"\n", .err = error.Malformed, .line = 2, .subject = "id" },
