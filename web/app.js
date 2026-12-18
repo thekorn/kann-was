@@ -219,7 +219,8 @@ function wireCanvas() {
     // A click on the canvas ends typing in a panel field or the text field.
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     canvasEl.setPointerCapture(e.pointerId);
-    editor.pointerDown(...local(e), e.button, mods(e));
+    // DOM buttons are 0 left, 1 middle, 2 right; the core takes 1 right, 2 middle.
+    editor.pointerDown(...local(e), [0, 2, 1][e.button] ?? e.button, mods(e));
   });
   canvasEl.addEventListener("pointermove", (e) => editor.pointerMove(...local(e), mods(e)));
   canvasEl.addEventListener("pointerup", (e) => editor.pointerUp(...local(e), mods(e)));
