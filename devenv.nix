@@ -3,7 +3,7 @@
 {
   languages.zig = {
     enable = true;
-    package = pkgs.zig_0_17;
+    package = import ./nix/zig.nix pkgs;
   };
 
   # Codebook spell checks code and prose; `codebook-lsp serve` is its language
