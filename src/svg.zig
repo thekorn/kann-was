@@ -87,7 +87,7 @@ fn writeShape(w: *Writer, s: Shape) Writer.Error!void {
     if (s.kind != .text) return w.writeAll("/>\n");
 
     try w.writeAll(">");
-    if (std.mem.indexOfScalar(u8, s.text, '\n') == null) {
+    if (std.mem.findScalar(u8, s.text, '\n') == null) {
         try writeEscaped(w, s.text);
     } else {
         const anchor_x = switch (s.text_align) {
@@ -180,8 +180,8 @@ fn docWith(shapes: []const Shape) !Document {
 
 /// The SVG body between the root element's tags.
 fn body(svg: []const u8) []const u8 {
-    const open = std.mem.indexOf(u8, svg, "\">\n").? + 3;
-    const close = std.mem.lastIndexOf(u8, svg, "</svg>").?;
+    const open = std.mem.find(u8, svg, "\">\n").? + 3;
+    const close = std.mem.findLast(u8, svg, "</svg>").?;
     return svg[open..close];
 }
 
@@ -324,7 +324,7 @@ test "example document exports one element per visible shape" {
     }
     // Backdrop plus every shape except the hidden one.
     try testing.expectEqual(d.shapes.items.len, elements);
-    try testing.expect(std.mem.indexOf(u8, svg, "KANN WAS · DESIGN STUDIO") != null);
+    try testing.expect(std.mem.find(u8, svg, "KANN WAS · DESIGN STUDIO") != null);
     try testing.expect(std.mem.endsWith(u8, svg, "</svg>\n"));
 }
 
