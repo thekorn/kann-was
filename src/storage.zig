@@ -419,7 +419,8 @@ pub const Opened = struct {
     }
 };
 
-/// Reads a design of any supported version. On failure `diag` names the
+/// Reads a design of any supported version. `bytes` may be freed on
+/// return. On failure `diag` names the
 /// line and, for references, the name, such as "colors.ivory".
 pub fn open(gpa: Allocator, bytes: []const u8, diag: ?*Diagnostics) OpenError!Opened {
     if (diag) |d| d.* = .{};
@@ -785,4 +786,21 @@ test "open reads both versions and save writes each back in its own" {
     try testing.expectEqualStrings("c.ink", diag.subject());
     try testing.expectError(error.Malformed, open(testing.allocator, "kannwas 1\ndocument\n", &diag));
     try testing.expectEqual(@as(usize, 2), diag.line);
+}
+
+test "a version 2 design saves after its input bytes are freed" {
+    const v2 = "kannwas 2\n\nc = tokens {\n  ink: #111111\n}\n\nb = frame {left: 1, top: 2, width: 3, height: 4, fill: c.ink}\n";
+    const bytes = try testing.allocator.dupe(u8, v2);
+    var o = open(testing.allocator, bytes, null) catch |err| {
+        testing.allocator.free(bytes);
+        return err;
+    };
+    defer o.deinit();
+    @memset(bytes, 'U');
+    testing.allocator.free(bytes);
+
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try save(&o.doc, o.source, &out.writer);
+    try testing.expectEqualStrings(v2, out.written());
 }

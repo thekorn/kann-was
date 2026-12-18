@@ -909,13 +909,16 @@ fn cloneShape(a: Allocator, s: Shape) Allocator.Error!Shape {
 }
 
 /// Reads the version 2 text after the header line into a new document and
-/// the source it came from. `first_line` is the line number of `text[0]`.
+/// the source it came from. `text` may be freed on return. `first_line` is the line number of `text[0]`.
 pub fn read(gpa: Allocator, text: []const u8, first_line: usize, diag: ?*Diagnostics) (Error || Allocator.Error)!struct { Document, *Source } {
     const src = try Source.create(gpa);
     errdefer src.destroy();
     const a = src.arena();
+    // Names, keys and references point into the text, so the source keeps
+    // its own copy and callers may free theirs on return.
+    const own = try a.dupe(u8, text);
 
-    var p: Parser = .{ .a = a, .src = text, .line = first_line, .diag = diag };
+    var p: Parser = .{ .a = a, .src = own, .line = first_line, .diag = diag };
     try p.parseFile(src);
 
     var r: Resolver = .{ .src = src, .a = a, .diag = diag };
