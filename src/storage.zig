@@ -712,3 +712,88 @@ test "a layer moved up beside one of the same name keeps its name in the editor"
     try testing.expect(inner.parent == null);
     try testing.expectEqualStrings("Top", shapeNamed(&r.doc, "title", 0).text);
 }
+
+test "deleting part of an instance, then the instance, keeps only its other parts" {
+    const text =
+        \\kannwas 2
+        \\
+        \\card = frame {
+        \\  width: 200,
+        \\  height: 100
+        \\
+        \\  title = text {width: 200, height: 20, contents: "Title"}
+        \\
+        \\  body = text {top: 30, width: 200, height: 20, contents: "Body"}
+        \\}
+        \\
+        \\news = frame : card {
+        \\  top: 300
+        \\  body {contents: "Hello"}
+        \\}
+        \\
+    ;
+    var o = try openOk(text);
+    defer o.deinit();
+    try o.doc.remove(shapeNamed(&o.doc, "title", 1).id);
+    try o.doc.remove(shapeNamed(&o.doc, "news", 0).id);
+
+    const bytes = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.find(u8, bytes, "news") == null);
+    var r = try openOk(bytes);
+    defer r.deinit();
+    // The component, its two children, and the instance's surviving body.
+    try testing.expectEqual(@as(usize, 4), r.doc.shapes.items.len);
+    const body = shapeNamed(&r.doc, "body", 1);
+    try testing.expectEqualStrings("Hello", body.text);
+    try testing.expectEqual(@as(f32, 330), body.y);
+    try testing.expect(body.parent == null);
+    try testing.expectEqualStrings("Title", shapeNamed(&r.doc, "title", 0).text);
+}
+
+test "deep nesting and runaway instances are refused, naming the layer" {
+    var text: Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    const w = &text.writer;
+
+    // Frames nested 65 deep: the innermost starts on line 67.
+    try w.writeAll("kannwas 2\n");
+    for (0..66) |i| try w.print("l{d} = frame {{\n", .{i});
+    for (0..66) |_| try w.writeAll("}\n");
+    var diag: Diagnostics = .{};
+    try testing.expectError(error.Unsupported, open(testing.allocator, text.written(), &diag));
+    try testing.expectEqual(@as(usize, 67), diag.line);
+    try testing.expectEqualStrings("nesting too deep", diag.subject());
+
+    // Each level holds ten instances of the one before, so a few lines
+    // would expand to 111,111 layers at `l5`, on line 7.
+    text.clearRetainingCapacity();
+    try w.writeAll("kannwas 2\nl0 = frame {}\n");
+    for (1..6) |level| {
+        try w.print("l{d} = frame {{", .{level});
+        for (0..10) |i| try w.print("a{d} = frame : l{d} {{}} ", .{ i, level - 1 });
+        try w.writeAll("}\n");
+    }
+    try testing.expectError(error.Unsupported, open(testing.allocator, text.written(), &diag));
+    try testing.expectEqual(@as(usize, 7), diag.line);
+    try testing.expectEqualStrings("too many layers", diag.subject());
+
+    // One level less opens.
+    const four = text.written()[0..std.mem.find(u8, text.written(), "l5 =").?];
+    var o = try openOk(four);
+    defer o.deinit();
+    try testing.expectEqual(@as(usize, 1 + 11 + 111 + 1111 + 11111), o.doc.shapes.items.len);
+}
+
+test "names too long for one line still save and reopen unchanged" {
+    const long: []const u8 = &@as([100]u8, @splat('a'));
+    const text = try std.mem.concat(testing.allocator, u8, &.{ "kannwas 2\n\n", long, " = frame {width: 1, height: 1}\n\ncopy = frame : ", long, " {left: 5}\n" });
+    defer testing.allocator.free(text);
+    var o = try openOk(text);
+    defer o.deinit();
+    try testing.expectEqualStrings(long, o.doc.shapes.items[0].name);
+    try testing.expectEqual(@as(f32, 1), shapeNamed(&o.doc, "copy", 0).w);
+    const bytes = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(text, bytes);
+}
