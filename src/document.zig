@@ -283,6 +283,52 @@ pub const Document = struct {
         return true;
     }
 
+    /// One undo step that may still be abandoned, such as a batch of edits
+    /// from a tool that fails halfway. Unlike `beginEdit`, it keeps the redo
+    /// steps until it is committed.
+    pub const Transaction = struct {
+        redo: std.ArrayList(Snapshot),
+        revision: u64,
+    };
+
+    /// Opens a transaction; no edit may be open. Every method called until
+    /// `commit` or `abort` joins its one undo step. Direct field writes
+    /// must add 1 to `revision` themselves.
+    pub fn begin(d: *Document) Allocator.Error!Transaction {
+        std.debug.assert(!d.editing);
+        const t: Transaction = .{ .redo = d.redo_stack, .revision = d.revision };
+        d.redo_stack = .empty;
+        d.beginEdit() catch |err| {
+            d.redo_stack = t.redo;
+            return err;
+        };
+        return t;
+    }
+
+    /// Keeps the transaction as one undo step and returns true when it
+    /// changed anything; otherwise aborts it and returns false.
+    pub fn commit(d: *Document, t: *Transaction) bool {
+        d.endEdit();
+        if (d.revision == t.revision + 1) {
+            d.abort(t);
+            return false;
+        }
+        clearStack(d.gpa, &t.redo);
+        t.redo.deinit(d.gpa);
+        return true;
+    }
+
+    /// Restores the document, its redo steps and `revision` as they were
+    /// before `begin`. (When history was full, `begin` dropped the oldest
+    /// undo step, and that stays dropped.)
+    pub fn abort(d: *Document, t: *Transaction) void {
+        _ = d.revertToCheckpoint();
+        clearStack(d.gpa, &d.redo_stack);
+        d.redo_stack.deinit(d.gpa);
+        d.redo_stack = t.redo;
+        d.revision = t.revision;
+    }
+
     pub fn canUndo(d: *const Document) bool {
         return d.undo_stack.items.len > 0;
     }
