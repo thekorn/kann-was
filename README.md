@@ -17,9 +17,15 @@ In a checkout, `nix run .` does the same with your local sources, and `nix build
 
 The Nix code lives in `nix/`: `nix/zig.nix` pins Zig for both the flake and devenv, and `nix/package.nix` builds the app. When the dependencies in `build.zig.zon` change, set `hash` in `nix/package.nix` to `lib.fakeHash`, run `nix build`, and copy the hash Nix reports. `nix flake update` moves the flake to newer packages; it has its own `flake.lock`, separate from `devenv.lock`.
 
+## Desktop editor
+
+The canvas fills the window. Use the floating tools on the left to select (V), draw a rectangle (R) or ellipse (O), add text (T), or pan with the hand. Click the zoom percentage to fit the artboard between the open panels. Once you pan or zoom, opening a panel keeps your view in place.
+
+Toggle Layers with Shift+S and the inspector with Shift+E. Press Ctrl+K (⌘K on macOS) to search layers by name, then Enter to select the first match. Select a shape to arrange, duplicate or delete it from the toolbar beside it.
+
 ## Web editor
 
-The editor also runs in the browser. The document and canvas logic are the same Zig code as the desktop app, compiled to WebAssembly (`src/wasm.zig`, with its JavaScript API in `web/bridge.js`). WebGL draws the canvas (`web/renderer.js`), and the toolbar, layers, inspector and status bar are HTML and JavaScript (`web/app.js`). The web editor opens the same example poster and has the same tools, shortcuts, layers, inspector and undo. It opens, saves and exports the same `.kannwas` and SVG files.
+The editor also runs in the browser. The document and canvas logic are the same Zig code as the desktop app, compiled to WebAssembly (`src/wasm.zig`, with its JavaScript API in `web/bridge.js`). WebGL draws the canvas (`web/renderer.js`), and the toolbar, layers, inspector and status bar are HTML and JavaScript (`web/app.js`). The web editor keeps its fixed panels and opens the same example poster. It opens, saves and exports the same `.kannwas` and SVG files.
 
 `zig build` builds it into `zig-out/web/` along with the desktop app, and `zig build web` builds only the web editor. `just run-web` builds it and serves that directory, and you open it in a browser that supports WebGL 2:
 

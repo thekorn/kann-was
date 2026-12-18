@@ -1,5 +1,5 @@
-//! The editor window: toolbar, layers sidebar, canvas, inspector sidebar
-//! and status bar. It owns the document and the canvas view, routes
+//! The editor window: a full-window canvas with floating controls.
+//! It owns the document and the canvas view, routes
 //! pointer and keyboard input to them, and runs the file actions.
 const std = @import("std");
 const nanoui = @import("nanoui");
@@ -29,15 +29,16 @@ pub const App = struct {
     source: *storage.Source,
     cv: canvas.Canvas = .{},
     panels: panels_mod.Panels = .{},
+    layers_open: bool = false,
+    inspector_open: bool = false,
     /// Where the document was opened from or last saved to (owned).
     path: ?[]u8 = null,
     /// `doc.revision` when it was last opened or saved.
     saved_revision: u64 = 0,
 
-    /// The canvas box from the last layout, in window coordinates.
-    canvas_rect: ?ui.Rect = null,
-    /// Fit the artboard in view once the canvas box has a size.
-    fit_pending: bool = true,
+    /// Keep the artboard between the panels until the user pans or zooms.
+    fitted: bool = true,
+    workspace: ui.Rect = .{},
     /// The frame whose pointer input was handed to the canvas: rebuild
     /// passes of one frame see the same input and must not repeat it.
     input_frame: u64 = std.math.maxInt(u64),
@@ -57,9 +58,7 @@ pub const App = struct {
     pub fn init(gpa: std.mem.Allocator, io: std.Io) !App {
         var doc = try Document.example(gpa);
         errdefer doc.deinit();
-        var s: App = .{ .gpa = gpa, .io = io, .doc = doc, .source = try storage.newSource(gpa) };
-        s.setStatus("Example design: draw with R, O and T, select with V", .{});
-        return s;
+        return .{ .gpa = gpa, .io = io, .doc = doc, .source = try storage.newSource(gpa) };
     }
 
     pub fn deinit(s: *App) void {
@@ -86,33 +85,35 @@ pub const App = struct {
     // ---- view -------------------------------------------------------------
 
     pub fn view(s: *App, c: *ui.Context) void {
-        c.theme.dark = true;
+        c.theme = .light;
         c.theme.accent = theme.accent;
         c.theme.text = theme.text;
         c.theme.muted = theme.muted;
         c.hand_cursor = false;
-        s.keys(c);
-        s.updateTitle();
-
-        const root = ui.div(c).column().sizeFull().bg(theme.canvas_bg);
+        const root = ui.div(c).sizeFull().clip();
         defer root.end();
+        s.keys(c);
+        if (c.size.w < 900 and s.inspector_open and s.layers_open) s.toggleLayers(c);
+        const slide = c.animate(root.id(), 1, if (s.inspector_open) 1 else 0, 28);
+        const right = c.size.w - theme.inspector_width * slide;
+        const left = if (s.layers_open) theme.layers_width + theme.margin else 0;
+        s.workspace = .{ .x = left, .w = right - left, .h = c.size.h };
+        s.updateTitle();
+        s.canvasRegion(c);
         s.toolbar(c);
-        {
-            const body = ui.div(c).row().wFull().grow();
-            defer body.end();
-            {
-                const left = sidebar(c);
-                defer left.end();
-                s.panels.layers(c, &s.doc);
-            }
-            s.canvasRegion(c);
-            {
-                const right = sidebar(c);
-                defer right.end();
-                s.panels.inspector(c, &s.doc);
-            }
+        s.bottomBar(c, right);
+        if (s.layers_open) {
+            const top = theme.toolbar_height + 2 * theme.margin;
+            const panel = island(c, "layers-panel", theme.margin, top).column().w(theme.layers_width).h(@max(0, c.size.h - 2 * top)).py(5);
+            s.panels.layers(c, &s.doc);
+            panel.end();
         }
-        s.statusbar(c);
+        if (slide > 0) {
+            ui.key(c, "inspector-panel");
+            const panel = ui.div(c).fixed().layer(20).offset(right, 0).w(theme.inspector_width).hFull().bg(theme.panel_bg).border(theme.border).pt(64).occlude();
+            s.panels.inspector(c, &s.doc);
+            panel.end();
+        }
     }
 
     fn updateTitle(s: *App) void {
@@ -127,105 +128,172 @@ pub const App = struct {
     // ---- toolbar ----------------------------------------------------------
 
     fn toolbar(s: *App, c: *ui.Context) void {
-        const bar = ui.div(c).row().wFull().h(theme.toolbar_height).px(10).gap(6).itemsCenter()
-            .bg(theme.toolbar_bg).border(theme.border).borderW(1);
-        defer bar.end();
+        const nav = bar(c, "navigation", theme.margin, theme.margin);
+        const home = ui.div(c).row().h(32).px(10).gap(7).itemsCenter().rounded(9).bg(theme.input_bg).hover(theme.hover_bg).tooltip("Fit artboard", .{});
+        icon(c, "home", icons.home, theme.text);
+        ui.text(c, "kann-was", .{ .size = 13, .weight = .medium, .color = theme.text });
+        if (home.clicked()) s.fitted = true;
+        home.end();
+        if (iconButton(c, "new", icons.plus, "New design", .normal)) s.request(.new);
+        if (iconButton(c, "open", icons.folder, "Open design…", .normal)) s.request(.open);
+        if (iconButton(c, "layers", icons.layers, "Layers (Shift+S)", if (s.layers_open) .active else .normal)) s.toggleLayers(c);
+        nav.end();
 
-        {
-            const brand = ui.div(c).row().gap(8).itemsCenter().w(theme.sidebar_width - 10);
-            defer brand.end();
-            const logo = ui.div(c).w(22).h(22).rounded(6).center()
-                .bg(theme.accent).gradient(Color.hex(0x8B5CF6));
-            ui.text(c, "k", .{ .size = 13, .weight = .bold, .color = .white });
-            logo.end();
-            ui.text(c, s.fileName(), .{ .size = 13, .weight = .semibold, .color = theme.text, .truncate = .ellipsis });
-            if (s.dirty()) ui.text(c, "Edited", .{ .size = 11, .color = theme.muted });
-        }
+        const width = @min(320, c.size.w - 510);
+        const tab = bar(c, "document", (c.size.w - width) / 2, theme.margin).w(width);
+        if (iconButton(c, "undo", icons.undo, "Undo", if (s.doc.canUndo()) .normal else .disabled)) s.undo();
+        if (iconButton(c, "redo", icons.redo, "Redo", if (s.doc.canRedo()) .normal else .disabled)) s.redo();
+        const name = ui.div(c).row().grow().h(32).px(8).center().rounded(10).bg(theme.panel_bg).border(theme.border).shadowSm().clip();
+        ui.text(c, c.print("{s}{s}", .{ if (s.dirty()) "• " else "", s.fileName() }), .{ .size = 13, .weight = .medium, .color = theme.tab_text, .truncate = .ellipsis });
+        name.end();
+        tab.end();
 
-        s.toolButton(c, .select, icons.select, "Select (V)");
-        s.toolButton(c, .rect, icons.rect, "Rectangle (R)");
-        s.toolButton(c, .ellipse, icons.ellipse, "Ellipse (O)");
-        s.toolButton(c, .text, icons.text, "Text (T)");
-        separator(c);
-        if (iconButton(c, "undo", icons.undo, "Undo (⌘Z)", s.doc.canUndo())) s.undo();
-        if (iconButton(c, "redo", icons.redo, "Redo (⇧⌘Z)", s.doc.canRedo())) s.redo();
-
-        ui.div(c).grow().end();
-
-        if (iconButton(c, "zoom-out", icons.minus, "Zoom out (⌘−)", true)) s.zoomBy(1.0 / 1.25);
-        {
-            const z = ui.div(c).w(52).h(28).rounded(theme.radius).center().hover(theme.hover_bg).tooltip("Zoom to fit (⌘1)", .{});
-            ui.text(c, c.print("{d:.0}%", .{s.cv.zoom * 100}), .{ .size = 12, .color = theme.text });
-            if (z.clicked()) s.fit();
-            z.end();
-        }
-        if (iconButton(c, "zoom-in", icons.plus, "Zoom in (⌘+)", true)) s.zoomBy(1.25);
-        separator(c);
-        if (textButton(c, "New", false)) s.request(.new);
-        if (textButton(c, "Open…", false)) s.request(.open);
+        const actions = bar(c, "actions", c.size.w - theme.margin - 228, theme.margin).w(228).layer(40);
         if (textButton(c, "Save", false)) s.request(.save);
         if (textButton(c, "Export SVG", true)) s.request(.export_svg);
+        ui.spacer(c);
+        if (iconButton(c, "inspector", icons.inspector, "Inspector (Shift+E)", if (s.inspector_open) .active else .normal)) s.toggleInspector(c);
+        actions.end();
+
+        const x = if (s.layers_open) theme.layers_width + 2 * theme.margin else theme.margin;
+        const tools = island(c, "tools", x, (c.size.h - 186) / 2).column().w(44).p(6).gap(2).itemsCenter();
+        s.toolButton(c, .select, icons.select, "Select (V)");
+        s.toolButton(c, .rect, icons.rect, "Rectangle (R)");
+        s.toolButton(c, .text, icons.text, "Text (T)");
+        s.toolButton(c, .ellipse, icons.ellipse, "Ellipse (O)");
+        ui.div(c).w(18).h(1).bg(theme.border).end();
+        if (iconButton(c, "pan", icons.hand, "Pan", if (s.cv.space) .active else .normal)) {
+            s.commitEdit();
+            s.cv.tool = .select;
+            s.cv.setSpace(!s.cv.space);
+        }
+        tools.end();
     }
 
     fn toolButton(s: *App, c: *ui.Context, tool: canvas.Tool, icon_svg: []const u8, tip: []const u8) void {
-        const on = s.cv.tool == tool;
-        ui.key(c, @tagName(tool));
-        const b = ui.div(c).w(32).h(30).rounded(theme.radius).center().tooltip(tip, .{});
-        if (on) _ = b.bg(theme.accent) else _ = b.hover(theme.hover_bg);
-        _ = ui.svg(c, .{ .key = @tagName(tool), .bytes = icon_svg, .size = 18, .color = if (on) .white else theme.text });
-        if (b.clicked()) s.cv.tool = tool;
-        b.end();
+        const on = s.cv.tool == tool and !s.cv.space;
+        if (iconButton(c, @tagName(tool), icon_svg, tip, if (on) .active else .normal)) s.chooseTool(tool);
     }
 
-    fn statusbar(s: *App, c: *ui.Context) void {
-        const bar = ui.div(c).row().wFull().h(theme.statusbar_height).px(12).gap(16).itemsCenter()
-            .bg(theme.toolbar_bg).border(theme.border).borderW(1);
-        defer bar.end();
-        {
-            const msg = ui.div(c).grow();
-            ui.text(c, s.status_buf[0..s.status_len], .{ .size = 11, .color = theme.muted, .truncate = .ellipsis });
-            msg.end();
+    fn chooseTool(s: *App, tool: canvas.Tool) void {
+        s.commitEdit();
+        s.cv.setSpace(false);
+        s.cv.tool = tool;
+    }
+
+    fn toggleLayers(s: *App, c: *ui.Context) void {
+        s.layers_open = !s.layers_open;
+        if (s.layers_open and c.size.w < 900 and s.inspector_open) s.toggleInspector(c);
+        if (!s.layers_open) s.panels.closeLayers(c);
+    }
+
+    fn toggleInspector(s: *App, c: *ui.Context) void {
+        s.inspector_open = !s.inspector_open;
+        if (!s.inspector_open) s.panels.closeInspector(c, &s.doc);
+    }
+
+    fn findLayer(s: *App, c: *ui.Context) void {
+        s.commitEdit();
+        if (!s.layers_open) s.toggleLayers(c);
+        s.panels.search.focus();
+    }
+
+    fn bottomBar(s: *App, c: *ui.Context, right: f32) void {
+        const y = c.size.h - theme.toolbar_height - theme.margin;
+        if (right >= 680) {
+            const info = bar(c, "summary", theme.margin, y).px(14).gap(8);
+            icon(c, "layers", icons.layers, theme.muted);
+            const n = s.doc.selection.items.len;
+            const count = if (n > 0) c.print("{d} selected", .{n}) else c.print("{d} layers", .{s.doc.shapes.items.len});
+            ui.text(c, count, .{ .size = 12, .color = theme.muted });
+            ui.div(c).w(1).h(16).bg(theme.border).end();
+            ui.textf(c, .{ .size = 12, .color = theme.muted }, "{d:.0} × {d:.0}", .{ s.doc.width, s.doc.height });
+            info.end();
         }
-        const n = s.doc.selection.items.len;
-        if (n > 0) ui.text(c, c.print("{d} selected", .{n}), .{ .size = 11, .color = theme.muted });
-        ui.text(c, c.print("{d} layers", .{s.doc.shapes.items.len}), .{ .size = 11, .color = theme.muted });
-        ui.text(c, c.print("{d:.0} × {d:.0}", .{ s.doc.width, s.doc.height }), .{ .size = 11, .color = theme.muted });
+
+        const width = @min(320, right - (if (right >= 680) @as(f32, 460) else 172));
+        if (width > 0) {
+            const x = if (right >= 680) (right - width) / 2 else theme.margin;
+            const msg = s.status_buf[0..s.status_len];
+            const pill = bar(c, "find", x, y).w(width).roundedFull().pl(16).pr(9).gap(8).hover(theme.input_bg);
+            if (msg.len > 0) _ = pill.tooltip(msg, .{});
+            const label = ui.div(c).grow().clip();
+            ui.text(c, if (msg.len > 0) msg else "Find a layer…", .{ .size = 13, .color = theme.muted, .truncate = .ellipsis });
+            label.end();
+            if (msg.len == 0 and width >= 200) {
+                const hint = ui.div(c).h(22).px(6).center().rounded(6).bg(theme.input_bg);
+                ui.text(c, if (@import("builtin").os.tag == .macos) "⌘K" else "Ctrl K", .{ .size = 11, .color = theme.muted });
+                hint.end();
+            }
+            icon(c, "search", icons.search, theme.muted);
+            if (pill.clicked()) {
+                s.status_len = 0;
+                s.findLayer(c);
+            }
+            pill.end();
+        }
+
+        const zoom = bar(c, "zoom", right - theme.margin - 140, y).w(140).justifyBetween();
+        if (iconButton(c, "zoom-out", icons.minus, "Zoom out", .normal)) s.zoomBy(1.0 / 1.25);
+        const z = ui.div(c).w(54).h(32).rounded(theme.radius).center().hover(theme.hover_bg).tooltip("Zoom to fit", .{});
+        ui.text(c, c.print("{d:.0}%", .{s.cv.zoom * 100}), .{ .size = 13, .color = theme.muted });
+        if (z.clicked()) s.fitted = true;
+        z.end();
+        if (iconButton(c, "zoom-in", icons.plus, "Zoom in", .normal)) s.zoomBy(1.25);
+        zoom.end();
     }
 
     // ---- canvas -----------------------------------------------------------
 
     fn canvasRegion(s: *App, c: *ui.Context) void {
-        const box = ui.div(c).grow().hFull().clip().bg(theme.canvas_bg);
-        defer box.end();
+        const box = ui.div(c).sizeFull().clip();
         const it = box.interaction();
-        if (it.rect) |r| {
-            s.canvas_rect = r;
-            if (s.fit_pending and r.w > 0 and r.h > 0) {
-                s.fit_pending = false;
-                s.cv.fitArtboard(&s.doc, .{ .x = r.w, .y = r.h });
-                c.changed = true;
-            }
-            if (s.input_frame != c.frame) {
-                s.input_frame = c.frame;
-                s.pointer(c, r, it);
-            }
+        if (s.fitted) {
+            // Extra clearance for the tool strip, artboard label and bottom bar.
+            const area = s.workspace.inset(.xy(20, 40));
+            s.cv.fitArtboard(&s.doc, .{ .x = area.w, .y = area.h });
+            s.cv.pan = s.cv.pan.add(.{ .x = area.x, .y = area.y });
         }
-        const fb = s.cv.feedback(&s.doc);
+        if (s.input_frame != c.frame) {
+            s.input_frame = c.frame;
+            s.pointer(c, it.hovered);
+        }
+        var fb = s.cv.feedback(&s.doc);
         if (fb.edit_text) |id| if (s.editing != id) s.startEdit(id);
-        c.cursor = cursorFor(fb.cursor);
+        if (it.hovered or s.pressing) c.cursor = cursorFor(fb.cursor) else fb.hover = null;
 
         render.paint(c, &s.doc, &s.cv, fb, .{});
+        const label = ui.div(c).absolute().offset(s.cv.pan.x, s.cv.pan.y - 21).w(s.doc.width * s.cv.zoom).clip();
+        ui.text(c, stem(s.fileName()), .{ .size = 13, .color = theme.muted, .truncate = .ellipsis });
+        label.end();
         if (s.editing) |id| s.textEditor(c, id);
+        box.end();
+
+        if (s.pressing or s.editing != null or s.cv.space or s.cv.tool != .select) return;
+        const selection = fb.selection orelse return;
+        const width = 226;
+        const left = s.workspace.x + 64;
+        const right = s.workspace.x + s.workspace.w - theme.margin;
+        if (right - left < width or selection.x > right or selection.x + selection.w < left) return;
+        const x = std.math.clamp(selection.x + (selection.w - width) / 2, left, right - width);
+        const below = selection.y + selection.h + 10;
+        const y = if (below < c.size.h - 100) below else selection.y - 46;
+        if (y < 64 or y > c.size.h - 100) return;
+        const quick = island(c, "selection", x, y).row().size(width, 36).itemsCenter().pr(3).roundedFull().layer(15);
+        const arrange = ui.div(c).grow();
+        panels_mod.arrangeBar(c, &s.doc);
+        arrange.end();
+        if (iconButton(c, "properties", icons.settings, "Inspector (Shift+E)", if (s.inspector_open) .active else .normal)) s.toggleInspector(c);
+        quick.end();
     }
 
     fn mods(s: *const App, c: *const ui.Context) canvas.Mods {
         return .{ .shift = c.input.shift, .alt = c.input.alt, .ctrl = c.input.ctrl or c.input.cmd, .space = s.cv.space };
     }
 
-    fn pointer(s: *App, c: *ui.Context, r: ui.Rect, it: ui.Interaction) void {
+    fn pointer(s: *App, c: *ui.Context, inside: bool) void {
         const in = &c.input;
-        const pos: Vec2 = .{ .x = in.mouse.x - r.x, .y = in.mouse.y - r.y };
-        const inside = in.mouse.x >= r.x and in.mouse.y >= r.y and in.mouse.x < r.x + r.w and in.mouse.y < r.y + r.h;
+        const pos: Vec2 = .{ .x = in.mouse.x, .y = in.mouse.y };
         if (inside or s.pressing) c.wants_moves = true;
         if (inside) c.wants_wheel = true;
         const m = s.mods(c);
@@ -235,17 +303,19 @@ pub const App = struct {
             s.pressing = false;
             s.cv.cancel(&s.doc);
             changed = true;
-        } else if (in.pressed and it.hovered and !in.secondary) {
+        } else if (in.pressed and inside and !in.secondary) {
+            s.status_len = 0;
             s.commitEdit();
             const button: canvas.Button = switch (in.button) {
                 .left => .left,
                 .middle => .middle,
                 .right => .right,
             };
-            if (button == .left and in.click_count >= 2) {
+            if (button == .left and !m.space and in.click_count >= 2) {
                 s.cv.doubleClick(&s.doc, pos);
             } else {
                 s.cv.pointerDown(&s.doc, pos, button, m) catch s.setStatus("Out of memory", .{});
+                if (s.cv.gesture == .pan) s.fitted = false;
                 s.pressing = true;
             }
             changed = true;
@@ -264,10 +334,12 @@ pub const App = struct {
         if (inside and (in.scroll.x != 0 or in.scroll.y != 0)) {
             const k: f32 = if (in.precise) 1 else 40;
             s.cv.wheel(pos, -in.scroll.x * k, -in.scroll.y * k, m);
+            s.fitted = false;
             changed = true;
         }
         if (inside and in.zoom != 1) {
             s.cv.pinch(pos, in.zoom);
+            s.fitted = false;
             changed = true;
         }
         if (changed) c.changed = true;
@@ -329,8 +401,9 @@ pub const App = struct {
         if (c.shortcut(.{ .key = 'o', .cmd = true })) s.request(.open);
         if (c.shortcut(.{ .key = 'n', .cmd = true })) s.request(.new);
         if (c.shortcut(.{ .key = 'e', .cmd = true })) s.request(.export_svg);
+        if (c.shortcut(.{ .key = 'k', .cmd = true })) s.findLayer(c);
         if (c.shortcut(.{ .key = '0', .cmd = true })) s.zoomBy(1 / s.cv.zoom);
-        if (c.shortcut(.{ .key = '1', .cmd = true })) s.fit();
+        if (c.shortcut(.{ .key = '1', .cmd = true })) s.fitted = true;
         if (c.shortcut(.{ .key = '=', .cmd = true }) or c.shortcut(.{ .key = '+', .cmd = true })) s.zoomBy(1.25);
         if (c.shortcut(.{ .key = '-', .cmd = true })) s.zoomBy(1.0 / 1.25);
 
@@ -344,10 +417,12 @@ pub const App = struct {
         if (c.shortcut(.{ .key = 'z', .cmd = true, .shift = true }) or c.shortcut(.{ .key = 'y', .cmd = true })) s.redo();
         if (c.shortcut(.{ .key = 'a', .cmd = true })) s.doc.selectAll() catch {};
         if (c.shortcut(.{ .key = 'd', .cmd = true })) s.doc.duplicateSelection() catch {};
-        if (plainKey(c, 'v', false)) s.cv.tool = .select;
-        if (plainKey(c, 'r', false)) s.cv.tool = .rect;
-        if (plainKey(c, 'o', false) or plainKey(c, 'e', false)) s.cv.tool = .ellipse;
-        if (plainKey(c, 't', false)) s.cv.tool = .text;
+        if (plainKey(c, 's', true)) s.toggleLayers(c);
+        if (plainKey(c, 'e', true)) s.toggleInspector(c);
+        if (plainKey(c, 'v', false)) s.chooseTool(.select);
+        if (plainKey(c, 'r', false)) s.chooseTool(.rect);
+        if (plainKey(c, 'o', false) or plainKey(c, 'e', false)) s.chooseTool(.ellipse);
+        if (plainKey(c, 't', false)) s.chooseTool(.text);
         if (plainKey(c, Key.backspace, false) or plainKey(c, Key.forward_delete, false))
             s.cv.deleteSelection(&s.doc) catch {};
         if (plainKey(c, Key.escape, false)) {
@@ -356,7 +431,7 @@ pub const App = struct {
                 s.cv.cancel(&s.doc);
             } else {
                 s.doc.clearSelection();
-                s.cv.tool = .select;
+                s.chooseTool(.select);
             }
         }
         if (plainKey(c, Key.enter, false)) if (s.doc.primarySelected()) |p| if (p.kind == .text) s.startEdit(p.id);
@@ -378,18 +453,9 @@ pub const App = struct {
         _ = s.doc.redo() catch {};
     }
 
-    fn viewport(s: *const App) Vec2 {
-        const r = s.canvas_rect orelse return .{ .x = 800, .y = 600 };
-        return .{ .x = r.w, .y = r.h };
-    }
-
     fn zoomBy(s: *App, factor: f32) void {
-        s.cv.zoomAt(s.viewport().scale(0.5), factor);
-    }
-
-    /// Fits the whole artboard in view with a margin, never past 100%.
-    fn fit(s: *App) void {
-        s.cv.fitArtboard(&s.doc, s.viewport());
+        s.fitted = false;
+        s.cv.zoomAt(.{ .x = s.workspace.x + s.workspace.w / 2, .y = s.workspace.h / 2 }, factor);
     }
 
     // ---- files ------------------------------------------------------------
@@ -471,6 +537,7 @@ pub const App = struct {
     fn replaceDocument(s: *App, opened: storage.Opened, path: ?[]const u8) void {
         s.editing = null;
         s.pressing = false;
+        s.panels.deinit();
         s.doc.deinit();
         s.doc = opened.doc;
         s.source.destroy();
@@ -478,7 +545,7 @@ pub const App = struct {
         s.cv = .{};
         s.saved_revision = s.doc.revision;
         s.setPath(path);
-        s.fit_pending = true;
+        s.fitted = true;
     }
 
     fn setPath(s: *App, path: ?[]const u8) void {
@@ -524,7 +591,10 @@ pub const App = struct {
 fn plainKey(c: *ui.Context, code: u21, shift: bool) bool {
     if (c.shortcut(.{ .key = code, .shift = shift })) return true;
     const in = &c.input;
-    if (in.cmd or in.ctrl or in.alt or in.shift != shift) return false;
+    if (in.cmd or in.ctrl or in.alt) return false;
+    // GTK can commit the capital letter before it reports the Shift modifier.
+    const capital = in.chars.len == 1 and std.ascii.isUpper(in.chars[0]);
+    if (in.shift != shift and !(shift and capital)) return false;
     if (in.key) |k| if (namedCode(k) == code) {
         in.key = null;
         c.changed = true;
@@ -560,34 +630,44 @@ fn stem(name: []const u8) []const u8 {
 
 const Color = ui.Color;
 
-fn separator(c: *ui.Context) void {
-    const gap = ui.div(c).w(9).h(20).center();
-    ui.div(c).w(1).hFull().bg(theme.border).end();
-    gap.end();
+fn island(c: *ui.Context, key: []const u8, x: f32, y: f32) ui.Div {
+    ui.key(c, key);
+    return ui.div(c).fixed().offset(x, y).layer(30).occlude().rounded(16).bg(theme.panel_bg).border(theme.border).borderW(1).shadows(&theme.shadows);
 }
 
-fn iconButton(c: *ui.Context, key: []const u8, icon_svg: []const u8, tip: []const u8, enabled: bool) bool {
+fn bar(c: *ui.Context, key: []const u8, x: f32, y: f32) ui.Div {
+    return island(c, key, x, y).row().h(theme.toolbar_height).px(6).gap(3).itemsCenter();
+}
+
+fn icon(c: *ui.Context, key: []const u8, bytes: []const u8, color: Color) void {
+    _ = ui.svg(c, .{ .key = key, .bytes = bytes, .size = 20, .color = color });
+}
+
+fn iconButton(c: *ui.Context, key: []const u8, icon_svg: []const u8, tip: []const u8, state: enum { normal, active, disabled }) bool {
     ui.key(c, key);
-    const b = ui.div(c).w(30).h(30).rounded(theme.radius).center().tooltip(tip, .{});
-    if (enabled) _ = b.hover(theme.hover_bg);
-    _ = ui.svg(c, .{ .key = key, .bytes = icon_svg, .size = 18, .color = if (enabled) theme.text else theme.muted.alpha(0.5) });
-    const clicked = enabled and b.clicked();
-    b.end();
-    return clicked;
+    const b = ui.div(c).size(32, 32).rounded(9).center().tooltip(tip, .{});
+    defer b.end();
+    if (state == .active) _ = b.bg(theme.input_bg);
+    if (state != .disabled) _ = b.hover(theme.hover_bg);
+    icon(c, key, icon_svg, switch (state) {
+        .active => theme.text,
+        .normal => theme.muted,
+        .disabled => theme.muted.alpha(0.4),
+    });
+    return state != .disabled and b.clicked();
 }
 
 fn textButton(c: *ui.Context, label: []const u8, primary: bool) bool {
     ui.key(c, label);
-    const b = ui.div(c).h(28).px(12).rounded(theme.radius).center();
-    if (primary) _ = b.bg(theme.accent).hover(Color.hex(0x2563EB)) else _ = b.bg(theme.input_bg).hover(theme.hover_bg);
-    ui.text(c, label, .{ .size = 12, .weight = .medium, .color = if (primary) .white else theme.text });
+    const b = ui.div(c).row().h(32).px(10).gap(4).rounded(8).center();
+    if (primary) {
+        _ = b.bg(theme.text).hover(Color.hex(0x293847)).shadowSm();
+        icon(c, "export", icons.export_arrow, .white);
+    } else _ = b.bg(theme.input_bg).hover(theme.hover_bg);
+    ui.text(c, label, .{ .size = 13, .weight = .medium, .color = if (primary) .white else theme.text });
     const clicked = b.clicked();
     b.end();
     return clicked;
-}
-
-fn sidebar(c: *ui.Context) ui.Div {
-    return ui.div(c).column().w(theme.sidebar_width).hFull().bg(theme.panel_bg);
 }
 
 fn cursorFor(k: canvas.Cursor) ?ui.Cursor {
@@ -607,6 +687,14 @@ fn cursorFor(k: canvas.Cursor) ?ui.Cursor {
 /// Toolbar icons, 24-unit line icons drawn in the toolbar's color.
 const icons = struct {
     const head = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>";
+    const home = head ++ "<path d='M4 10L12 3l8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z'/></svg>";
+    const folder = head ++ "<path d='M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z'/></svg>";
+    const layers = head ++ "<path d='M2 9l10-6 10 6-10 6zM6 12l-4 3 10 6 10-6-4-3'/></svg>";
+    const inspector = head ++ "<rect x='3' y='4' width='18' height='16' rx='3'/><path d='M16 7v10'/></svg>";
+    const settings = head ++ "<path d='M3 8h4m6 0h8M3 16h8m6 0h4'/><circle cx='10' cy='8' r='3'/><circle cx='14' cy='16' r='3'/></svg>";
+    const export_arrow = head ++ "<path d='M6 18L18 6M7 6h11v11'/></svg>";
+    const search = head ++ "<circle cx='10' cy='10' r='6.5'/><path d='M15 15l5 5'/></svg>";
+    const hand = head ++ "<path d='M7 12V5a1.6 1.6 0 0 1 3.2 0v6-7.5a1.6 1.6 0 0 1 3.2 0V11 5a1.6 1.6 0 0 1 3.2 0v7-4a1.6 1.6 0 0 1 3.2 0v6a7 7 0 0 1-13 4L3 12a1.7 1.7 0 0 1 2.7-2z'/></svg>";
     const select = head ++ "<path d='M5 3l14 8-6.5 1.5L10 19z'/></svg>";
     const rect = head ++ "<rect x='4' y='5' width='16' height='14' rx='2'/></svg>";
     const ellipse = head ++ "<circle cx='12' cy='12' r='8'/></svg>";

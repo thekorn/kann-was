@@ -19,8 +19,7 @@ test {
 
 const gpa = std.testing.allocator;
 
-/// The editor in a 1200×800 window: sidebars take x 0–248 and 952–1200,
-/// the canvas lies between them under the 44 pt toolbar.
+/// The canvas fills the window, with controls floating over its edges.
 fn open(t: *ui.Tester, state: *App) !void {
     try t.init(gpa, .init(state, App.view), .{ .width = 1200, .height = 800 });
     t.settle(0.2);
@@ -35,6 +34,66 @@ test "the editor opens on the editable example" {
     try std.testing.expect(state.doc.shapes.items.len > 3);
     try std.testing.expect(t.hasText("Export SVG"));
     try std.testing.expect(!state.dirty());
+}
+
+test "find a layer, inspect it and close both panels without changing the design" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    try std.testing.expect(!t.hasText("Layers"));
+    try std.testing.expect(!t.hasText("Inspector"));
+    const initial = state.cv.zoom;
+
+    try t.clickText("Find a layer…");
+    t.typeText("sUn");
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Sun"));
+    try std.testing.expect(!t.hasText("Moon"));
+    t.key(.enter);
+    try std.testing.expectEqualStrings("Sun", state.doc.primarySelected().?.name);
+    _ = t.shortcut(.{ .key = 'e', .shift = true });
+    t.settle(0.4);
+    try std.testing.expect(t.hasText("Ellipse"));
+    try std.testing.expect(t.hasText("760"));
+    try std.testing.expect(state.cv.zoom < initial);
+
+    const pan = state.cv.pan;
+    t.move(95, 380);
+    t.scroll(95, 380, 2);
+    t.click(95, 380); // blank space inside Layers, over the canvas
+    try std.testing.expectEqual(pan, state.cv.pan);
+    try std.testing.expectEqualStrings("Sun", state.doc.primarySelected().?.name);
+    t.typeText("S"); // GTK can deliver shifted keys as text
+    t.typeText("E");
+    t.settle(0.4);
+    try std.testing.expect(!t.hasText("Layers"));
+    try std.testing.expect(!t.hasText("Ellipse"));
+    try std.testing.expectEqual(initial, state.cv.zoom);
+    try std.testing.expect(!state.dirty());
+}
+
+test "the hand tool pans without drawing and manual framing survives panel changes" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const start = state.cv.pan;
+    t.click(32, 467); // hand, last tool in the strip
+    t.drag(540, 300, 590, 280);
+    try std.testing.expectEqual(start.x + 50, state.cv.pan.x);
+    try std.testing.expectEqual(start.y - 20, state.cv.pan.y);
+    try std.testing.expect(!state.dirty());
+    t.typeText("v");
+    try std.testing.expect(!state.cv.space);
+    _ = t.shortcut(.{ .key = 's', .shift = true });
+    t.settle(0.2);
+    try std.testing.expectEqual(start.x + 50, state.cv.pan.x);
+    _ = t.shortcut(.{ .key = '1', .cmd = true });
+    t.settle(0.1);
+    try std.testing.expect(state.cv.pan.x > 300);
 }
 
 test "R and a drag draw a rectangle; ⌘Z takes it back" {

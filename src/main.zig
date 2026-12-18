@@ -47,6 +47,8 @@ fn run(init: nanoui.Init) !void {
         .title = "kann-was",
         .width = 1360,
         .height = 860,
+        .min_width = 700,
+        .min_height = 400,
         .content = .{ .view = .init(&state, App.view) },
     });
     try app.run();

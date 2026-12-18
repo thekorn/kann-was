@@ -2,23 +2,28 @@
 const ui = @import("nanoui").ui;
 const Color = ui.Color;
 
-pub const panel_bg = Color.hex(0x1E1E22);
-pub const toolbar_bg = Color.hex(0x1A1A1E);
-pub const border = Color.hex(0x2C2C31);
-pub const canvas_bg = Color.hex(0x151518);
-pub const text = Color.hex(0xE8E8EA);
-pub const muted = Color.hex(0x8B8B93);
+pub const panel_bg = Color.white;
+pub const border = Color.hex(0xDFE2E4);
+pub const canvas_bg = Color.hex(0xF6F6F6);
+pub const canvas_bottom = Color.hex(0xEDEDED);
+pub const text = Color.hex(0x3D4D5E);
+pub const muted = Color.hex(0x687580);
 pub const accent = Color.hex(0x3B82F6);
-pub const accent_soft = Color{ .r = accent.r, .g = accent.g, .b = accent.b, .a = 0.22 };
-pub const input_bg = Color.hex(0x2A2A2F);
-pub const hover_bg = Color.hex(0x2F2F35);
-pub const danger = Color.hex(0xF87171);
+pub const accent_soft = Color.hex(0xE4EDFE);
+pub const input_bg = Color.hex(0xF1F3F4);
+pub const hover_bg = Color.hex(0xE8ECEF);
+pub const tab_text = Color.hex(0xAD6900);
+pub const shadows = [_]ui.Shadow{
+    .{ .color = .{ .a = 0.07 }, .blur = 22, .y = 8 },
+    .{ .color = .{ .a = 0.04 }, .blur = 4, .y = 1 },
+};
 
 pub const toolbar_height: f32 = 44;
-pub const statusbar_height: f32 = 26;
-pub const sidebar_width: f32 = 248;
+pub const margin: f32 = 10;
+pub const layers_width: f32 = 252;
+pub const inspector_width: f32 = 300;
 pub const row_height: f32 = 28;
-pub const inset: f32 = 8;
+pub const inset: f32 = 10;
 pub const radius: f32 = 6;
-pub const font_size: f32 = 12;
-pub const title_size: f32 = 11;
+pub const font_size: f32 = 13;
+pub const title_size: f32 = 12;

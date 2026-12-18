@@ -22,7 +22,7 @@ pub const Theme = struct {
     backdrop: ui.Color = theme.canvas_bg,
     accent: ui.Color = theme.accent,
     handle_fill: ui.Color = .hex(0xFFFFFF),
-    artboard_shadow: ui.Color = .{ .a = 0.5 },
+    artboard_shadow: ui.Color = .{ .a = 0.1 },
     /// Outline of an artboard with no background.
     artboard_edge: ui.Color = theme.border,
     /// Text with no fill of its own.
@@ -41,7 +41,7 @@ const line_height = 1.2;
 /// pointer. The text shape in `fb.edit_text` is left out, for the editor's
 /// text field to sit in its place.
 pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.Canvas, fb: canvas.Feedback, th: Theme) void {
-    const root = ui.div(c).sizeFull().clip().bg(th.backdrop);
+    const root = ui.div(c).sizeFull().clip().bg(th.backdrop).gradient(theme.canvas_bottom);
     defer root.end();
     var p: Painter = .{ .c = c, .view = view, .px = 1 / c.scale };
 
@@ -149,8 +149,8 @@ const Painter = struct {
     /// An ellipse filling `r`, its stroke inside it as a rectangle's is.
     fn ellipse(p: *Painter, r: ui.Rect, fill: ui.Color, stroke: ui.Color, bw: f32) void {
         const cv = p.layer();
-        // A circle is a fully rounded box, smoother than any polygon.
-        if (@abs(r.w - r.h) < p.px) return quad(cv, r, fill, stroke, bw, r.w / 2);
+        // Snapping opposite edges can make a circle one pixel wider than tall.
+        if (@abs(r.w - r.h) <= p.px) return quad(cv, r, fill, stroke, bw, @min(r.w, r.h) / 2);
 
         const center: ui.Point = .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
         const rx = r.w / 2;
@@ -223,7 +223,7 @@ const Painter = struct {
         if (fb.marquee) |m| quad(cv, p.snapRect(upright(m)), th.accent.alpha(0.12), th.accent, hair, 0);
         if (fb.selection) |s| quad(cv, p.snapRect(upright(s)), transparent, th.accent, hair, 0);
         if (fb.show_handles) for (fb.handles) |h| {
-            quad(cv, p.snapRect(upright(h)), th.handle_fill, th.accent, hair, 0);
+            quad(cv, p.snapRect(upright(h)), th.handle_fill, th.accent, hair, h.w / 2);
         };
     }
 };
@@ -318,7 +318,7 @@ test "shapes land on device pixels at a fractional zoom and pan, with handles in
     defer shot.deinit(gpa);
     const sc = t.scale;
 
-    try testing.expect(near(pixel(shot, sc, 10, 5), 0x151518)); // backdrop
+    try testing.expect(near(pixel(shot, sc, 10, 5), 0xF6F6F6)); // backdrop
     // Rows clear of the top and bottom edges (25.5 and 70.5), whose corner
     // pixels are antialiased.
     for ([_]f32{ 30, 50, 69 }) |y| {

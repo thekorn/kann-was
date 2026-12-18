@@ -1,9 +1,9 @@
-//! The layers list and the properties inspector, drawn into the editor's
-//! two sidebars. Both read the document every frame and change it only
+//! The floating layers list and the properties inspector.
+//! Both read the document every frame and change it only
 //! through its own methods, so the canvas redraws from the same state and
 //! every change can be undone.
 //!
-//!     state.panels.layers(c, &state.doc);     // left sidebar
+//!     state.panels.layers(c, &state.doc);     // left panel
 //!     state.panels.inspector(c, &state.doc);  // right sidebar
 //!
 //! A typing burst in one field, a slider drag or a scrub of a field's label
@@ -29,6 +29,7 @@ const fill_presets = [_]u24{ 0x1F1B16, 0xFFFFFF, 0xD9D4CC, 0xFF6B4A, 0xF5B83D, 0
 
 pub const Panels = struct {
     bufs: std.EnumArray(Field, ui.TextBuffer) = .initFill(.{}),
+    search: ui.TextBuffer = .{},
     /// The field with the keyboard as of the last frame.
     focus: ?Field = null,
     /// The field that opened the undo step under way (`beginEdit`).
@@ -44,7 +45,26 @@ pub const Panels = struct {
 
     pub fn deinit(p: *Panels) void {
         for (&p.bufs.values) |*b| b.deinit();
+        p.search.deinit();
         p.* = .{};
+    }
+
+    pub fn closeLayers(p: *Panels, c: *ui.Context) void {
+        if (p.focus == .rename or ui.focusedId(c) == p.search.last_id) {
+            ui.focusId(c, 0);
+            p.focus = null;
+        }
+        p.renaming = 0;
+        p.search.clear();
+    }
+
+    pub fn closeInspector(p: *Panels, c: *ui.Context, doc: *Document) void {
+        p.endSession(doc);
+        p.scrub = null;
+        if (p.focus != null and p.focus != .rename) {
+            ui.focusId(c, 0);
+            p.focus = null;
+        }
     }
 
     // ---- layers ----------------------------------------------------------
@@ -55,6 +75,15 @@ pub const Panels = struct {
         defer ui.end(c);
 
         header(c, "Layers", c.print("{d}", .{doc.shapes.items.len}));
+        const inset = ui.div(c).wFull().px(theme.inset).pb(8);
+        const filter = ui.div(c).row().wFull().h(30).px(8).gap(6).itemsCenter().rounded(8).bg(theme.input_bg);
+        ui.icon(c, "magnifyingglass", .{ .size = 13, .color = theme.muted });
+        const escape = p.search.last_id != 0 and ui.focusedId(c) == p.search.last_id and c.input.key == .escape;
+        const result = ui.textField(c, &p.search, .{ .width = .fill, .size = theme.font_size, .bare = true, .placeholder = "Search layers", .select_all_on_focus = true });
+        if (result.focused) _ = filter.border(theme.accent);
+        if (escape) p.search.clear();
+        filter.end();
+        inset.end();
 
         ui.scroll(c, .{ .width = .fill, .grow = 1, .padding = .xy(theme.inset - 2, 0), .gap = 1, .scrollbar = .{ .overlay = theme.muted } });
         if (doc.shapes.items.len == 0) {
@@ -64,12 +93,24 @@ pub const Panels = struct {
             ui.end(c);
         }
         var renaming_seen = false;
+        var first: ?Id = null;
         var i = doc.shapes.items.len;
         while (i > 0) {
             i -= 1;
             if (i >= doc.shapes.items.len) continue; // a row's action removed shapes
+            const s = doc.shapes.items[i];
+            if (std.ascii.findIgnoreCase(s.name, p.search.text()) == null) continue;
+            if (first == null) first = s.id;
             p.layerRow(c, doc, i);
             if (i < doc.shapes.items.len and doc.shapes.items[i].id == p.renaming) renaming_seen = true;
+        }
+        if (first) |id| {
+            if (result.submitted) {
+                doc.select(id) catch |e| report(e);
+                ui.focusId(c, 0);
+            }
+        } else if (doc.shapes.items.len > 0) {
+            ui.text(c, "No matching layers", .{ .size = theme.font_size, .color = theme.muted });
         }
         ui.end(c);
         if (!renaming_seen) p.renaming = 0;
@@ -194,23 +235,30 @@ pub const Panels = struct {
         const kind = s.kind;
 
         if (n > 1) header(c, c.print("{d} layers", .{n}), "") else header(c, kindLabel(kind), "");
-        ui.scroll(c, .{ .width = .fill, .grow = 1, .padding = .{ .left = theme.inset + 4, .right = theme.inset + 4, .bottom = 12 }, .gap = 6, .scrollbar = .{ .overlay = theme.muted } });
+        ui.scroll(c, .{ .width = .fill, .grow = 1, .padding = .{ .left = 16, .right = 16, .bottom = 16 }, .gap = 7, .scrollbar = .{ .overlay = theme.muted } });
         defer ui.end(c);
 
         if (n == 1) {
+            const name = ui.div(c).row().wFull().itemsCenter();
+            ui.text(c, "Name", .{ .size = theme.font_size, .color = theme.muted });
+            ui.spacer(c);
+            const field = ui.div(c).w(152);
             if (p.textInput(c, doc, .name, s.name, .{ .placeholder = "Name" })) |v| p.apply(doc, .name, .{ .str = v });
             if (p.focus == .name) focused = .name;
+            field.end();
+            name.end();
         }
 
-        section(c, "Layout");
-        p.numberRow(c, doc, .x, "X", s.x, .y, "Y", s.y, &focused);
-        p.numberRow(c, doc, .w, "W", s.w, .h, "H", s.h, &focused);
-        if (kind == .rect) {
-            p.numberRow(c, doc, .radius, "R", s.corner_radius, null, "", 0, &focused);
-        }
+        section(c, "Size");
+        p.numberField(c, doc, .w, "Width", s.w, &focused);
+        p.numberField(c, doc, .h, "Height", s.h, &focused);
+        section(c, "Position");
+        p.numberField(c, doc, .x, "X", s.x, &focused);
+        p.numberField(c, doc, .y, "Y", s.y, &focused);
 
-        section(c, "Opacity");
+        section(c, "Appearance");
         p.opacityRow(c, doc, s.opacity);
+        if (kind == .rect) p.numberField(c, doc, .radius, "Radius", s.corner_radius, &focused);
 
         section(c, if (kind == .text) "Color" else "Fill");
         p.fillRows(c, doc, s.fill, &focused);
@@ -219,7 +267,7 @@ pub const Panels = struct {
             section(c, "Text");
             if (p.textInput(c, doc, .text, s.text, .{ .placeholder = "Text", .multiline = true, .max_lines = 6 })) |v| p.apply(doc, .text, .{ .str = v });
             if (p.focus == .text) focused = .text;
-            p.numberRow(c, doc, .font_size, "Size", s.font_size, null, "", 0, &focused);
+            p.numberField(c, doc, .font_size, "Font size", s.font_size, &focused);
             alignRow(c, doc, s.text_align);
         }
 
@@ -227,33 +275,12 @@ pub const Panels = struct {
         p.endUnlessActive(c, doc);
     }
 
-    /// One or two numbers side by side, each with a label that scrubs it.
-    fn numberRow(p: *Panels, c: *ui.Context, doc: *Document, a: Field, a_label: []const u8, a_value: f32, b: ?Field, b_label: []const u8, b_value: f32, focused: *?Field) void {
-        ui.row(c, .{ .width = .fill, .gap = 8 });
-        defer ui.end(c);
-        p.numberField(c, doc, a, a_label, a_value, focused);
-        if (b) |f| p.numberField(c, doc, f, b_label, b_value, focused) else {
-            ui.column(c, .{ .grow = 1 });
-            ui.end(c);
-        }
-    }
-
     fn numberField(p: *Panels, c: *ui.Context, doc: *Document, field: Field, label_text: []const u8, value: f32, focused: *?Field) void {
-        const frame = c.open(.{
-            .direction = .row,
-            .grow = 1,
-            .width = .{ .px = 0 },
-            .height = .{ .px = theme.row_height },
-            .padding = .{ .right = 8 },
-            .align_items = .center,
-            .radius = theme.radius,
-            .background = theme.input_bg,
-            .border = theme.input_bg,
-        }, null);
-        defer ui.end(c);
+        const row = ui.div(c).row().wFull().h(theme.row_height).gap(6).itemsCenter();
+        defer row.end();
 
         // The label is a handle: dragging it left or right changes the value.
-        const handle = c.open(.{ .height = .fill, .padding = .{ .left = 8, .right = 6 }, .align_items = .center, .justify = .center, .min_width = 24 }, null);
+        const handle = c.open(.{ .height = .fill, .padding = .{ .right = 8 }, .justify = .center, .min_width = 24 }, null);
         const hit = c.interact(handle, .{});
         ui.text(c, label_text, .{ .size = theme.font_size, .color = if (hit.hovered or (p.scrub != null and p.scrub.?.field == field)) theme.text else theme.muted });
         ui.end(c);
@@ -275,12 +302,18 @@ pub const Panels = struct {
             p.scrub = null;
         }
 
+        ui.spacer(c);
+        const frame = ui.div(c).w(78).hFull().px(10).justifyCenter().rounded(theme.radius).bg(theme.input_bg);
         const buf = p.bufs.getPtr(field);
         if (p.focus != field) syncBuffer(buf, formatNumber(c, value));
-        const r = ui.textField(c, buf, .{ .width = .fill, .size = theme.font_size, .bare = true, .label = label_text, .filter = numberChar });
+        const r = ui.textField(c, buf, .{ .width = .fill, .size = theme.font_size, .bare = true, .mono = true, .label = label_text, .filter = numberChar });
+        frame.end();
+        const unit = ui.div(c).w(34).hFull().center().rounded(theme.radius).bg(theme.input_bg);
+        ui.text(c, "pt", .{ .size = theme.font_size, .color = theme.text });
+        unit.end();
         if (r.focused) {
             focused.* = field;
-            c.node(frame).style.border = theme.accent;
+            _ = frame.border(theme.accent);
             var bump: f32 = 0;
             if (c.input.key == .up) bump = 1;
             if (c.input.key == .down) bump = -1;
@@ -298,11 +331,12 @@ pub const Panels = struct {
     fn opacityRow(p: *Panels, c: *ui.Context, doc: *Document, opacity: f32) void {
         ui.row(c, .{ .width = .fill, .gap = 10, .align_items = .center, .height = .{ .px = theme.row_height } });
         defer ui.end(c);
+        ui.text(c, "Opacity", .{ .size = theme.font_size, .color = theme.muted });
         var v = opacity;
         ui.column(c, .{ .grow = 1, .width = .{ .px = 0 } });
         if (ui.slider(c, &v, .{ .width = .fill, .label = "Opacity" })) p.apply(doc, .opacity, .{ .num = @round(v * 100) / 100 });
         ui.end(c);
-        ui.row(c, .{ .width = .{ .px = 40 }, .justify = .end });
+        ui.row(c, .{ .width = .{ .px = 58 }, .height = .fill, .align_items = .center, .justify = .center, .radius = theme.radius, .background = theme.input_bg });
         ui.textf(c, .{ .size = theme.font_size, .color = theme.text }, "{d:.0}%", .{opacity * 100});
         ui.end(c);
     }
@@ -434,8 +468,8 @@ fn dropLayer(doc: *Document, dragged: Id, target: usize, above: bool) void {
 }
 
 /// Forward, backward, front, back, duplicate and delete for the selection.
-fn arrangeBar(c: *ui.Context, doc: *Document) void {
-    ui.row(c, .{ .width = .fill, .padding = .xy(theme.inset, 6), .gap = 2, .align_items = .center });
+pub fn arrangeBar(c: *ui.Context, doc: *Document) void {
+    ui.row(c, .{ .width = .fill, .padding = .xy(theme.inset, 4), .gap = 2, .align_items = .center });
     defer ui.end(c);
     const any = doc.selection.items.len > 0;
     if (iconButtonRotated(c, "arrow.up", "Bring to front", any, 0)) arrangeSelection(doc, .front);
@@ -462,9 +496,9 @@ fn header(c: *ui.Context, title: []const u8, detail: []const u8) void {
 }
 
 fn section(c: *ui.Context, title: []const u8) void {
-    ui.row(c, .{ .width = .fill, .padding = .{ .top = 10, .bottom = 1 } });
+    ui.row(c, .{ .width = .fill, .padding = .{ .top = 12, .bottom = 4 } });
     defer ui.end(c);
-    ui.text(c, title, .{ .size = theme.title_size, .weight = .semibold, .color = theme.muted });
+    ui.text(c, title, .{ .size = theme.font_size, .weight = .semibold, .color = theme.text });
 }
 
 fn alignRow(c: *ui.Context, doc: *Document, current: document.TextAlign) void {
@@ -472,10 +506,10 @@ fn alignRow(c: *ui.Context, doc: *Document, current: document.TextAlign) void {
     defer ui.end(c);
     inline for (.{ .left, .center, .right }, .{ "Left", "Center", "Right" }) |a, name| {
         const on = current == a;
-        const seg = c.open(.{ .grow = 1, .width = .{ .px = 0 }, .height = .{ .px = theme.row_height - 4 }, .radius = theme.radius - 2, .align_items = .center, .justify = .center, .background = if (on) theme.hover_bg else null }, null);
+        const seg = c.open(.{ .grow = 1, .width = .{ .px = 0 }, .height = .{ .px = theme.row_height - 4 }, .radius = theme.radius - 2, .align_items = .center, .justify = .center, .background = if (on) theme.text else null }, null);
         const hit = c.interact(seg, .{});
         if (hit.hovered and !on) c.node(seg).style.background = theme.hover_bg.alpha(0.5);
-        ui.text(c, name, .{ .size = theme.font_size, .color = if (on) theme.text else theme.muted, .weight = if (on) .medium else .regular });
+        ui.text(c, name, .{ .size = theme.font_size, .color = if (on) .white else theme.muted, .weight = if (on) .medium else .regular });
         ui.end(c);
         if (hit.clicked and !on) setAlign(doc, a);
     }
@@ -642,19 +676,19 @@ const Host = struct {
     fn view(h: *Host, c: *ui.Context) void {
         ui.row(c, .{ .width = .fill, .height = .fill, .background = theme.canvas_bg });
         defer ui.end(c);
-        ui.column(c, .{ .width = .{ .px = theme.sidebar_width }, .height = .fill, .background = theme.panel_bg });
+        ui.column(c, .{ .width = .{ .px = theme.layers_width }, .height = .fill, .background = theme.panel_bg });
         h.panels.layers(c, &h.doc);
         ui.end(c);
         ui.column(c, .{ .grow = 1, .height = .fill });
         ui.end(c);
-        ui.column(c, .{ .width = .{ .px = theme.sidebar_width }, .height = .fill, .background = theme.panel_bg });
+        ui.column(c, .{ .width = .{ .px = theme.inspector_width }, .height = .fill, .background = theme.panel_bg });
         h.panels.inspector(c, &h.doc);
         ui.end(c);
     }
 
     fn init(t: *ui.Tester, h: *Host) !void {
         h.* = .{ .doc = try Document.example(testing.allocator) };
-        try t.init(testing.allocator, .init(h, view), .{ .width = 900, .height = 640, .dark = true });
+        try t.init(testing.allocator, .init(h, view), .{ .width = 900, .height = 640 });
         t.settle(0.2);
     }
 
