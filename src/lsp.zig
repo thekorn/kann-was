@@ -1677,18 +1677,76 @@ fn labelsAt(a: Allocator, text: []const u8) ![]const []const u8 {
 /// Like `labelsAt`, with `space` set as when a typed space triggers it;
 /// sorted the way editors sort them.
 fn labelsAfter(a: Allocator, text: []const u8, space: bool) ![]const []const u8 {
-    const i = std.mem.findScalar(u8, text, '|').?;
-    const t = try std.mem.concat(a, u8, &.{ text[0..i], text[i + 1 ..] });
-    var an: Analysis = try .init(a, t);
-    const items = try (Features{ .an = &an, .uri = "" }).complete(@intCast(i), space);
+    const items = try itemsAt(a, text, space);
+    const out = try a.alloc([]const u8, items.len);
+    for (items, out) |it, *o| o.* = it.label;
+    return out;
+}
+
+/// The completion items at the `|` in `text`, sorted the way editors sort them.
+fn itemsAt(a: Allocator, text: []const u8, space: bool) ![]CompletionItem {
+    const at = try featuresAt(a, text);
+    const items = try at.f.complete(at.pos, space);
     std.mem.sort(CompletionItem, items, {}, struct {
         fn less(_: void, x: CompletionItem, y: CompletionItem) bool {
             return std.mem.order(u8, x.sort_text orelse x.label, y.sort_text orelse y.label) == .lt;
         }
     }.less);
-    const out = try a.alloc([]const u8, items.len);
-    for (items, out) |it, *o| o.* = it.label;
-    return out;
+    return items;
+}
+
+fn itemNamed(items: []const CompletionItem, label: []const u8) ?CompletionItem {
+    for (items) |it| if (std.mem.eql(u8, it.label, label)) return it;
+    return null;
+}
+
+/// Features over `text` without its `|`, and the byte offset of the `|`.
+fn featuresAt(a: Allocator, text: []const u8) !struct { f: Features, pos: u32 } {
+    const i = std.mem.findScalar(u8, text, '|').?;
+    return .{ .f = try features(a, try std.mem.concat(a, u8, &.{ text[0..i], text[i + 1 ..] })), .pos = @intCast(i) };
+}
+
+fn features(a: Allocator, text: []const u8) !Features {
+    const an = try a.create(Analysis);
+    an.* = try .init(a, text);
+    return .{ .an = an, .uri = "file:///t.kannwas" };
+}
+
+/// The hover at the start of the first `needle` in `text`, plus `skip` bytes.
+fn hoverOn(a: Allocator, text: []const u8, needle: []const u8, skip: u32) !?[]const u8 {
+    const f = try features(a, text);
+    return f.hover(@as(u32, @intCast(std.mem.find(u8, text, needle).?)) + skip);
+}
+
+fn expectStart(prefix: []const u8, s: []const u8) !void {
+    if (!std.mem.startsWith(u8, s, prefix)) {
+        std.debug.print("expected to start with:\n{s}\ngot:\n{s}\n", .{ prefix, s });
+        return error.TestExpectedStart;
+    }
+}
+
+fn expectEnd(suffix: []const u8, s: []const u8) !void {
+    if (!std.mem.endsWith(u8, s, suffix)) {
+        std.debug.print("expected to end with:\n{s}\ngot:\n{s}\n", .{ suffix, s });
+        return error.TestExpectedEnd;
+    }
+}
+
+fn expectHas(part: []const u8, s: []const u8) !void {
+    if (std.mem.find(u8, s, part) == null) {
+        std.debug.print("expected to contain:\n{s}\ngot:\n{s}\n", .{ part, s });
+        return error.TestExpectedPart;
+    }
+}
+
+/// The lines of `locs`, in order, each checked to cover `name`.
+fn expectLocations(f: Features, name: []const u8, lines: []const u32, locs: []const Location) !void {
+    try testing.expectEqual(lines.len, locs.len);
+    for (lines, locs) |l, loc| {
+        try testing.expectEqualStrings(f.uri, loc.uri);
+        try testing.expectEqual(l, loc.range.start.line);
+        try testing.expectEqualStrings(name, f.an.slice(.{ .start = f.an.offset(loc.range.start), .end = f.an.offset(loc.range.end) }));
+    }
 }
 
 fn expectLabels(want: []const []const u8, got: []const []const u8) !void {
@@ -1832,4 +1890,495 @@ test "a session over stdio: diagnostics, hover with a swatch, definition, exit" 
     try testing.expectEqual(1, get(def, "line").?.integer);
     try testing.expectEqual(49, get(def, "character").?.integer);
     try testing.expect(get(got[4], "result").? == .null);
+}
+
+test "find references and definition follow tokens, groups, components and overrides" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const f = try features(arena.allocator(), sample);
+    const on = struct {
+        fn on(needle: []const u8) u32 {
+            return @intCast(std.mem.find(u8, sample, needle).?);
+        }
+    }.on;
+
+    // `coral` is declared, aliased by `accent`, and used by the override.
+    try expectLocations(f, "coral", &.{ 1, 1, 13 }, try f.references(on("coral:"), true));
+    try expectLocations(f, "coral", &.{ 1, 13 }, try f.references(on("coral:"), false));
+    // From a use, the same set: on `coral` in `colors.coral`.
+    try expectLocations(f, "coral", &.{ 1, 1, 13 }, try f.references(on("colors.coral") + 8, true));
+    // The group from the group half of a dotted reference.
+    try expectLocations(f, "colors", &.{ 1, 6, 7, 13 }, try f.references(on("colors.coral"), true));
+    // A component from the instance that builds on it.
+    try expectLocations(f, "button", &.{ 5, 12 }, try f.references(on(": button") + 2, true));
+    // A child layer from the override block that stands for it.
+    try expectLocations(f, "label", &.{ 7, 13 }, try f.references(on("label {fill"), true));
+    try expectLocations(f, "label", &.{13}, try f.references(on("label = text"), false));
+
+    // Keywords, colors, properties and blank space have no references.
+    try testing.expectEqual(0, (try f.references(on("frame {"), true)).len);
+    try testing.expectEqual(0, (try f.references(on("#1F1B16"), true)).len);
+    try testing.expectEqual(0, (try f.references(on("width: 220"), true)).len);
+    try testing.expectEqual(0, (try f.references(on("\n\ndot"), true)).len);
+
+    // Definitions jump from an override to the child it overrides, and from
+    // an alias to the token in its own group.
+    const label = f.definition(on("label {fill")).?;
+    try testing.expectEqual(7, label.range.start.line);
+    try testing.expectEqual(2, label.range.start.character);
+    const coral = f.definition(on("accent: coral") + 8).?;
+    try testing.expectEqual(1, coral.range.start.line);
+    try testing.expectEqual(on("coral:") - on("colors ="), coral.range.start.character);
+    try testing.expect(f.definition(on("frame {")) == null);
+    try testing.expect(f.definition(on("\n\ndot")) == null);
+
+    // A reference to a token that does not exist has no definition either.
+    const g = try features(arena.allocator(), "kannwas 2\nc = tokens {a: #000000}\nx = frame {fill: c.b}\n");
+    try testing.expect(g.definition(@intCast(std.mem.find(u8, g.an.text, "c.b").? + 2)) == null);
+    try testing.expectEqual(0, (try g.references(@intCast(std.mem.find(u8, g.an.text, "c.b").? + 2), true)).len);
+}
+
+test "the outline nests tokens under groups and children under layers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\kannwas 2
+        \\artboard {width: 100, height: 80}
+        \\colors = tokens {ink: #111111, empty:}
+        \\card = frame {
+        \\  title = text {contents: "Hi"}
+        \\}
+        \\pill = frame : card {
+        \\  title {contents: "Yo"}
+        \\}
+        \\open = frame {
+        \\  width: 1
+    ;
+    const f = try features(arena.allocator(), text);
+    const s = try f.symbols();
+    try testing.expectEqual(5, s.len);
+
+    try testing.expectEqualStrings("artboard", s[0].name);
+    try testing.expectEqual(19, s[0].kind);
+    try testing.expect(s[0].detail == null);
+
+    try testing.expectEqualStrings("colors", s[1].name);
+    try testing.expectEqual(3, s[1].kind);
+    try testing.expectEqualStrings("tokens", s[1].detail.?);
+    try testing.expectEqual(2, s[1].children.len);
+    const ink = s[1].children[0];
+    try testing.expectEqualStrings("ink", ink.name);
+    try testing.expectEqual(14, ink.kind);
+    try testing.expectEqualStrings("#111111", ink.detail.?);
+    // The range runs over the value; the selection is the name.
+    try testing.expectEqual(Range{ .start = .{ .line = 2, .character = 17 }, .end = .{ .line = 2, .character = 29 } }, ink.range);
+    try testing.expectEqual(Range{ .start = .{ .line = 2, .character = 17 }, .end = .{ .line = 2, .character = 20 } }, ink.selection_range);
+    // A token without a value covers its name alone.
+    const empty = s[1].children[1];
+    try testing.expect(empty.detail == null);
+    try testing.expectEqual(Range{ .start = .{ .line = 2, .character = 31 }, .end = .{ .line = 2, .character = 36 } }, empty.range);
+
+    // A component spans its braces, and its children are objects.
+    try testing.expectEqualStrings("card", s[2].name);
+    try testing.expectEqual(5, s[2].kind);
+    try testing.expectEqualStrings("frame", s[2].detail.?);
+    try testing.expectEqual(Range{ .start = .{ .line = 3, .character = 0 }, .end = .{ .line = 5, .character = 1 } }, s[2].range);
+    try testing.expectEqual(1, s[2].children.len);
+    try testing.expectEqualStrings("title", s[2].children[0].name);
+    try testing.expectEqual(19, s[2].children[0].kind);
+    try testing.expectEqualStrings("text", s[2].children[0].detail.?);
+
+    // An instance names its component, and its overrides are properties.
+    try testing.expectEqualStrings("frame : card", s[3].detail.?);
+    try testing.expectEqual(1, s[3].children.len);
+    try testing.expectEqual(7, s[3].children[0].kind);
+    try testing.expect(s[3].children[0].detail == null);
+
+    // A block that is still open runs to the end of the text.
+    try testing.expectEqualStrings("open", s[4].name);
+    try testing.expectEqual(Position{ .line = 10, .character = 10 }, s[4].range.end);
+}
+
+test "completion offers snippets for the artboard, new layers and overrides" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // At the top level: the artboard as a snippet, and `export`.
+    var items = try itemsAt(a, sample ++ "|", false);
+    try testing.expectEqual(2, items.len);
+    const artboard = itemNamed(items, "artboard").?;
+    try testing.expectEqual(item_kind.snippet, artboard.kind);
+    try testing.expectEqual(2, artboard.insert_text_format.?);
+    try testing.expectEqualStrings("artboard {width: ${1:1280}, height: ${2:800}}", artboard.text_edit.new_text);
+    try testing.expectEqual(itemNamed(items, "export").?.kind, item_kind.keyword);
+    // The edit replaces the word being typed.
+    items = try itemsAt(a, sample ++ "art|", false);
+    const edit = itemNamed(items, "artboard").?.text_edit;
+    try testing.expectEqual(Range{ .start = .{ .line = 15, .character = 0 }, .end = .{ .line = 15, .character = 3 } }, edit.range);
+
+    // After a top-level `=`: a token group or any layer kind, with docs.
+    try expectLabels(&.{ "ellipse", "frame", "text", "tokens" }, try labelsAt(a, sample ++ "x = |"));
+    items = try itemsAt(a, sample ++ "x = |", false);
+    try testing.expectEqualStrings(keywordDoc("ellipse").?, itemNamed(items, "ellipse").?.documentation.?.value);
+    // Inside a frame a child takes a layer kind, but not inside an ellipse
+    // or an instance, which cannot hold new children.
+    try expectLabels(&.{ "ellipse", "frame", "text" }, try labelsAt(a, try insertAt(a, "export button = frame {", "\n  icon = |\n")));
+    try testing.expectEqual(0, (try labelsAt(a, try insertAt(a, "dot = ellipse {", "\n  child = |\n"))).len);
+    try testing.expectEqual(0, (try labelsAt(a, try insertAt(a, "ok = frame : button {", "\n  extra = |\n"))).len);
+
+    // A new instance offers its component's children as override snippets,
+    // after the keys it can set.
+    items = try itemsAt(a, sample ++ "no = frame : button {\n  |\n}\n", false);
+    const label = itemNamed(items, "label").?;
+    try testing.expectEqual(item_kind.field, label.kind);
+    try testing.expectEqualStrings("override text label", label.detail.?);
+    try testing.expectEqualStrings("label {$0}", label.text_edit.new_text);
+    try testing.expectEqual(2, label.insert_text_format.?);
+    try testing.expectEqualStrings("label", items[items.len - 1].label);
+    try testing.expect(itemNamed(items, "corner-radius") != null);
+    // An override still offers its own name while it is being typed.
+    try testing.expect(has(try labelsAt(a, try insertAt(a, "ok = frame : button {\n  label", "|")), "label"));
+
+    // An override block offers the children of the child it overrides,
+    // found through the component.
+    const nested =
+        \\kannwas 2
+        \\card = frame {
+        \\  inner = frame {
+        \\    deep = text {}
+        \\  }
+        \\}
+        \\x = frame : card {
+        \\  inner {
+        \\    |
+        \\  }
+        \\}
+    ;
+    items = try itemsAt(a, nested, false);
+    try testing.expectEqualStrings("override text deep", itemNamed(items, "deep").?.detail.?);
+    try testing.expect(itemNamed(items, "corner-radius") != null and itemNamed(items, "contents") == null);
+}
+
+test "completion offers values, aliases and components with what they resolve to" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Color tokens show their color as detail, aliases their chain as docs.
+    var items = try itemsAt(a, try insertAt(a, "dot = ellipse {", "\n  stroke: |\n"), false);
+    const accent = itemNamed(items, "colors.accent").?;
+    try testing.expectEqual(item_kind.color, accent.kind);
+    try testing.expectEqualStrings("#FF6B4A80", accent.detail.?);
+    try testing.expectEqualStrings("colors.coral → #FF6B4A80", accent.documentation.?.value);
+    try testing.expectEqualStrings("#1F1B16", itemNamed(items, "colors.ink").?.detail.?);
+    // Number tokens are constants.
+    items = try itemsAt(a, try insertAt(a, "dot = ellipse {", "\n  stroke-width: |\n"), false);
+    try testing.expectEqual(item_kind.constant, itemNamed(items, "sizes.pill").?.kind);
+    try testing.expectEqualStrings("32", itemNamed(items, "sizes.pill").?.detail.?);
+
+    // Alignment and booleans offer their literals.
+    items = try itemsAt(a, sample ++ "t = text {align: |}", false);
+    try expectLabels(&.{ ".center", ".left", ".right" }, try labelsAt(a, sample ++ "t = text {align: |}"));
+    try testing.expectEqual(item_kind.enum_member, items[0].kind);
+    try testing.expectEqualStrings("Center text horizontally.", items[0].documentation.?.value);
+    try expectLabels(&.{ "false", "true" }, try labelsAt(a, sample ++ "t = text {visible: |}"));
+    // A string property takes string tokens only, and there are none.
+    try testing.expectEqual(0, (try labelsAt(a, sample ++ "t = text {contents: |}")).len);
+
+    // In a group, its own tokens by bare name come first, never the one
+    // being written, then every other group's tokens.
+    try expectLabels(&.{ "accent", "coral", "ink", "sizes.pill" }, try labelsAt(a, try insertAt(a, "accent: coral", ", hover: |")));
+
+    // Components document themselves with their hover.
+    items = try itemsAt(a, sample ++ "pill = frame : |", false);
+    const button = itemNamed(items, "button").?;
+    try testing.expectEqualStrings("exported component", button.detail.?);
+    try expectStart("`export` **button** · frame component", button.documentation.?.value);
+    try testing.expectEqualStrings("component", itemNamed(items, "ok").?.detail.?);
+    // Only components of the kind being declared.
+    try expectLabels(&.{"dot"}, try labelsAt(a, sample ++ "pill = ellipse : |"));
+
+    // Nothing for other versions, inside a color literal or an unclosed
+    // string, or where a value already follows its key.
+    try testing.expectEqual(0, (try labelsAt(a, "kannwas 1\nx = |")).len);
+    try testing.expectEqual(0, (try labelsAt(a, try insertAt(a, "dot = ellipse {", "fill: #F|, "))).len);
+    try testing.expectEqual(0, (try labelsAt(a, sample ++ "t = text {contents: \"ab|")).len);
+    try testing.expectEqual(0, (try labelsAt(a, try insertAt(a, "dot = ellipse {width: 10", " |"))).len);
+    // `name: |` for a property that does not exist offers nothing.
+    try testing.expectEqual(0, (try labelsAt(a, sample ++ "t = text {bogus: |}")).len);
+}
+
+test "hovers explain token groups and keywords" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A group lists its tokens with what they resolve to.
+    var md = (try hoverOn(a, sample, "colors =", 0)).?;
+    try expectStart("**colors** · token group of 3\n\n- **ink** ![#1F1B16](data:image/png;base64,", md);
+    try expectHas("`#1F1B16`\n- **coral** ![#FF6B4A80](", md);
+    try expectEnd("`#FF6B4A80`", md);
+    try testing.expectEqualStrings("**sizes** · token group of 1\n\n- **pill** `32`", (try hoverOn(a, sample, "sizes", 0)).?);
+    // The same hover from a reference to the group.
+    try testing.expectEqualStrings(md, (try hoverOn(a, sample, "colors.ink", 0)).?);
+
+    // Comments above a group describe it; long groups are cut short.
+    var many: Io.Writer.Allocating = .init(a);
+    try many.writer.writeAll("kannwas 2\n// Many\n//   shades.\nmany = tokens {");
+    for (0..45) |i| try many.writer.print("n{d}: {d}, ", .{ i, i });
+    try many.writer.writeAll("bad: nowhere}\n");
+    md = (try hoverOn(a, many.written(), "many", 0)).?;
+    try expectStart("**many** · token group of 46\n\nMany shades.\n\n- **n0** `0`\n- **n1** `1`", md);
+    try expectEnd("- **n39** `39`\n- … 6 more", md);
+    try testing.expectEqualStrings(
+        "**g** · token group of 2\n\n- **bad** unresolved\n- **empty** unresolved",
+        (try hoverOn(a, "kannwas 2\ng = tokens {bad: nowhere, empty:}", "g =", 0)).?,
+    );
+
+    // Keywords explain themselves.
+    try testing.expectEqualStrings(keywordDoc("frame").?, (try hoverOn(a, sample, "frame {", 0)).?);
+    try testing.expectEqualStrings(keywordDoc("tokens").?, (try hoverOn(a, sample, "tokens", 2)).?);
+    try testing.expectEqualStrings(keywordDoc("export").?, (try hoverOn(a, sample, "export", 0)).?);
+    try testing.expectEqualStrings(keywordDoc("ellipse").?, (try hoverOn(a, sample, "ellipse", 0)).?);
+    const words = "kannwas 2\nartboard {background: none}\nt = text {align: .center, visible: false}\nr = rectangle {}\n";
+    try testing.expectEqualStrings("The page: `width`, `height` and `background`.", (try hoverOn(a, words, "artboard", 0)).?);
+    try testing.expectEqualStrings("No color.", (try hoverOn(a, words, "none", 0)).?);
+    try testing.expectEqualStrings("Center text horizontally.", (try hoverOn(a, words, ".center", 3)).?);
+    try testing.expectEqualStrings("Boolean false.", (try hoverOn(a, words, "false", 0)).?);
+    try testing.expectEqualStrings("A text layer: `contents`, `font-size` and `align`.", (try hoverOn(a, words, "text {", 0)).?);
+    // A kind that is not a layer kind, and blank space, have no hover.
+    try testing.expect(try hoverOn(a, words, "rectangle", 0) == null);
+    try testing.expect(try hoverOn(a, words, "\nt =", 0) == null);
+}
+
+test "hovers explain properties, tokens, layers and colors" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A property shows its type and doc, and what a reference resolves to.
+    var md = (try hoverOn(a, sample, "fill: colors.accent", 0)).?;
+    try expectStart("**fill**: color\n\nFill color; for text, the text color. `none` for no fill.\n\nResolves to ![#FF6B4A80](data:image/png;base64,", md);
+    try testing.expectEqualStrings("**width**: number\n\nWidth of the layer, or of the artboard.", (try hoverOn(a, sample, "width: 220", 0)).?);
+    try testing.expectEqualStrings(
+        "**contents**: string\n\nThe text a text layer shows.\n\nResolves to `\"Hi\"`",
+        (try hoverOn(a, "kannwas 2\ns = tokens {hi: \"Hi\"}\nt = text {contents: s.hi}", "contents", 0)).?,
+    );
+    try testing.expectEqualStrings("Unknown property `bogus`.", (try hoverOn(a, "kannwas 2\nx = frame {bogus: 1}", "bogus", 0)).?);
+
+    // A token shows its alias chain, its comment and how often it is used.
+    md = (try hoverOn(a, sample, "accent:", 0)).?;
+    try expectStart("**colors.accent** · color token\n\n`colors.accent` → `colors.coral` → ![#FF6B4A80](", md);
+    try expectEnd("`#FF6B4A80`\n\nUsed 1 time.", md);
+    try expectEnd("Used 2 times.", (try hoverOn(a, sample, "coral:", 0)).?);
+    try testing.expectEqualStrings(
+        "**s.size** · number token\n\n`s.size` → `32`\n\nThe base size.\n\nUsed 0 times.",
+        (try hoverOn(a, "kannwas 2\ns = tokens {\n  // The base size.\n  size: 32\n}\n", "size:", 0)).?,
+    );
+    // A circular alias stops and says so.
+    md = (try hoverOn(a, "kannwas 2\nloop = tokens {a: b, b: a}", "a:", 0)).?;
+    try expectStart("**loop.a** · unresolved token\n\n`loop.a` → `loop.b` → `loop.a` → `loop.b`", md);
+    try expectEnd("`loop.a` → … (circular)\n\nUsed 1 time.", md);
+
+    // Components show their comment, size, fill, children and instances;
+    // instances get size and fill from their component.
+    md = (try hoverOn(a, sample, "button =", 0)).?;
+    try expectStart("`export` **button** · frame component\n\nA pill button.\n\n220 × 64\n\nfill ![#FF6B4A80](", md);
+    try expectEnd("`#FF6B4A80`\n\nChildren: `label`\n\n1 instance.", md);
+    try testing.expectEqualStrings("**dot** · ellipse component\n\n10 × 10\n\n0 instances.", (try hoverOn(a, sample, "dot =", 0)).?);
+    md = (try hoverOn(a, sample, "ok =", 0)).?;
+    try expectStart("**ok** · frame component, an instance of `button`\n\n220 × 64\n\nfill ![#FF6B4A80](", md);
+    try expectEnd("\n\nChildren: `label`\n\n0 instances.", md);
+    // A child names its parent, here from the override that stands for it.
+    md = (try hoverOn(a, sample, "label {fill", 0)).?;
+    try expectStart("**label** · text in `button`\n\nfill ![#1F1B16](", md);
+
+    // Color literals show their channels, and alpha when not opaque.
+    md = (try hoverOn(a, sample, "#FF6B4A80", 0)).?;
+    try expectStart("![#FF6B4A80](data:image/png;base64,iVBORw0KGgo", md);
+    try expectEnd("`#FF6B4A80`\n\nrgb(255, 107, 74), alpha 0.50", md);
+    try expectEnd("`#1F1B16`\n\nrgb(31, 27, 22)", (try hoverOn(a, sample, "#1F1B16", 0)).?);
+
+    // A reference to nothing says why.
+    try testing.expectEqualStrings("No component named `nobody`.", (try hoverOn(a, "kannwas 2\nx = frame : nobody {}", "nobody", 0)).?);
+}
+
+test "diagnostics name unknown references, missing values and kinds" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Without the header, that alone.
+    var d = try (try features(a, "hello\nx = frame {}")).diagnostics(testing.allocator);
+    try testing.expectEqual(1, d.len);
+    try testing.expectEqualStrings("A design starts with the line `kannwas 2`.", d[0].message);
+    try testing.expectEqual(Range{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 5 } }, d[0].range);
+
+    // The sample is clean, down to what the editor's own reader checks.
+    try testing.expectEqual(0, (try (try features(a, sample)).diagnostics(testing.allocator)).len);
+
+    // Every problem the analysis sees, not just the first.
+    const text =
+        \\kannwas 2
+        \\colors = tokens {ink: #000000}
+        \\a = frame : nobody {}
+        \\b = frame {fill: colors.}
+        \\c = frame {fill: shades.ink}
+        \\d = frame {fill: ink}
+        \\e = frame {width:}
+        \\f = rectangle {}
+        \\g = ellipse : a {nope {}}
+        \\h =
+    ;
+    d = try (try features(a, text)).diagnostics(testing.allocator);
+    const want = [_]struct { line: u32, msg: []const u8 }{
+        .{ .line = 2, .msg = "No component named `nobody`" },
+        .{ .line = 3, .msg = "Name a token of `colors` after the dot" },
+        .{ .line = 4, .msg = "No token group named `shades`" },
+        .{ .line = 5, .msg = "`ink` is not a value; refer to a token as `group.ink`" },
+        .{ .line = 8, .msg = "No child layer named `nope` to override here" },
+        .{ .line = 6, .msg = "`width` needs a value" },
+        .{ .line = 7, .msg = "`rectangle` is not a layer kind: use frame, ellipse or text" },
+        .{ .line = 9, .msg = "`h =` needs a kind: frame, ellipse, text or tokens" },
+    };
+    try testing.expectEqual(want.len, d.len);
+    for (want, d) |w, got| {
+        try testing.expectEqualStrings(w.msg, got.message);
+        try testing.expectEqual(w.line, got.range.start.line);
+        try testing.expectEqual(1, got.severity);
+    }
+    // Ranges cover what is wrong.
+    try testing.expectEqual(Range{ .start = .{ .line = 2, .character = 12 }, .end = .{ .line = 2, .character = 18 } }, d[0].range);
+    try testing.expectEqual(Range{ .start = .{ .line = 7, .character = 4 }, .end = .{ .line = 7, .character = 13 } }, d[6].range);
+    try testing.expectEqual(Range{ .start = .{ .line = 9, .character = 0 }, .end = .{ .line = 9, .character = 1 } }, d[7].range);
+}
+
+test "diagnostics fall back to the first error the editor's reader reports" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { src: []const u8, msg: []const u8, line: u32, start: u32, end: u32 }{
+        .{ .src = "kannwas 2\nx = frame {5}\n", .msg = "kann-was can't read `5` here", .line = 1, .start = 11, .end = 12 },
+        .{ .src = "kannwas 2\nx = frame {\n  @if(a)\n}\n", .msg = "kann-was can't keep `if` yet", .line = 2, .start = 3, .end = 5 },
+        .{ .src = "kannwas 2\nt = tokens {\n  a: b,\n  b: c,\n  c: a\n}\n", .msg = "`a` refers to itself", .line = 2, .start = 2, .end = 3 },
+        .{ .src = "kannwas 2\nc = tokens {ink: #111111}\nartboard {width: c.ink}\n", .msg = "`width` has the wrong kind of value", .line = 2, .start = 10, .end = 15 },
+        .{ .src = "kannwas 2\nartboard {width: 10}\nartboard {width: 20}\n", .msg = "kann-was can't read `artboard` here", .line = 2, .start = 0, .end = 8 },
+        // Without a subject, the line from its first character.
+        .{ .src = "kannwas 2\nx = text {\n  contents: \"\xff\"\n}\n", .msg = "kann-was can't read this line", .line = 2, .start = 2, .end = 15 },
+    };
+    for (cases) |c| {
+        const d = try (try features(a, c.src)).diagnostics(testing.allocator);
+        try testing.expectEqual(1, d.len);
+        try testing.expectEqualStrings(c.msg, d[0].message);
+        try testing.expectEqual(Range{ .start = .{ .line = c.line, .character = c.start }, .end = .{ .line = c.line, .character = c.end } }, d[0].range);
+    }
+}
+
+/// Runs `messages` through a server and returns its exit code and every
+/// message it sent, parsed into `a`.
+fn session(a: Allocator, messages: []const []const u8) !struct { code: u8, out: []json.Value } {
+    const gpa = testing.allocator;
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(gpa);
+    for (messages) |m| try input.print(gpa, "Content-Length: {d}\r\n\r\n{s}", .{ m.len, m });
+    var r: Io.Reader = .fixed(input.items);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var server: Server = .{ .gpa = gpa };
+    defer server.deinit();
+    const code = try server.serve(&r, &out.writer);
+
+    var replies: Io.Reader = .fixed(out.written());
+    var got: std.ArrayList(json.Value) = .empty;
+    while (replies.bufferedLen() > 0) {
+        const header = try replies.takeDelimiterInclusive('\n');
+        const len = try std.fmt.parseInt(usize, std.mem.trim(u8, header["Content-Length:".len..], " \r\n"), 10);
+        _ = try replies.takeDelimiterInclusive('\n');
+        try got.append(a, try json.parseFromSliceLeaky(json.Value, a, try a.dupe(u8, try replies.take(len)), .{}));
+    }
+    return .{ .code = code, .out = got.items };
+}
+
+test "a session over stdio: edits, completion, references, outline, colors and errors" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var text: Io.Writer.Allocating = .init(a);
+    try json.Stringify.value(sample ++ "x = ellipse {stroke: }", .{}, &text.writer);
+    const doc = "\"textDocument\":{\"uri\":\"file:///a.kannwas\"}";
+    const res = try session(a, &.{
+        // Opened broken, then fixed by a full-text change.
+        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a.kannwas","text":"kannwas 2\nx = frame {fill: c.d}"}}}
+        ,
+        try a.print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{{s},\"contentChanges\":[{{\"text\":\"x\"}},{{\"text\":{s}}}]}}}}", .{ doc, text.written() }),
+        // After `stroke: ` on the last line, typed with a space.
+        try a.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/completion\",\"params\":{{{s},\"position\":{{\"line\":15,\"character\":21}},\"context\":{{\"triggerKind\":2,\"triggerCharacter\":\" \"}}}}}}", .{doc}),
+        // On `coral` in its declaration, with and without it.
+        try a.print("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/references\",\"params\":{{{s},\"position\":{{\"line\":1,\"character\":35}},\"context\":{{\"includeDeclaration\":true}}}}}}", .{doc}),
+        try a.print("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/references\",\"params\":{{{s},\"position\":{{\"line\":1,\"character\":35}}}}}}", .{doc}),
+        try a.print("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/documentSymbol\",\"params\":{{{s}}}}}", .{doc}),
+        try a.print("{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/documentColor\",\"params\":{{{s}}}}}", .{doc}),
+        try a.print("{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/colorPresentation\",\"params\":{{{s},\"color\":{{\"red\":1,\"green\":0.42,\"blue\":0,\"alpha\":0.5}}}}}}", .{doc}),
+        // Hover and definition on blank space find nothing.
+        try a.print("{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{{{s},\"position\":{{\"line\":3,\"character\":0}}}}}}", .{doc}),
+        try a.print("{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/definition\",\"params\":{{{s},\"position\":{{\"line\":3,\"character\":0}}}}}}", .{doc}),
+        try a.print("{{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/rename\",\"params\":{{{s}}}}}", .{doc}),
+        "{not json",
+        // A notification it does not know, and a response to it, are ignored.
+        \\{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"off"}}
+        ,
+        \\{"jsonrpc":"2.0","id":99,"result":null}
+        ,
+        \\{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a.kannwas"}}}
+        ,
+        // A closed document answers null.
+        try a.print("{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/documentSymbol\",\"params\":{{{s}}}}}", .{doc}),
+    });
+    // The input ends without `shutdown`.
+    try testing.expectEqual(1, res.code);
+    const o = res.out;
+    try testing.expectEqual(14, o.len);
+
+    try testing.expectEqualStrings("No token group named `c`", get(get(get(o[0], "params").?, "diagnostics").?.array.items[0], "message").?.string);
+    // The change keeps only its last full text, where `stroke` waits for a value.
+    const changed = get(get(o[1], "params").?, "diagnostics").?.array.items;
+    try testing.expectEqual(1, changed.len);
+    try testing.expectEqualStrings("`stroke` needs a value", get(changed[0], "message").?.string);
+
+    const items = get(get(o[2], "result").?, "items").?.array.items;
+    try testing.expectEqual(4, items.len);
+    // `none` comes first, sorted after the tokens.
+    try testing.expectEqualStrings("none", get(items[0], "label").?.string);
+    try testing.expectEqualStrings("9none", get(items[0], "sortText").?.string);
+    const first = for (items) |it| {
+        if (std.mem.eql(u8, get(it, "label").?.string, "colors.accent")) break it;
+    } else return error.TestExpectedAccent;
+    try testing.expectEqualStrings("colors.accent", get(first, "filterText").?.string);
+    try testing.expectEqualStrings("colors.accent", get(get(first, "textEdit").?, "newText").?.string);
+    try testing.expect(get(first, "insertTextFormat") == null);
+
+    try testing.expectEqual(3, get(o[3], "result").?.array.items.len);
+    const refs = get(o[4], "result").?.array.items;
+    try testing.expectEqual(2, refs.len);
+    try testing.expectEqualStrings("file:///a.kannwas", get(refs[0], "uri").?.string);
+    try testing.expectEqual(57, get(get(get(refs[0], "range").?, "start").?, "character").?.integer);
+
+    const symbols = get(o[5], "result").?.array.items;
+    try testing.expectEqual(6, symbols.len);
+    try testing.expectEqualStrings("button", get(symbols[2], "name").?.string);
+    try testing.expectEqual(5, get(get(get(symbols[2], "selectionRange").?, "start").?, "line").?.integer);
+
+    try testing.expectEqual(6, get(o[6], "result").?.array.items.len);
+    try testing.expectEqualStrings("#FF6B0080", get(get(o[7], "result").?.array.items[0], "label").?.string);
+    try testing.expect(get(o[8], "result").? == .null);
+    try testing.expect(get(o[9], "result").? == .null);
+    try testing.expectEqual(-32601, get(get(o[10], "error").?, "code").?.integer);
+    try testing.expectEqual(9, get(o[10], "id").?.integer);
+    try testing.expectEqual(-32700, get(get(o[11], "error").?, "code").?.integer);
+    try testing.expect(get(o[11], "id").? == .null);
+    // Closing clears the document's diagnostics.
+    try testing.expectEqual(0, get(get(o[12], "params").?, "diagnostics").?.array.items.len);
+    try testing.expectEqualStrings("file:///a.kannwas", get(get(o[12], "params").?, "uri").?.string);
+    try testing.expect(get(o[13], "result").? == .null);
 }
