@@ -25,6 +25,9 @@ pub const App = struct {
     window: ?*nanoui.Window = null,
 
     doc: Document,
+    /// The authored structure of an opened version 2 design, which saving
+    /// writes back; null for version 1 and new designs.
+    source: ?*storage.Source = null,
     cv: canvas.Canvas = .{},
     panels: panels_mod.Panels = .{},
     /// Where the document was opened from or last saved to (owned).
@@ -60,6 +63,7 @@ pub const App = struct {
 
     pub fn deinit(s: *App) void {
         s.doc.deinit();
+        if (s.source) |src| src.destroy();
         s.panels.deinit();
         s.text_buf.deinit();
         if (s.path) |p| s.gpa.free(p);
@@ -409,7 +413,7 @@ pub const App = struct {
         switch (a) {
             .new => {
                 if (!s.confirmDiscard()) return;
-                s.replaceDocument(Document.init(s.gpa), null);
+                s.replaceDocument(.{ .doc = Document.init(s.gpa), .source = null }, null);
                 s.setStatus("New design", .{});
             },
             .open => {
@@ -462,11 +466,13 @@ pub const App = struct {
         return r.button == 0;
     }
 
-    fn replaceDocument(s: *App, doc: Document, path: ?[]const u8) void {
+    fn replaceDocument(s: *App, opened: storage.Opened, path: ?[]const u8) void {
         s.editing = null;
         s.pressing = false;
         s.doc.deinit();
-        s.doc = doc;
+        s.doc = opened.doc;
+        if (s.source) |src| src.destroy();
+        s.source = opened.source;
         s.cv = .{};
         s.saved_revision = s.doc.revision;
         s.setPath(path);
@@ -481,25 +487,21 @@ pub const App = struct {
 
     pub fn openPath(s: *App, path: []const u8) void {
         var diag: storage.Diagnostics = .{};
-        const doc = storage.loadFile(s.io, s.gpa, path, &diag) catch |e| {
+        const opened = storage.openFile(s.io, s.gpa, path, &diag) catch |e| {
             const name = std.Io.Dir.path.basename(path);
-            const why = switch (e) {
-                error.BadMagic => "not a kann-was design",
-                error.UnsupportedVersion => "made by a newer kann-was",
-                error.Malformed => "damaged",
-                error.FileNotFound => "not found",
-                else => @errorName(e),
-            };
-            if (diag.line > 0) return s.setStatus("Couldn't open {s}: {s} (line {d})", .{ name, why, diag.line });
-            return s.setStatus("Couldn't open {s}: {s}", .{ name, why });
+            var buf: [160]u8 = undefined;
+            var why: std.Io.Writer = .fixed(&buf);
+            storage.printReason(&why, e, &diag) catch {};
+            if (diag.line > 0) return s.setStatus("Couldn't open {s}: {s} (line {d})", .{ name, why.buffered(), diag.line });
+            return s.setStatus("Couldn't open {s}: {s}", .{ name, why.buffered() });
         };
-        s.replaceDocument(doc, path);
+        s.replaceDocument(opened, path);
         s.setStatus("Opened {s}", .{std.Io.Dir.path.basename(path)});
     }
 
     pub fn saveTo(s: *App, path: []const u8) void {
         s.commitEdit();
-        storage.saveFile(s.io, s.gpa, &s.doc, path) catch |e|
+        storage.saveToFile(s.io, s.gpa, &s.doc, s.source, path) catch |e|
             return s.setStatus("Couldn't save {s}: {t}", .{ std.Io.Dir.path.basename(path), e });
         s.saved_revision = s.doc.revision;
         if (s.path == null or !std.mem.eql(u8, s.path.?, path)) s.setPath(path);

@@ -57,6 +57,9 @@ pub const Prop = enum(u8) {
 pub const Editor = struct {
     gpa: Allocator,
     doc: Document,
+    /// The authored structure of an opened version 2 design, which `save`
+    /// writes back; null for version 1 and new designs.
+    source: ?*storage.Source = null,
     cv: canvas.Canvas = .{},
     /// `doc.revision` when the design was last opened or saved.
     saved_revision: u64 = 0,
@@ -79,6 +82,7 @@ pub const Editor = struct {
 
     pub fn deinit(e: *Editor) void {
         e.doc.deinit();
+        if (e.source) |src| src.destroy();
         e.edit_text.deinit(e.gpa);
     }
 
@@ -374,24 +378,26 @@ pub const Editor = struct {
 
     // ---- files ---------------------------------------------------------------
 
-    fn replaceDocument(e: *Editor, doc: Document) void {
+    fn replaceDocument(e: *Editor, doc: Document, source: ?*storage.Source) void {
         e.grouping = false;
         e.owns_edit = false;
         e.editing = null;
         e.pressing = false;
         e.doc.deinit();
         e.doc = doc;
+        if (e.source) |src| src.destroy();
+        e.source = source;
         const space = e.cv.space;
         e.cv = .{ .space = space };
         e.saved_revision = e.doc.revision;
     }
 
     pub fn newDocument(e: *Editor) void {
-        e.replaceDocument(Document.init(e.gpa));
+        e.replaceDocument(Document.init(e.gpa), null);
     }
 
     pub fn exampleDocument(e: *Editor) Allocator.Error!void {
-        e.replaceDocument(try Document.example(e.gpa));
+        e.replaceDocument(try Document.example(e.gpa), null);
     }
 
     /// Opens a .kannwas design. On failure the current design stays, and
@@ -399,23 +405,23 @@ pub const Editor = struct {
     /// "Couldn't open a.kannwas: damaged (line 3)".
     pub fn load(e: *Editor, bytes: []const u8, name: []const u8, message: *std.Io.Writer) error{ Failed, WriteFailed }!void {
         var diag: storage.Diagnostics = .{};
-        const doc = storage.read(e.gpa, bytes, &diag) catch |err| {
-            const why = switch (err) {
-                error.BadMagic => "not a kann-was design",
-                error.UnsupportedVersion => "made by a newer kann-was",
-                error.Malformed => "damaged",
-                error.OutOfMemory => "out of memory",
-            };
-            try message.print("Couldn't open {s}: {s}", .{ name, why });
+        const opened = storage.open(e.gpa, bytes, &diag) catch |err| {
+            try message.print("Couldn't open {s}: ", .{name});
+            try storage.printReason(message, err, &diag);
             if (diag.line > 0) try message.print(" (line {d})", .{diag.line});
             return error.Failed;
         };
-        e.replaceDocument(doc);
+        e.replaceDocument(opened.doc, opened.source);
     }
 
+    /// Writes the design in the version it was opened in: version 2 keeps
+    /// its tokens, nesting and components.
     pub fn save(e: *Editor, w: *std.Io.Writer) std.Io.Writer.Error!void {
         e.settle();
-        try storage.write(&e.doc, w);
+        storage.save(&e.doc, e.source, w) catch |err| switch (err) {
+            error.OutOfMemory => return error.WriteFailed,
+            error.WriteFailed => |x| return x,
+        };
     }
 
     pub fn markSaved(e: *Editor) void {
@@ -921,4 +927,34 @@ test "a damaged design names its line and keeps the open one" {
     try e.load(saved.written(), "b.kannwas", &msg.writer);
     try testing.expectEqual(3, e.doc.shapes.items[0].x);
     try testing.expect(!e.dirty() and !e.doc.canUndo());
+}
+
+test "a version 2 design reopens with its references and saves them back" {
+    var e = try Editor.init(testing.allocator);
+    defer e.deinit();
+    var msg: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer msg.deinit();
+    const v2 = "kannwas 2\n\nc = tokens {\n  ink: #111111\n}\n\nb = frame {left: 1, top: 2, width: 3, height: 4, fill: c.ink}\n";
+    try testing.expectError(error.Failed, e.load("kannwas 2\n\nb = frame {fill: c.ivory}\n", "x.kannwas", &msg.writer));
+    try testing.expectEqualStrings("Couldn't open x.kannwas: refers to unknown c.ivory (line 3)", msg.written());
+    try testing.expect(e.source == null);
+
+    try e.load(v2, "y.kannwas", &msg.writer);
+    try testing.expect(e.source != null);
+    const kept = e.source;
+    msg.clearRetainingCapacity();
+    try testing.expectError(error.Failed, e.load("kannwas 2\nimport \"a.elyx\" as A\n", "z.kannwas", &msg.writer));
+    try testing.expectEqualStrings("Couldn't open z.kannwas: uses import, which this version can't keep (line 2)", msg.written());
+    // A failed open keeps the open design and its source.
+    try testing.expectEqual(kept, e.source);
+
+    var saved: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer saved.deinit();
+    try e.set(e.doc.shapes.items[0].id, .x, .{ .num = 5 });
+    e.endUpdate();
+    try e.save(&saved.writer);
+    try testing.expectEqualStrings("kannwas 2\n\nc = tokens {\n  ink: #111111\n}\n\nb = frame {left: 5, top: 2, width: 3, height: 4, fill: c.ink}\n", saved.written());
+
+    e.newDocument();
+    try testing.expect(e.source == null);
 }
