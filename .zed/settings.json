@@ -3,7 +3,13 @@
     "enabled": false,
   },
   "format_on_save": "on",
-  "languages": {},
+  "languages": {
+    // The project-wide list below names only zls, codebook and nixd, so
+    // .kannwas files opt in to kannwas-lsp from the Kannwas extension.
+    "Kannwas": {
+      "language_servers": ["kannwas-lsp", "codebook"],
+    },
+  },
   "language_servers": ["zls", "codebook", "nixd"],
   "lsp": {
     "zls": {
