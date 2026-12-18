@@ -797,3 +797,201 @@ test "names too long for one line still save and reopen unchanged" {
     defer testing.allocator.free(bytes);
     try testing.expectEqualStrings(text, bytes);
 }
+
+/// Whether `a` sorts before `b`, for comparing layers regardless of the
+/// order a save writes them in.
+fn shapeLess(_: void, a: document.Shape, b: document.Shape) bool {
+    const o = std.mem.order(u8, a.name, b.name);
+    if (o != .eq) return o == .lt;
+    const t = std.mem.order(u8, a.text, b.text);
+    if (t != .eq) return t == .lt;
+    if (@round(a.x) != @round(b.x)) return a.x < b.x;
+    if (@round(a.y) != @round(b.y)) return a.y < b.y;
+    if (@backingInt(a.kind) != @backingInt(b.kind)) return @backingInt(a.kind) < @backingInt(b.kind);
+    // Copies can match in all of the above; order them by the rest.
+    for ([_][2]f32{
+        .{ a.w, b.w },                         .{ a.h, b.h },
+        .{ a.stroke_width, b.stroke_width },   .{ a.opacity, b.opacity },
+        .{ a.corner_radius, b.corner_radius }, .{ a.font_size, b.font_size },
+    }) |p| if (p[0] != p[1]) return p[0] < p[1];
+    const keys = [_][2]u64{
+        .{ colorKey(a.fill), colorKey(b.fill) },
+        .{ colorKey(a.stroke), colorKey(b.stroke) },
+        .{ @backingInt(a.text_align), @backingInt(b.text_align) },
+        .{ @intFromBool(a.visible), @intFromBool(b.visible) },
+        .{ @intFromBool(a.locked), @intFromBool(b.locked) },
+    };
+    for (keys) |p| if (p[0] != p[1]) return p[0] < p[1];
+    return false;
+}
+
+fn colorKey(c: ?document.Color) u64 {
+    const x = c orelse return 0;
+    return 1 + (@as(u64, x.r) << 24 | @as(u64, x.g) << 16 | @as(u64, x.b) << 8 | x.a);
+}
+
+/// Checks that `b`, reopened from a save of `a`, shows the same artboard and
+/// the same visible layers with every field equal. Positions may differ by
+/// rounding, since files store them relative to their parent.
+fn expectSameVisible(a: *const Document, b: *const Document) !void {
+    try testing.expectEqual(a.width, b.width);
+    try testing.expectEqual(a.height, b.height);
+    try testing.expectEqual(a.background, b.background);
+    var lists: [2]std.ArrayList(document.Shape) = .{ .empty, .empty };
+    defer for (&lists) |*l| l.deinit(testing.allocator);
+    for ([_]*const Document{ a, b }, &lists) |d, *l| {
+        for (d.shapes.items) |sh| if (sh.visible) try l.append(testing.allocator, sh);
+        std.mem.sort(document.Shape, l.items, {}, shapeLess);
+    }
+    try testing.expectEqual(lists[0].items.len, lists[1].items.len);
+    for (lists[0].items, lists[1].items) |x, y| {
+        errdefer std.debug.print("layer \"{s}\" differs\n", .{x.name});
+        try testing.expectEqualStrings(x.name, y.name);
+        try testing.expectEqualStrings(x.text, y.text);
+        try testing.expectApproxEqAbs(x.x, y.x, 1e-2);
+        try testing.expectApproxEqAbs(x.y, y.y, 1e-2);
+        var xs = x;
+        var ys = y;
+        inline for (.{ &xs, &ys }) |sh| {
+            sh.name = "";
+            sh.text = "";
+            sh.id = 0;
+            sh.parent = null;
+            sh.x = 0;
+            sh.y = 0;
+        }
+        try testing.expectEqual(xs, ys);
+    }
+}
+
+/// A design with tokens, an artboard, a two-part component and a frame of
+/// instances, written as `save` writes it.
+const rich =
+    \\kannwas 2
+    \\
+    \\colors = tokens {
+    \\  ink: #111111,
+    \\  paper: #FAFAFA
+    \\}
+    \\
+    \\artboard {width: 800, height: 600, background: colors.paper}
+    \\
+    \\// A two-part card.
+    \\card = frame {
+    \\  width: 200,
+    \\  height: 100,
+    \\  fill: colors.ink
+    \\
+    \\  title = text {width: 200, height: 20, contents: "Title"}
+    \\
+    \\  body = text {top: 30, width: 200, height: 20, contents: "Body"}
+    \\}
+    \\
+    \\page = frame {
+    \\  left: 300,
+    \\  width: 400,
+    \\  height: 500
+    \\
+    \\  first = frame : card {
+    \\    top: 10
+    \\    title {contents: "First"}
+    \\  }
+    \\
+    \\  second = frame : card {
+    \\    top: 200
+    \\    body {contents: "Second"}
+    \\  }
+    \\}
+    \\
+;
+
+/// Edits `rich` through every kind of change a save merges: a deleted
+/// instance, an override, a moved frame, a new layer, a component edit, the
+/// artboard, a deleted component part and a duplicated instance.
+fn editRich(doc: *Document) !void {
+    const card_title = shapeNamed(doc, "title", 0).id;
+    const card_body = shapeNamed(doc, "body", 0).id;
+    const first = shapeNamed(doc, "first", 0).id;
+    const second = shapeNamed(doc, "second", 0).id;
+    const second_body = shapeNamed(doc, "body", 2).id;
+    try doc.remove(first);
+    try doc.setText(second_body, "Changed");
+    try doc.moveBy(shapeNamed(doc, "page", 0).id, 5, 5);
+    _ = try doc.addShape(.ellipse, 10, 20, 30, 40);
+    (try doc.edit(card_title)).font_size = 30;
+    doc.background = document.Color.hex(0x000000);
+    try doc.remove(card_body);
+    try doc.select(second);
+    try doc.duplicateSelection();
+}
+
+test "a save that fails part way leaves the design to save in full on retry" {
+    var o = try openOk(rich);
+    defer o.deinit();
+    const untouched = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(untouched);
+    try testing.expectEqualStrings(rich, untouched);
+    try editRich(&o.doc);
+    const want = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(want);
+    // Every change reaches the file.
+    var r = try openOk(want);
+    defer r.deinit();
+    try testing.expectEqual(document.Color.hex(0x000000), r.doc.background.?);
+    try testing.expect(!shapeNamed(&r.doc, "body", 0).visible);
+    try testing.expectEqual(@as(f32, 30), shapeNamed(&r.doc, "title", 0).font_size);
+    // The deleted instance's parts stay as plain layers where they were.
+    const kept = shapeNamed(&r.doc, "title", 1);
+    try testing.expectEqualStrings("First", kept.text);
+    try testing.expectEqual(@as(f32, 305), kept.x);
+    try testing.expectEqual(@as(f32, 15), kept.y);
+    try testing.expectEqual(shapeNamed(&r.doc, "page", 0).id, kept.parent.?);
+    // The other instance keeps its override and shows the component's edit.
+    try testing.expectEqualStrings("Changed", shapeNamed(&r.doc, "body", 2).text);
+    try testing.expect(shapeNamed(&r.doc, "body", 2).visible);
+    try testing.expectEqual(@as(f32, 30), shapeNamed(&r.doc, "title", 2).font_size);
+    try testing.expectEqual(@as(f32, 205), shapeNamed(&r.doc, "second", 0).y);
+    // The copy of it and the new ellipse.
+    try testing.expectEqual(@as(f32, 221), shapeNamed(&r.doc, "second", 1).y);
+    try testing.expectEqualStrings("Changed", shapeNamed(&r.doc, "body", 3).text);
+    try testing.expectEqual(@as(f32, 40), shapeNamed(&r.doc, "Ellipse 11", 0).h);
+
+    // Out of memory at every allocation the save makes.
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        var fa: testing.FailingAllocator = .init(testing.allocator, .{});
+        var f = try open(fa.allocator(), rich, null);
+        defer f.deinit();
+        try editRich(&f.doc);
+        fa.fail_index = fa.alloc_index + k;
+        var out: Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        const failed = if (save(&f.doc, f.source, &out.writer)) false else |err| blk: {
+            try testing.expectEqual(error.OutOfMemory, err);
+            break :blk true;
+        };
+        fa.fail_index = std.math.maxInt(usize);
+        const bytes = try saveToString(&f.doc, f.source);
+        defer testing.allocator.free(bytes);
+        testing.expectEqualStrings(want, bytes) catch |err| {
+            std.debug.print("after failing allocation {d}\n", .{k});
+            return err;
+        };
+        if (!failed) break;
+    }
+    try testing.expect(k > 0);
+
+    // A writer that fills up at any point.
+    var buf: [4096]u8 = undefined;
+    var n: usize = 0;
+    while (n < want.len) : (n += 7) {
+        var f = try openOk(rich);
+        defer f.deinit();
+        try editRich(&f.doc);
+        var w: Io.Writer = .fixed(buf[0..n]);
+        try testing.expectError(error.WriteFailed, save(&f.doc, f.source, &w));
+        const bytes = try saveToString(&f.doc, f.source);
+        defer testing.allocator.free(bytes);
+        try testing.expectEqualStrings(want, bytes);
+    }
+}
