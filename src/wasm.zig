@@ -1244,3 +1244,144 @@ test "plain and ⌘ shortcuts pick tools, select, duplicate, redo and hold Space
     try testing.expect(e.keyUp(" "));
     try testing.expect(!e.cv.space);
 }
+
+test "layer list selection modes, and unknown ids fail without changing anything" {
+    var e = try testEditor();
+    defer e.deinit();
+    const a = try e.doc.addShape(.rect, 0, 0, 10, 10);
+    const b = try e.doc.addShape(.rect, 0, 0, 10, 10);
+    const c = try e.doc.addShape(.rect, 0, 0, 10, 10);
+    try e.select(b, .replace);
+    try e.select(c, .add);
+    try e.select(c, .add);
+    try testing.expectEqualSlices(Id, &.{ b, c }, e.doc.selection.items);
+    try e.select(b, .toggle);
+    try testing.expectEqualSlices(Id, &.{c}, e.doc.selection.items);
+    // A range runs from the primary in paint order and ends on the clicked id.
+    try e.select(a, .range);
+    try testing.expectEqualSlices(Id, &.{ b, c, a }, e.doc.selection.items);
+
+    try testing.expectError(error.UnknownShape, e.select(99, .replace));
+    try testing.expectError(error.UnknownShape, e.set(99, .x, .{ .num = 1 }));
+    try testing.expectEqualSlices(Id, &.{ b, c, a }, e.doc.selection.items);
+
+    // Arrange without an id moves the selection; with one, that layer.
+    try e.select(a, .replace);
+    try e.arrange(null, .front);
+    try testing.expectEqual(2, e.doc.indexOf(a).?);
+    try e.arrange(b, .back);
+    try testing.expectEqual(0, e.doc.indexOf(b).?);
+    try testing.expectError(error.UnknownShape, e.arrange(99, .forward));
+}
+
+test "inspector updates clamp, skip shapes without the property, and make one step each" {
+    var e = try testEditor();
+    defer e.deinit();
+    const r = try e.doc.addShape(.rect, 0, 0, 10, 10);
+    const t = try e.doc.addShape(.text, 0, 0, 10, 10);
+    const el = try e.doc.addShape(.ellipse, 0, 0, 10, 10);
+    try e.doc.selectAll();
+    const steps = e.doc.undo_stack.items.len;
+    const blue: Color = .{ .r = 0x33, .g = 0x66, .b = 0x99, .a = 0x80 };
+
+    try e.set(null, .fill, .{ .color = blue });
+    e.endUpdate();
+    for ([_]Id{ r, t, el }) |id| try testing.expectEqual(blue, e.doc.find(id).?.fill.?);
+    try e.set(null, .font_size, .{ .num = 5000 });
+    e.endUpdate();
+    try testing.expectEqual(999, e.doc.find(t).?.font_size);
+    try testing.expectEqual(16, e.doc.find(r).?.font_size);
+    try e.set(null, .w, .{ .num = -5 });
+    try e.set(null, .h, .{ .num = 0.25 });
+    e.endUpdate();
+    for ([_]Id{ r, t, el }) |id| try testing.expectEqual(.{ 1, 1 }, .{ e.doc.find(id).?.w, e.doc.find(id).?.h });
+    try testing.expectEqual(steps + 3, e.doc.undo_stack.items.len);
+
+    // Values that change nothing record nothing.
+    try e.set(null, .stroke_width, .{ .num = -2 });
+    try e.set(null, .stroke, .{ .color = null });
+    try e.set(null, .opacity, .{ .num = std.math.nan(f32) });
+    try e.set(null, .x, .{ .num = std.math.inf(f32) });
+    try e.set(r, .text, .{ .str = "not a text shape" });
+    try e.set(el, .text_align, .{ .text_align = .right });
+    e.endUpdate();
+    try testing.expectEqual(steps + 3, e.doc.undo_stack.items.len);
+    try testing.expectEqualStrings("", e.doc.find(r).?.text);
+    try testing.expectEqual(1, e.doc.find(r).?.opacity);
+
+    try e.set(t, .text, .{ .str = "Hi" });
+    try e.set(t, .text_align, .{ .text_align = .center });
+    try e.set(r, .name, .{ .str = "Card" });
+    try e.set(r, .stroke, .{ .color = blue });
+    try e.set(r, .stroke_width, .{ .num = 2 });
+    try e.set(r, .opacity, .{ .num = -1 });
+    try e.set(r, .visible, .{ .flag = false });
+    try e.set(r, .locked, .{ .flag = true });
+    e.endUpdate();
+    try testing.expectEqual(steps + 4, e.doc.undo_stack.items.len);
+    const rs = e.doc.find(r).?;
+    try testing.expectEqualStrings("Card", rs.name);
+    try testing.expectEqual(.{ blue, 2, 0, false, true }, .{ rs.stroke.?, rs.stroke_width, rs.opacity, rs.visible, rs.locked });
+    try testing.expectEqualStrings("Hi", e.doc.find(t).?.text);
+    try testing.expectEqual(.center, e.doc.find(t).?.text_align);
+
+    try e.undo();
+    try testing.expect(e.doc.find(r).?.visible and !e.doc.find(r).?.locked);
+    try testing.expectEqualStrings("Text", e.doc.find(t).?.text);
+
+    // X and Y carry a frame's children along.
+    const frame = try e.doc.addShape(.rect, 0, 0, 100, 100);
+    const child = try e.doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 10, .y = 20, .w = 5, .h = 5, .parent = frame });
+    try e.set(frame, .x, .{ .num = 50 });
+    try e.set(frame, .y, .{ .num = -30 });
+    e.endUpdate();
+    try testing.expectEqual(.{ 60, -10 }, .{ e.doc.find(child).?.x, e.doc.find(child).?.y });
+}
+
+test "the artboard keeps a positive size, and an unchanged one records nothing" {
+    var e = try testEditor();
+    defer e.deinit();
+    const steps = e.doc.undo_stack.items.len;
+    try e.setDocument(1280, 800, null, false);
+    try e.setDocument(std.math.nan(f32), std.math.inf(f32), null, false);
+    e.endUpdate();
+    try testing.expectEqual(steps, e.doc.undo_stack.items.len);
+    try testing.expect(!e.dirty());
+
+    // A slider drag: one step however many updates it sends.
+    e.beginEdit();
+    try e.setDocument(-5, null, null, false);
+    e.endUpdate();
+    try e.setDocument(null, 0.5, .{ .r = 1, .g = 2, .b = 3 }, true);
+    e.endUpdate();
+    e.endEdit();
+    try testing.expectEqual(steps + 1, e.doc.undo_stack.items.len);
+    try testing.expectEqual(.{ 1, 1 }, .{ e.doc.width, e.doc.height });
+    try testing.expectEqual(Color{ .r = 1, .g = 2, .b = 3 }, e.doc.background.?);
+    try testing.expect(e.dirty());
+    try e.undo();
+    try testing.expectEqual(.{ 1280, 800 }, .{ e.doc.width, e.doc.height });
+    try testing.expectEqual(Color.hex(0xFFFFFF), e.doc.background.?);
+}
+
+test "saving and SVG export commit the open text field first" {
+    var e = try testEditor();
+    defer e.deinit();
+    const t = try e.doc.addShape(.text, 0, 0, 200, 40);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try e.startTextEdit(t);
+    try e.setEditText("Saved words");
+    try e.save(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "Saved words") != null);
+    try testing.expectEqual(null, e.editing);
+
+    try e.startTextEdit(t);
+    try e.setEditText("Exported & escaped");
+    out.clearRetainingCapacity();
+    try e.exportSvg(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "<svg") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "Exported &amp; escaped") != null);
+    try testing.expectEqualStrings("Exported & escaped", e.doc.find(t).?.text);
+}
