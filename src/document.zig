@@ -472,7 +472,7 @@ pub const Document = struct {
             .{ .id = 0, .kind = .ellipse, .name = "Moon", .x = 1060, .y = 150, .w = 56, .h = 56, .fill = Color.hex(0xF2C14E) },
             .{ .id = 0, .kind = .text, .name = "Eyebrow", .x = 160, .y = 200, .w = 480, .h = 24, .fill = coral, .text = "KANN WAS · DESIGN STUDIO", .font_size = 16 },
             .{ .id = 0, .kind = .text, .name = "Title", .x = 160, .y = 240, .w = 520, .h = 84, .fill = ink, .text = "Design anything.", .font_size = 64 },
-            .{ .id = 0, .kind = .text, .name = "Body", .x = 160, .y = 344, .w = 500, .h = 64, .fill = Color.hex(0x6B645A), .text = "Draw shapes, set type, then move, restyle and reorder every layer.", .font_size = 20 },
+            .{ .id = 0, .kind = .text, .name = "Body", .x = 160, .y = 344, .w = 500, .h = 64, .fill = Color.hex(0x6B645A), .text = "Draw shapes, set type, then move,\nrestyle and reorder every layer.", .font_size = 20 },
             .{ .id = 0, .kind = .rect, .name = "Button", .x = 160, .y = 460, .w = 220, .h = 64, .fill = ink, .corner_radius = 32 },
             .{ .id = 0, .kind = .text, .name = "Button label", .x = 160, .y = 480, .w = 220, .h = 24, .fill = Color.hex(0xFFFFFF), .text = "Start editing", .font_size = 20, .text_align = .center },
             .{ .id = 0, .kind = .text, .name = "Footnote", .x = 160, .y = 640, .w = 400, .h = 20, .fill = Color.hex(0xA39B8F), .text = "Made with Zig and NanoUI", .font_size = 14 },
