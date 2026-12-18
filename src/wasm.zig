@@ -505,7 +505,9 @@ fn is(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn rgba(c: ?Color) ?[4]u8 {
+/// Wider than u8: std.json writes a u8 array that is valid UTF-8, such as
+/// a dark translucent color, as a string.
+fn rgba(c: ?Color) ?[4]u16 {
     const v = c orelse return null;
     return .{ v.r, v.g, v.b, v.a };
 }
@@ -997,7 +999,7 @@ test "the state JSON carries what the web UI and renderer read" {
     var e = try testEditor();
     defer e.deinit();
     const r = try e.doc.addShape(.rect, 10, 20, 30, 40);
-    try e.set(r, .stroke, .{ .color = .{ .r = 1, .g = 2, .b = 3 } });
+    try e.set(r, .stroke, .{ .color = .{ .r = 0x11, .g = 0x22, .b = 0x33, .a = 0x44 } });
     e.endUpdate();
     const t = try e.doc.addShape(.text, 0, 0, 200, 40);
     try e.startTextEdit(t);
@@ -1040,7 +1042,8 @@ test "the state JSON carries what the web UI and renderer read" {
     try testing.expectEqual(r, json.num(json.at(shapes[0], "id")));
     try testing.expectEqualStrings("rect", json.str(json.at(shapes[0], "kind")));
     try testing.expectEqual([4]f64{ 0xD9, 0xD4, 0xCC, 255 }, json.rgba(json.at(shapes[0], "fill")).?);
-    try testing.expectEqual([4]f64{ 1, 2, 3, 255 }, json.rgba(json.at(shapes[0], "stroke")).?);
+    // Channels that happen to be valid UTF-8 are numbers too, not a string.
+    try testing.expectEqual([4]f64{ 0x11, 0x22, 0x33, 0x44 }, json.rgba(json.at(shapes[0], "stroke")).?);
     try testing.expectEqual(8, json.num(json.at(shapes[0], "cornerRadius")));
     try testing.expectEqual(24, json.num(json.at(shapes[1], "fontSize")));
     try testing.expectEqualStrings("text", json.str(json.at(shapes[1], "kind")));
