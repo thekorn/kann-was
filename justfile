@@ -4,13 +4,14 @@
 default:
     @just --list
 
-# Check the Zig pin, build, test, lint, spell check and build the Zed extension; `devenv test` runs this
+# Check the Zig pin, build, test, lint, spell check, test the Tree-sitter grammar and build the Zed extension; `devenv test` runs this
 test:
     zig version | grep -q '^0\.17\.'
     zig build
     zig build test
     zig build lint
     codebook-lsp lint --unique .
+    cd tree-sitter-kannwas && tree-sitter test
     cargo fmt --check --manifest-path editors/zed/Cargo.toml
     cargo build --quiet --release --target wasm32-wasip2 --manifest-path editors/zed/Cargo.toml
 

@@ -77,7 +77,7 @@ The Zig build steps work there too: `zig build` builds into `zig-out/`, `zig bui
 
 To run a single command without entering the shell, put it after `--`, such as `devenv shell -- just run-app`.
 
-`just test` checks the whole project in one step: it confirms Zig is 0.17, builds the app, runs the tests, runs the linter, and spell checks the project. It stops at the first check that fails and exits non-zero. `devenv test` runs `just test`, so run either before you push, and add new checks to the `test` recipe in the `justfile`.
+`just test` checks the whole project in one step: it confirms Zig is 0.17, builds the app, runs the tests, runs the linter, spell checks the project, and runs the parsing and highlighting tests of the Tree-sitter grammar in `tree-sitter-kannwas/`. It stops at the first check that fails and exits non-zero. `devenv test` runs `just test`, so run either before you push, and add new checks to the `test` recipe in the `justfile`.
 
 With [direnv](https://direnv.net), the included `.envrc` loads the environment when you enter the directory; run `direnv allow` once.
 
