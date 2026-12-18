@@ -31,6 +31,19 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run the editor (opens its window)").dependOn(&run.step);
 
+    // The editor rendered offscreen to a PNG: `zig build snapshot -- out.png`.
+    const snapshot = b.addRunArtifact(b.addExecutable(.{
+        .name = "kann-was-snapshot",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/snapshot.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = imports,
+        }),
+    }));
+    snapshot.addPassthruArgs();
+    b.step("snapshot", "Render the editor offscreen to a PNG (-- out.png [design.kannwas])").dependOn(&snapshot.step);
+
     // Tests render views offscreen with ui.Tester: no window opens.
     const tests = b.addTest(.{
         .root_module = b.createModule(.{

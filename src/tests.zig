@@ -14,13 +14,108 @@ test {
     _ = @import("panels.zig");
 }
 
-test "the editor shell renders its regions offscreen" {
-    var state = try App.init(std.testing.allocator, std.testing.io);
+const gpa = std.testing.allocator;
+
+/// The editor in a 1200×800 window: sidebars take x 0–248 and 952–1200,
+/// the canvas lies between them under the 44 pt toolbar.
+fn open(t: *ui.Tester, state: *App) !void {
+    try t.init(gpa, .init(state, App.view), .{ .width = 1200, .height = 800 });
+    t.settle(0.2);
+}
+
+test "the editor opens on the editable example" {
+    var state = try App.init(gpa, std.testing.io);
     defer state.deinit();
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(&state, App.view), .{ .width = 1200, .height = 800 });
+    try open(&t, &state);
     defer t.deinit();
-    t.settle(0.2);
-    try std.testing.expect(t.hasText("Layers"));
-    try std.testing.expect(t.hasText("Inspector"));
+    try std.testing.expect(state.doc.shapes.items.len > 3);
+    try std.testing.expect(t.hasText("Export SVG"));
+    try std.testing.expect(!state.dirty());
+}
+
+test "R and a drag draw a rectangle; ⌘Z takes it back" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const before = state.doc.shapes.items.len;
+
+    _ = t.shortcut(.{ .key = 'r' });
+    t.drag(500, 300, 640, 420);
+    t.settle(0.1);
+    try std.testing.expectEqual(before + 1, state.doc.shapes.items.len);
+    const drawn = state.doc.primarySelected().?;
+    try std.testing.expectEqual(.rect, drawn.kind);
+    // 140 × 120 screen points at the fitted zoom.
+    try std.testing.expectApproxEqAbs(140 / state.cv.zoom, drawn.w, 0.5);
+    try std.testing.expectApproxEqAbs(120 / state.cv.zoom, drawn.h, 0.5);
+    try std.testing.expect(state.dirty());
+    try std.testing.expectEqual(.select, state.cv.tool);
+
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    t.settle(0.1);
+    try std.testing.expectEqual(before, state.doc.shapes.items.len);
+}
+
+test "the text tool places text that is typed in place" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+
+    _ = t.shortcut(.{ .key = 't' });
+    t.click(520, 600);
+    t.settle(0.1);
+    const id = state.editing orelse return error.TestNoTextField;
+    t.typeText("Hello Elyx");
+    t.key(.enter);
+    t.settle(0.1);
+    try std.testing.expectEqual(null, state.editing);
+    const shape = state.doc.find(id).?;
+    try std.testing.expectEqualStrings("Hello Elyx", shape.text);
+    try std.testing.expect(t.hasText("Hello Elyx"));
+}
+
+test "a design saves, reopens and exports as SVG" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const design = try std.mem.print(&buf, ".zig-cache/tmp/{s}/poster.kannwas", .{tmp.sub_path});
+    var svg_buf: [256]u8 = undefined;
+    const svg_path = try std.mem.print(&svg_buf, ".zig-cache/tmp/{s}/poster.svg", .{tmp.sub_path});
+
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    const id = try state.doc.addShape(.ellipse, 10, 20, 30, 40);
+    try std.testing.expect(state.dirty());
+    state.saveTo(design);
+    try std.testing.expect(!state.dirty());
+    try std.testing.expectEqualStrings("poster.kannwas", std.Io.Dir.path.basename(state.path.?));
+    const count = state.doc.shapes.items.len;
+
+    try state.doc.deleteSelection();
+    try std.testing.expect(state.doc.find(id) == null);
+    state.openPath(design);
+    try std.testing.expectEqual(count, state.doc.shapes.items.len);
+    try std.testing.expect(!state.dirty());
+    try std.testing.expectEqualStrings("Opened poster.kannwas", state.status_buf[0..state.status_len]);
+
+    state.exportSvg(svg_path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, svg_path, gpa, .limited(1 << 20));
+    defer gpa.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "<svg") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "<ellipse") != null);
+}
+
+test "opening a file that isn't a design keeps the current one" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    const count = state.doc.shapes.items.len;
+    state.openPath("build.zig");
+    try std.testing.expectEqual(count, state.doc.shapes.items.len);
+    try std.testing.expect(state.path == null);
+    try std.testing.expect(std.mem.startsWith(u8, state.status_buf[0..state.status_len], "Couldn't open build.zig"));
 }

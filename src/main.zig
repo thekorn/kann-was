@@ -1,5 +1,4 @@
 //! kann-was: a native design editor. One window showing the view in app.zig.
-const std = @import("std");
 const nanoui = @import("nanoui");
 const App = @import("app.zig").App;
 
