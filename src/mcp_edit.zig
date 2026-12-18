@@ -1306,3 +1306,161 @@ test "setting values a layer already has records no change and keeps redo" {
     try testing.expect(field(redone, "changed").bool and !field(redone, "can_redo").bool);
     try testing.expectEqual(Color.hex(0x000000), d.find(1).?.fill.?);
 }
+
+test "malformed arguments fail with a message that says what to fix" {
+    const h = try Harness.open(testing.allocator, null);
+    defer h.deinit();
+    _ = try h.ok("create_layer", "{\"kind\":\"frame\",\"name\":\"A\"}");
+    const cases = [_][3][]const u8{
+        .{ "create_layer", "[1]", "create_layer takes an object of arguments" },
+        .{ "create_layer", "null", "create_layer needs kind" },
+        .{ "create_layer", "{\"kind\":\"star\"}", "kind must be frame, ellipse or text, not \"star\"" },
+        .{ "create_layer", "{\"kind\":\"frame\",\"x\":\"10\"}", "create_layer needs a number for x" },
+        .{ "create_layer", "{\"kind\":\"frame\",\"x\":1e300}", "x is too large" },
+        .{ "create_layer", "{\"kind\":\"frame\",\"visible\":1}", "needs true or false for visible" },
+        .{ "create_layer", "{\"kind\":\"frame\",\"name\":3}", "needs a string for name" },
+        .{ "create_layer", "{\"kind\":\"frame\",\"name\":\"\"}", "name can't be empty" },
+        .{ "create_layer", "{\"kind\":\"text\",\"font_size\":0}", "font_size must be more than 0" },
+        .{ "create_layer", "{\"kind\":\"text\",\"align\":\"justify\"}", "align can't be \"justify\"" },
+        .{ "create_layer", "{\"kind\":\"frame\",\"children\":{}}", "children must be a list" },
+        .{ "create_layer", "{\"kind\":\"frame\",\"children\":[3]}", "a child layer takes an object of arguments" },
+        .{ "create_layer", "{\"kind\":\"frame\",\"parent\":true}", "a layer is an id number, a path or a ref" },
+        .{ "move_layers", "{}", "move_layers needs ids" },
+        .{ "move_layers", "{\"ids\":1}", "needs a list of layers for ids" },
+        .{ "move_layers", "{\"ids\":[0]}", "no layer with id 0" },
+        .{ "move_layers", "{\"ids\":[-1]}", "no layer with id -1" },
+        .{ "move_layers", "{\"ids\":[4294967297]}", "no layer with id 4294967297" },
+        .{ "set_parent", "{\"id\":1}", "set_parent needs parent" },
+        .{ "reorder_layer", "{\"id\":1}", "exactly one of" },
+        .{ "reorder_layer", "{\"id\":1,\"above\":null}", "give the sibling as an id" },
+        .{ "reorder_layer", "{\"id\":1,\"below\":1}", "can't go above or below itself" },
+        .{ "delete_layers", "{\"ids\":[1],\"keep_children\":\"yes\"}", "needs true or false for keep_children" },
+        .{ "set_selection", "{\"ids\":[1],\"mode\":\"toggle\"}", "mode can't be \"toggle\"" },
+        .{ "set_canvas", "{\"background\":\"#12345\"}", "background must be a color" },
+        .{ "set_canvas", "{\"height\":-5}", "height must be more than 0" },
+        .{ "undo", "{\"steps\":2}", "undo has no argument \"steps\"" },
+    };
+    for (cases) |case| try h.fails(case[0], case[1], case[2]);
+    try testing.expectEqualStrings("A", try h.order());
+}
+
+test "a batch refuses malformed operations and rolls back canvas and selection" {
+    const h = try Harness.open(testing.allocator, with_instance);
+    defer h.deinit();
+    const d = h.live.doc;
+    _ = try h.ok("set_selection", "{\"ids\":[\"card\"]}");
+    try h.fails("apply_batch", "{}", "apply_batch needs operations");
+    try h.fails("apply_batch", "{\"operations\":{}}", "a list of one or more operations");
+    try h.fails("apply_batch", "{\"operations\":[]}", "a list of one or more operations");
+    try h.fails("apply_batch", "{\"operations\":[1]}", "operation 1 failed, so the batch changed nothing: an operation is an object");
+    try h.fails("apply_batch", "{\"operations\":[{}]}", "operation 1 failed, so the batch changed nothing: the operation needs a tool");
+    try h.fails("apply_batch", "{\"operations\":[{\"tool\":7}]}", "tool must be a tool's name");
+    try h.fails("apply_batch", "{\"operations\":[{\"tool\":\"save_design\"}]}", "there is no tool \"save_design\"");
+    try h.fails("apply_batch", "{\"operations\":[{\"tool\":\"redo\"}]}", "redo can't run inside a batch");
+    try h.fails("apply_batch", "{\"operations\":[{\"tool\":\"apply_batch\",\"operations\":[]}]}", "apply_batch can't run inside a batch");
+
+    // Too many operations: refused before any runs.
+    var many: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer many.deinit();
+    try many.writer.writeAll("{\"operations\":[");
+    for (0..max_batch + 1) |i| try many.writer.print("{s}{{\"tool\":\"set_canvas\",\"width\":{d}}}", .{ if (i > 0) "," else "", i + 1 });
+    try many.writer.writeAll("]}");
+    try h.fails("apply_batch", many.written(), "at most 1000 operations, not 1001");
+
+    // Later operations fail on a ref to a layer deleted earlier, and a
+    // failure deep inside the children of a create names its operation.
+    try h.fails("apply_batch",
+        \\{"operations":[{"tool":"create_layer","kind":"ellipse","ref":"e"},{"tool":"delete_layers","ids":["e"]},{"tool":"move_layers","ids":["e"],"dx":1}]}
+    , "operation 3 (move_layers) failed, so the batch changed nothing: layer \"e\" was deleted earlier in the batch");
+    try h.fails("apply_batch",
+        \\{"operations":[{"tool":"set_canvas","width":10,"background":null},{"tool":"set_selection","ids":[]},
+        \\ {"tool":"create_layer","kind":"frame","children":[{"kind":"frame","children":[{"kind":"text","corner_radius":2}]}]}]}
+    , "operation 3 (create_layer) failed, so the batch changed nothing: corner_radius applies to frames only");
+    try testing.expectEqual(@as(f32, 1280), d.width);
+    try testing.expectEqual(Color.hex(0xFFFFFF), d.background.?);
+    try testing.expectEqualSlices(Id, &.{h.named("card").id}, d.selection.items);
+
+    // A batch may select, unlike undo and redo, and that joins its step.
+    _ = try h.ok("apply_batch", "{\"operations\":[{\"tool\":\"create_layer\",\"kind\":\"ellipse\",\"ref\":\"e\"},{\"tool\":\"set_selection\",\"ids\":[\"e\",\"card\"]}]}");
+    try testing.expectEqual(@as(usize, 2), d.selection.items.len);
+    _ = try h.ok("undo", "{}");
+    try testing.expectEqualSlices(Id, &.{h.named("card").id}, d.selection.items);
+    const empty = try h.ok("undo", "{}");
+    try testing.expect(!field(empty, "changed").bool and !field(empty, "can_undo").bool and field(empty, "can_redo").bool);
+}
+
+test "refs, paths and ids name layers, and a ref wins over a path" {
+    const h = try Harness.open(testing.allocator, with_instance);
+    defer h.deinit();
+    const d = h.live.doc;
+    const card = h.named("card").id;
+    // A batch ref called "card" names the new layer, not the file's card.
+    const r = try h.ok("apply_batch",
+        \\{"operations":[{"tool":"create_layer","kind":"frame","ref":"card","name":"Other"},
+        \\ {"tool":"update_layer","id":"card","x":900},{"tool":"update_layer","path":"card","name":"Renamed"}]}
+    );
+    try testing.expectEqual(@as(f32, 900), h.named("Renamed").x);
+    try testing.expectEqual(@as(f32, 100), d.find(card).?.x);
+    try testing.expectEqualStrings("frame", field(field(r, "results").array.items[1], "kind").string);
+    // Outside the batch, the ref is gone and the path names the file's card.
+    _ = try h.ok("update_layer", "{\"id\":\"card\",\"y\":150}");
+    try testing.expectEqual(@as(f32, 150), d.find(card).?.y);
+
+    // An instance's part has a path through the instance; a layer added
+    // since the last save has none yet.
+    const label = try h.ok("update_layer", "{\"path\":\"card/ok/label\",\"locked\":true,\"stroke_width\":2}");
+    try testing.expectEqualStrings("label", field(label, "name").string);
+    try testing.expectEqual(@as(i64, @intCast(h.named("ok").id)), field(label, "parent").integer);
+    try testing.expectEqualStrings("left", field(label, "align").string);
+    try h.fails("update_layer", "{\"path\":\"renamed\",\"x\":1}", "no layer with the path or ref \"renamed\"");
+    try h.fails("update_layer", "{\"path\":\"button/label/deeper\",\"x\":1}", "no layer with the path or ref");
+
+    // Selecting by path keeps one entry per layer, and removing what is
+    // not selected changes nothing.
+    _ = try h.ok("set_selection", "{\"ids\":[\"card/ok/label\",\"card/dot\",\"card/ok/label\"]}");
+    const sel = try h.ok("set_selection", "{\"ids\":[\"card\"],\"mode\":\"remove\"}");
+    try testing.expectEqual(@as(usize, 2), field(sel, "selection").array.items.len);
+    try testing.expectEqual(h.named("dot").id, d.primarySelected().?.id);
+}
+
+test "edits to a design file save and reopen as they look in the editor" {
+    const h = try Harness.open(testing.allocator, with_instance);
+    defer h.deinit();
+    _ = try h.ok("apply_batch",
+        \\{"operations":[
+        \\ {"tool":"set_canvas","width":640,"height":480},
+        \\ {"tool":"reorder_layer","path":"card/dot","position":"back"},
+        \\ {"tool":"update_layer","path":"card/ok","fill":"#2D4A3E","opacity":0.5},
+        \\ {"tool":"duplicate_layers","ids":["card/dot","card"],"dx":0,"dy":400},
+        \\ {"tool":"create_layer","kind":"text","parent":"card","name":"Note","x":300,"y":110,"text":"New","visible":false}
+        \\]}
+    );
+    try testing.expectEqualStrings("button label card dot ok label Note card dot ok label", try h.order());
+
+    const bytes = try h.save();
+    defer testing.allocator.free(bytes);
+    const r = try Harness.open(testing.allocator, bytes);
+    defer r.deinit();
+    const a = h.live.doc;
+    const b = r.live.doc;
+    try testing.expectEqual(@as(f32, 640), b.width);
+    try testing.expectEqual(a.shapes.items.len, b.shapes.items.len);
+    for (a.shapes.items, b.shapes.items) |x, y| {
+        try testing.expectEqualStrings(x.name, y.name);
+        try testing.expectEqualStrings(x.text, y.text);
+        try testing.expectEqual(x.x, y.x);
+        try testing.expectEqual(x.y, y.y);
+        try testing.expectEqual(x.fill, y.fill);
+        try testing.expectEqual(x.opacity, y.opacity);
+        try testing.expectEqual(x.font_size, y.font_size);
+        try testing.expectEqual(x.visible, y.visible);
+        try testing.expectEqual(x.parent == null, y.parent == null);
+        if (x.parent) |p| try testing.expectEqualStrings(a.find(p).?.name, b.find(y.parent.?).?.name);
+    }
+    // The original instance still builds on the component, the copy of the
+    // card is a plain layer, and the reopened layers have paths.
+    try expectContains(bytes, "ok = frame : button {");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, ": button"));
+    _ = try r.ok("update_layer", "{\"path\":\"card/note\",\"visible\":true}");
+    try testing.expect(r.named("Note").visible);
+}
