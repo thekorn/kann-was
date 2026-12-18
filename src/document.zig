@@ -1,0 +1,717 @@
+//! The editable design document, independent of any UI.
+//!
+//! Shapes live in `Document.shapes` in paint order: index 0 is the bottom,
+//! the last item is the top. Every shape has a stable `Id`.
+//!
+//! Undo is snapshot based. Every mutating `Document` method records one undo
+//! step by itself. Direct field writes (for example while dragging) record
+//! nothing, so wrap them in `beginEdit()` / `endEdit()`: `beginEdit` takes one
+//! snapshot, and every method called until `endEdit` joins that same step.
+//! `revertToCheckpoint` restores the last snapshot (Esc during a gesture).
+//!
+//! Strings (`Shape.name`, `Shape.text`) are owned by the document and
+//! allocated with `Document.gpa`; change them with `setName` / `setText`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const Id = u32;
+
+/// 8-bit sRGB color with straight (non-premultiplied) alpha.
+pub const Color = struct {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8 = 255,
+
+    /// `Color.hex(0xFF6B4A)` is opaque coral.
+    pub fn hex(rgb: u24) Color {
+        return .{ .r = @truncate(rgb >> 16), .g = @truncate(rgb >> 8), .b = @truncate(rgb) };
+    }
+};
+
+pub const Kind = enum { rect, ellipse, text };
+
+pub const TextAlign = enum { left, center, right };
+
+pub const Shape = struct {
+    id: Id,
+    kind: Kind,
+    /// Layer name shown in the layer list. Owned by the document.
+    name: []const u8,
+    /// Bounds in document units: top-left corner plus size, w and h >= 0.
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    /// Fill color; for text this is the text color. null = no fill.
+    fill: ?Color = null,
+    stroke: ?Color = null,
+    stroke_width: f32 = 0,
+    /// Whole-shape opacity, 0..1, applied on top of the colors' alpha.
+    opacity: f32 = 1,
+    /// Rect only.
+    corner_radius: f32 = 0,
+    /// Text only: UTF-8, owned by the document, drawn from the top of the
+    /// bounds and aligned horizontally within `w`.
+    text: []const u8 = "",
+    font_size: f32 = 16,
+    text_align: TextAlign = .left,
+    /// Hidden shapes are neither drawn nor hit.
+    visible: bool = true,
+    /// Locked shapes are drawn but not hit, so the canvas cannot grab them.
+    locked: bool = false,
+
+    /// Whether the point lies inside the shape (ellipses use their outline).
+    pub fn contains(s: Shape, px: f32, py: f32) bool {
+        if (px < s.x or py < s.y or px > s.x + s.w or py > s.y + s.h) return false;
+        if (s.kind != .ellipse) return true;
+        const rx = s.w / 2;
+        const ry = s.h / 2;
+        if (rx <= 0 or ry <= 0) return false;
+        const dx = (px - s.x - rx) / rx;
+        const dy = (py - s.y - ry) / ry;
+        return dx * dx + dy * dy <= 1;
+    }
+
+    fn clone(s: Shape, gpa: Allocator) Allocator.Error!Shape {
+        var c = s;
+        c.name = try gpa.dupe(u8, s.name);
+        errdefer gpa.free(c.name);
+        c.text = try gpa.dupe(u8, s.text);
+        return c;
+    }
+
+    fn deinit(s: Shape, gpa: Allocator) void {
+        gpa.free(s.name);
+        gpa.free(s.text);
+    }
+};
+
+pub const Arrange = enum { forward, backward, front, back };
+
+const Snapshot = struct {
+    shapes: std.ArrayList(Shape),
+    selection: std.ArrayList(Id),
+    next_id: Id,
+
+    fn deinit(s: *Snapshot, gpa: Allocator) void {
+        freeShapes(gpa, &s.shapes);
+        s.selection.deinit(gpa);
+    }
+};
+
+fn freeShapes(gpa: Allocator, list: *std.ArrayList(Shape)) void {
+    for (list.items) |s| s.deinit(gpa);
+    list.deinit(gpa);
+}
+
+pub const Document = struct {
+    gpa: Allocator,
+    width: f32 = 1280,
+    height: f32 = 800,
+    /// Artboard color; null = transparent.
+    background: ?Color = Color.hex(0xFFFFFF),
+    /// Paint order, index 0 = bottom.
+    shapes: std.ArrayList(Shape) = .empty,
+    /// Selected ids in the order they were selected; the last is the primary.
+    selection: std.ArrayList(Id) = .empty,
+    next_id: Id = 1,
+    undo_stack: std.ArrayList(Snapshot) = .empty,
+    redo_stack: std.ArrayList(Snapshot) = .empty,
+    /// True between beginEdit and endEdit.
+    editing: bool = false,
+    /// Grows on every change, undo and redo; compare with the value at the
+    /// last save to show unsaved changes. Selection changes do not count.
+    revision: u64 = 0,
+
+    pub const max_history = 100;
+    pub const Error = Allocator.Error || error{UnknownShape};
+
+    pub fn init(gpa: Allocator) Document {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(d: *Document) void {
+        freeShapes(d.gpa, &d.shapes);
+        d.selection.deinit(d.gpa);
+        clearStack(d.gpa, &d.undo_stack);
+        d.undo_stack.deinit(d.gpa);
+        clearStack(d.gpa, &d.redo_stack);
+        d.redo_stack.deinit(d.gpa);
+        d.* = undefined;
+    }
+
+    // ---- lookup ----------------------------------------------------------
+
+    pub fn indexOf(d: *const Document, id: Id) ?usize {
+        for (d.shapes.items, 0..) |s, i| if (s.id == id) return i;
+        return null;
+    }
+
+    /// The pointer is valid until the next call that adds, removes or
+    /// reorders shapes, or undo/redo.
+    pub fn find(d: *Document, id: Id) ?*Shape {
+        const i = d.indexOf(id) orelse return null;
+        return &d.shapes.items[i];
+    }
+
+    /// Topmost visible, unlocked shape under the point.
+    pub fn hitTest(d: *const Document, x: f32, y: f32) ?Id {
+        var i = d.shapes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const s = d.shapes.items[i];
+            if (s.visible and !s.locked and s.contains(x, y)) return s.id;
+        }
+        return null;
+    }
+
+    // ---- selection (not recorded in undo) --------------------------------
+
+    pub fn isSelected(d: *const Document, id: Id) bool {
+        return std.mem.indexOfScalar(Id, d.selection.items, id) != null;
+    }
+
+    /// Replaces the selection with `id`.
+    pub fn select(d: *Document, id: Id) Allocator.Error!void {
+        d.selection.clearRetainingCapacity();
+        try d.selection.append(d.gpa, id);
+    }
+
+    pub fn addToSelection(d: *Document, id: Id) Allocator.Error!void {
+        if (!d.isSelected(id)) try d.selection.append(d.gpa, id);
+    }
+
+    pub fn toggleSelected(d: *Document, id: Id) Allocator.Error!void {
+        if (std.mem.indexOfScalar(Id, d.selection.items, id)) |i| {
+            _ = d.selection.orderedRemove(i);
+        } else try d.selection.append(d.gpa, id);
+    }
+
+    /// Selects every visible, unlocked shape, bottom to top.
+    pub fn selectAll(d: *Document) Allocator.Error!void {
+        d.selection.clearRetainingCapacity();
+        for (d.shapes.items) |s| {
+            if (s.visible and !s.locked) try d.selection.append(d.gpa, s.id);
+        }
+    }
+
+    pub fn clearSelection(d: *Document) void {
+        d.selection.clearRetainingCapacity();
+    }
+
+    /// The most recently selected shape, if any.
+    pub fn primarySelected(d: *Document) ?*Shape {
+        const items = d.selection.items;
+        if (items.len == 0) return null;
+        return d.find(items[items.len - 1]);
+    }
+
+    // ---- undo / redo -----------------------------------------------------
+
+    fn snapshot(d: *const Document) Allocator.Error!Snapshot {
+        var shapes: std.ArrayList(Shape) = try .initCapacity(d.gpa, d.shapes.items.len);
+        errdefer freeShapes(d.gpa, &shapes);
+        for (d.shapes.items) |s| shapes.appendAssumeCapacity(try s.clone(d.gpa));
+        const selection = try d.selection.clone(d.gpa);
+        return .{ .shapes = shapes, .selection = selection, .next_id = d.next_id };
+    }
+
+    /// Takes ownership of `s`.
+    fn restore(d: *Document, s: Snapshot) void {
+        freeShapes(d.gpa, &d.shapes);
+        d.selection.deinit(d.gpa);
+        d.shapes = s.shapes;
+        d.selection = s.selection;
+        d.next_id = s.next_id;
+    }
+
+    fn clearStack(gpa: Allocator, stack: *std.ArrayList(Snapshot)) void {
+        for (stack.items) |*s| s.deinit(gpa);
+        stack.clearRetainingCapacity();
+    }
+
+    /// Pushes the current state as one undo step and clears redo.
+    pub fn checkpoint(d: *Document) Allocator.Error!void {
+        var s = try d.snapshot();
+        errdefer s.deinit(d.gpa);
+        try d.undo_stack.append(d.gpa, s);
+        clearStack(d.gpa, &d.redo_stack);
+        if (d.undo_stack.items.len > max_history) {
+            var oldest = d.undo_stack.orderedRemove(0);
+            oldest.deinit(d.gpa);
+        }
+    }
+
+    /// Called by every mutating method before it changes anything.
+    fn record(d: *Document) Allocator.Error!void {
+        if (!d.editing) try d.checkpoint();
+        d.revision += 1;
+    }
+
+    /// Starts one undo step that spans many changes: a drag, a slider move,
+    /// a typing burst. Nested calls are ignored.
+    pub fn beginEdit(d: *Document) Allocator.Error!void {
+        if (d.editing) return;
+        try d.checkpoint();
+        d.editing = true;
+        d.revision += 1;
+    }
+
+    pub fn endEdit(d: *Document) void {
+        d.editing = false;
+    }
+
+    /// Restores the last checkpoint and drops it without creating a redo
+    /// step, for cancelling a gesture. Also ends an open edit.
+    pub fn revertToCheckpoint(d: *Document) bool {
+        d.editing = false;
+        const s = d.undo_stack.pop() orelse return false;
+        d.restore(s);
+        d.revision += 1;
+        return true;
+    }
+
+    pub fn canUndo(d: *const Document) bool {
+        return d.undo_stack.items.len > 0;
+    }
+
+    pub fn canRedo(d: *const Document) bool {
+        return d.redo_stack.items.len > 0;
+    }
+
+    pub fn undo(d: *Document) Allocator.Error!bool {
+        return d.step(&d.undo_stack, &d.redo_stack);
+    }
+
+    pub fn redo(d: *Document) Allocator.Error!bool {
+        return d.step(&d.redo_stack, &d.undo_stack);
+    }
+
+    fn step(d: *Document, from: *std.ArrayList(Snapshot), to: *std.ArrayList(Snapshot)) Allocator.Error!bool {
+        d.editing = false;
+        if (from.items.len == 0) return false;
+        try to.ensureUnusedCapacity(d.gpa, 1);
+        const current = try d.snapshot();
+        to.appendAssumeCapacity(current);
+        d.restore(from.pop().?);
+        d.revision += 1;
+        return true;
+    }
+
+    /// Drops all undo and redo steps, for example after loading a file.
+    pub fn clearHistory(d: *Document) void {
+        d.editing = false;
+        clearStack(d.gpa, &d.undo_stack);
+        clearStack(d.gpa, &d.redo_stack);
+    }
+
+    // ---- editing ---------------------------------------------------------
+
+    /// Adds a shape with the default style for its kind on top, selects it
+    /// and returns its id. Text gets the string "Text".
+    pub fn addShape(d: *Document, kind: Kind, x: f32, y: f32, w: f32, h: f32) Allocator.Error!Id {
+        var shape: Shape = .{ .id = 0, .kind = kind, .name = "", .x = x, .y = y, .w = w, .h = h };
+        switch (kind) {
+            .rect => {
+                shape.fill = Color.hex(0xD9D4CC);
+                shape.corner_radius = 8;
+            },
+            .ellipse => shape.fill = Color.hex(0xFF6B4A),
+            .text => {
+                shape.fill = Color.hex(0x1F1B16);
+                shape.text = "Text";
+                shape.font_size = 24;
+            },
+        }
+        const id = try d.insert(shape);
+        try d.select(id);
+        return id;
+    }
+
+    /// Adds a copy of `template` on top. Strings are copied. An `id` of 0
+    /// gets a fresh id; any other id is kept (for loading files) and
+    /// `next_id` moves past it. An empty name becomes "Rectangle 3" etc.
+    pub fn insert(d: *Document, template: Shape) Allocator.Error!Id {
+        try d.record();
+        var shape = template;
+        if (shape.id == 0) {
+            shape.id = d.next_id;
+        }
+        d.next_id = @max(d.next_id, shape.id + 1);
+        var name_buf: [32]u8 = undefined;
+        if (shape.name.len == 0) shape.name = defaultName(&name_buf, shape.kind, shape.id);
+        shape = try shape.clone(d.gpa);
+        errdefer shape.deinit(d.gpa);
+        try d.shapes.append(d.gpa, shape);
+        return shape.id;
+    }
+
+    fn defaultName(buf: []u8, kind: Kind, id: Id) []const u8 {
+        const label = switch (kind) {
+            .rect => "Rectangle",
+            .ellipse => "Ellipse",
+            .text => "Text",
+        };
+        return std.fmt.bufPrint(buf, "{s} {d}", .{ label, id }) catch label;
+    }
+
+    /// Records an undo step and returns the shape for direct field writes,
+    /// such as `(try doc.edit(id)).fill = c`. Use setName / setText for
+    /// strings.
+    pub fn edit(d: *Document, id: Id) Error!*Shape {
+        if (d.indexOf(id) == null) return error.UnknownShape;
+        try d.record();
+        return d.find(id).?;
+    }
+
+    pub fn setName(d: *Document, id: Id, name: []const u8) Error!void {
+        try d.setString(id, name, .name);
+    }
+
+    pub fn setText(d: *Document, id: Id, text: []const u8) Error!void {
+        try d.setString(id, text, .text);
+    }
+
+    fn setString(d: *Document, id: Id, value: []const u8, comptime field: enum { name, text }) Error!void {
+        if (d.indexOf(id) == null) return error.UnknownShape;
+        const copy = try d.gpa.dupe(u8, value);
+        errdefer d.gpa.free(copy);
+        try d.record();
+        const s = d.find(id).?;
+        const slot = &@field(s, @tagName(field));
+        d.gpa.free(slot.*);
+        slot.* = copy;
+    }
+
+    pub fn remove(d: *Document, id: Id) Error!void {
+        const i = d.indexOf(id) orelse return error.UnknownShape;
+        try d.record();
+        d.shapes.orderedRemove(i).deinit(d.gpa);
+        if (std.mem.indexOfScalar(Id, d.selection.items, id)) |j| _ = d.selection.orderedRemove(j);
+    }
+
+    /// Removes every selected shape as one undo step.
+    pub fn deleteSelection(d: *Document) Allocator.Error!void {
+        if (d.selection.items.len == 0) return;
+        try d.record();
+        var i: usize = 0;
+        while (i < d.shapes.items.len) {
+            if (d.isSelected(d.shapes.items[i].id)) {
+                d.shapes.orderedRemove(i).deinit(d.gpa);
+            } else i += 1;
+        }
+        d.selection.clearRetainingCapacity();
+    }
+
+    /// Copies every selected shape directly above its original, offset by
+    /// 16 units, and selects the copies. One undo step.
+    pub fn duplicateSelection(d: *Document) Allocator.Error!void {
+        if (d.selection.items.len == 0) return;
+        try d.record();
+        var copies: std.ArrayList(Id) = .empty;
+        defer copies.deinit(d.gpa);
+        var i: usize = 0;
+        while (i < d.shapes.items.len) : (i += 1) {
+            const src = d.shapes.items[i];
+            if (!d.isSelected(src.id)) continue;
+            var copy = try src.clone(d.gpa);
+            errdefer copy.deinit(d.gpa);
+            copy.id = d.next_id;
+            copy.x += 16;
+            copy.y += 16;
+            try copies.ensureUnusedCapacity(d.gpa, 1);
+            try d.shapes.insert(d.gpa, i + 1, copy);
+            d.next_id += 1;
+            copies.appendAssumeCapacity(copy.id);
+            i += 1; // skip the copy
+        }
+        d.selection.clearRetainingCapacity();
+        try d.selection.appendSlice(d.gpa, copies.items);
+    }
+
+    /// Moves a shape to `index` in paint order (clamped; 0 = bottom).
+    pub fn moveToIndex(d: *Document, id: Id, index: usize) Error!void {
+        const from = d.indexOf(id) orelse return error.UnknownShape;
+        const to = @min(index, d.shapes.items.len - 1);
+        if (from == to) return;
+        try d.record();
+        const s = d.shapes.orderedRemove(from);
+        d.shapes.insertAssumeCapacity(to, s);
+    }
+
+    pub fn arrange(d: *Document, id: Id, how: Arrange) Error!void {
+        const i = d.indexOf(id) orelse return error.UnknownShape;
+        const last = d.shapes.items.len - 1;
+        const to: usize = switch (how) {
+            .forward => @min(i + 1, last),
+            .backward => i -| 1,
+            .front => last,
+            .back => 0,
+        };
+        try d.moveToIndex(id, to);
+    }
+
+    // ---- example ---------------------------------------------------------
+
+    /// A small poster that shows every shape kind and style, with empty
+    /// history and nothing selected.
+    pub fn example(gpa: Allocator) Allocator.Error!Document {
+        var d = init(gpa);
+        errdefer d.deinit();
+        d.background = Color.hex(0xF5F1EA);
+
+        const ink = Color.hex(0x1F1B16);
+        const coral = Color.hex(0xFF6B4A);
+        const items = [_]Shape{
+            .{ .id = 0, .kind = .rect, .name = "Card", .x = 80, .y = 80, .w = 1120, .h = 640, .fill = Color.hex(0xFFFFFF), .stroke = Color.hex(0xE4DED3), .stroke_width = 1, .corner_radius = 32 },
+            .{ .id = 0, .kind = .ellipse, .name = "Halo", .x = 700, .y = 120, .w = 440, .h = 440, .stroke = coral, .stroke_width = 2, .opacity = 0.4 },
+            .{ .id = 0, .kind = .ellipse, .name = "Sun", .x = 760, .y = 180, .w = 320, .h = 320, .fill = coral },
+            .{ .id = 0, .kind = .rect, .name = "Hill", .x = 700, .y = 420, .w = 440, .h = 220, .fill = Color.hex(0x2D4A3E), .corner_radius = 24 },
+            .{ .id = 0, .kind = .ellipse, .name = "Moon", .x = 1060, .y = 150, .w = 56, .h = 56, .fill = Color.hex(0xF2C14E) },
+            .{ .id = 0, .kind = .text, .name = "Eyebrow", .x = 160, .y = 200, .w = 480, .h = 24, .fill = coral, .text = "KANN WAS · DESIGN STUDIO", .font_size = 16 },
+            .{ .id = 0, .kind = .text, .name = "Title", .x = 160, .y = 240, .w = 520, .h = 84, .fill = ink, .text = "Design anything.", .font_size = 64 },
+            .{ .id = 0, .kind = .text, .name = "Body", .x = 160, .y = 344, .w = 500, .h = 64, .fill = Color.hex(0x6B645A), .text = "Draw shapes, set type, then move, restyle and reorder every layer.", .font_size = 20 },
+            .{ .id = 0, .kind = .rect, .name = "Button", .x = 160, .y = 460, .w = 220, .h = 64, .fill = ink, .corner_radius = 32 },
+            .{ .id = 0, .kind = .text, .name = "Button label", .x = 160, .y = 480, .w = 220, .h = 24, .fill = Color.hex(0xFFFFFF), .text = "Start editing", .font_size = 20, .text_align = .center },
+            .{ .id = 0, .kind = .text, .name = "Footnote", .x = 160, .y = 640, .w = 400, .h = 20, .fill = Color.hex(0xA39B8F), .text = "Made with Zig and NanoUI", .font_size = 14 },
+        };
+        for (items) |s| _ = try d.insert(s);
+        d.clearHistory();
+        d.revision = 0;
+        return d;
+    }
+};
+
+// ---- tests ---------------------------------------------------------------
+
+const testing = std.testing;
+
+test "example builds without leaks and has no history" {
+    var d = try Document.example(testing.allocator);
+    defer d.deinit();
+    try testing.expect(d.shapes.items.len > 8);
+    try testing.expect(!d.canUndo());
+    try testing.expectEqualStrings("Card", d.shapes.items[0].name);
+    try testing.expectEqual(@as(Id, 1), d.shapes.items[0].id);
+}
+
+test "addShape selects, names and undoes" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    const a = try d.addShape(.rect, 10, 10, 50, 40);
+    const t = try d.addShape(.text, 0, 0, 100, 30);
+    try testing.expectEqualStrings("Rectangle 1", d.find(a).?.name);
+    try testing.expectEqualStrings("Text", d.find(t).?.text);
+    try testing.expect(d.isSelected(t) and !d.isSelected(a));
+
+    try testing.expect(try d.undo());
+    try testing.expect(d.find(t) == null);
+    try testing.expect(d.find(a) != null);
+    try testing.expect(try d.redo());
+    try testing.expectEqualStrings("Text", d.find(t).?.text);
+    try testing.expect(!try d.redo());
+}
+
+test "new ids never reuse undone ids' successors incorrectly" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    _ = try d.addShape(.rect, 0, 0, 1, 1);
+    const b = try d.addShape(.rect, 0, 0, 1, 1);
+    try d.remove(b);
+    const c = try d.addShape(.ellipse, 0, 0, 1, 1);
+    try testing.expect(c != b);
+}
+
+test "insert keeps explicit ids and advances next_id" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    _ = try d.insert(.{ .id = 7, .kind = .rect, .name = "Kept", .x = 0, .y = 0, .w = 1, .h = 1 });
+    const n = try d.addShape(.rect, 0, 0, 1, 1);
+    try testing.expectEqual(@as(Id, 8), n);
+    try testing.expectEqualStrings("Kept", d.find(7).?.name);
+}
+
+test "setText and setName are undoable and do not leak" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    const t = try d.addShape(.text, 0, 0, 100, 30);
+    try d.setText(t, "Hello");
+    try d.setName(t, "Greeting");
+    try testing.expectEqualStrings("Hello", d.find(t).?.text);
+    _ = try d.undo();
+    try testing.expectEqualStrings("Text 1", d.find(t).?.name);
+    _ = try d.undo();
+    try testing.expectEqualStrings("Text", d.find(t).?.text);
+    try testing.expectError(error.UnknownShape, d.setText(99, "x"));
+}
+
+test "beginEdit groups many changes into one undo step" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    const a = try d.addShape(.rect, 0, 0, 10, 10);
+    try d.beginEdit();
+    for (0..5) |_| d.find(a).?.x += 3;
+    (try d.edit(a)).fill = Color.hex(0x000000);
+    try d.setText(a, "ignored for rects but harmless");
+    d.endEdit();
+    try testing.expectEqual(@as(f32, 15), d.find(a).?.x);
+    try testing.expectEqual(@as(usize, 2), d.undo_stack.items.len);
+    _ = try d.undo();
+    try testing.expectEqual(@as(f32, 0), d.find(a).?.x);
+    try testing.expectEqual(@as(u8, 0xD9), d.find(a).?.fill.?.r);
+}
+
+test "revertToCheckpoint cancels a gesture without a redo step" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    try d.beginEdit();
+    const a = try d.addShape(.ellipse, 0, 0, 10, 10);
+    d.find(a).?.w = 99;
+    try testing.expect(d.revertToCheckpoint());
+    try testing.expectEqual(@as(usize, 0), d.shapes.items.len);
+    try testing.expect(!d.canRedo() and !d.canUndo() and !d.editing);
+}
+
+test "a new change clears redo" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    _ = try d.addShape(.rect, 0, 0, 1, 1);
+    _ = try d.undo();
+    try testing.expect(d.canRedo());
+    _ = try d.addShape(.rect, 0, 0, 1, 1);
+    try testing.expect(!d.canRedo());
+}
+
+test "history is capped" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    const a = try d.addShape(.rect, 0, 0, 1, 1);
+    for (0..Document.max_history + 20) |_| (try d.edit(a)).x += 1;
+    try testing.expectEqual(@as(usize, Document.max_history), d.undo_stack.items.len);
+}
+
+fn order(d: *const Document) [4]Id {
+    var out: [4]Id = undefined;
+    for (d.shapes.items, 0..) |s, i| out[i] = s.id;
+    return out;
+}
+
+test "arrange and moveToIndex reorder paint order" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    for (0..4) |_| _ = try d.addShape(.rect, 0, 0, 1, 1); // ids 1..4, 4 on top
+    try d.arrange(1, .forward);
+    try testing.expectEqual([4]Id{ 2, 1, 3, 4 }, order(&d));
+    try d.arrange(1, .front);
+    try testing.expectEqual([4]Id{ 2, 3, 4, 1 }, order(&d));
+    try d.arrange(4, .back);
+    try testing.expectEqual([4]Id{ 4, 2, 3, 1 }, order(&d));
+    try d.arrange(4, .backward); // already at bottom: no change, no undo step
+    const steps = d.undo_stack.items.len;
+    try d.arrange(4, .backward);
+    try testing.expectEqual(steps, d.undo_stack.items.len);
+    try d.moveToIndex(1, 1);
+    try testing.expectEqual([4]Id{ 4, 1, 2, 3 }, order(&d));
+    _ = try d.undo();
+    try testing.expectEqual([4]Id{ 4, 2, 3, 1 }, order(&d));
+}
+
+test "hitTest picks the topmost visible unlocked shape" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    const back = try d.addShape(.rect, 0, 0, 100, 100);
+    const circle = try d.addShape(.ellipse, 0, 0, 100, 100);
+    try testing.expectEqual(@as(?Id, circle), d.hitTest(50, 50));
+    // Corner of the bounding box is outside the ellipse.
+    try testing.expectEqual(@as(?Id, back), d.hitTest(5, 5));
+    (try d.edit(circle)).visible = false;
+    try testing.expectEqual(@as(?Id, back), d.hitTest(50, 50));
+    (try d.edit(back)).locked = true;
+    try testing.expectEqual(@as(?Id, null), d.hitTest(50, 50));
+    try testing.expectEqual(@as(?Id, null), d.hitTest(150, 50));
+}
+
+test "revision tracks changes, undo and redo but not selection" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    const a = try d.addShape(.rect, 0, 0, 1, 1);
+    const saved = d.revision;
+    try d.select(a);
+    try d.selectAll();
+    try testing.expectEqual(saved, d.revision);
+    (try d.edit(a)).x = 4;
+    try testing.expect(d.revision != saved);
+    const edited = d.revision;
+    _ = try d.undo();
+    try testing.expect(d.revision != edited and d.revision != saved);
+    try d.beginEdit();
+    d.find(a).?.y = 9;
+    d.endEdit();
+    try testing.expect(d.revision > edited);
+}
+
+test "selection set operations" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    try d.select(1);
+    try d.toggleSelected(2);
+    try d.addToSelection(2);
+    try testing.expectEqualSlices(Id, &.{ 1, 2 }, d.selection.items);
+    try d.toggleSelected(1);
+    try testing.expectEqualSlices(Id, &.{2}, d.selection.items);
+    d.clearSelection();
+    try testing.expect(!d.isSelected(2));
+}
+
+test "duplicateSelection copies above originals and selects copies" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    const a = try d.addShape(.text, 10, 10, 50, 20);
+    const b = try d.addShape(.rect, 0, 0, 5, 5);
+    const c = try d.addShape(.ellipse, 0, 0, 5, 5);
+    try d.select(a);
+    try d.addToSelection(c);
+    try d.duplicateSelection();
+    try testing.expectEqual(@as(usize, 5), d.shapes.items.len);
+    const ids = [_]Id{ a, 4, b, c, 5 };
+    for (ids, d.shapes.items) |id, s| try testing.expectEqual(id, s.id);
+    try testing.expectEqualSlices(Id, &.{ 4, 5 }, d.selection.items);
+    try testing.expectEqual(@as(f32, 26), d.find(4).?.x);
+    try testing.expectEqualStrings("Text", d.find(4).?.text);
+    _ = try d.undo();
+    try testing.expectEqual(@as(usize, 3), d.shapes.items.len);
+}
+
+test "deleteSelection removes all selected as one step" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    const a = try d.addShape(.rect, 0, 0, 1, 1);
+    const b = try d.addShape(.rect, 0, 0, 1, 1);
+    const c = try d.addShape(.rect, 0, 0, 1, 1);
+    try d.select(a);
+    try d.addToSelection(c);
+    try d.deleteSelection();
+    try testing.expectEqual(@as(usize, 1), d.shapes.items.len);
+    try testing.expectEqual(b, d.shapes.items[0].id);
+    try testing.expectEqual(@as(usize, 0), d.selection.items.len);
+    _ = try d.undo();
+    try testing.expectEqual(@as(usize, 3), d.shapes.items.len);
+}
+
+test "allocation failures leak nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: Allocator) !void {
+            var d = try Document.example(gpa);
+            defer d.deinit();
+            try d.select(1);
+            try d.addToSelection(7);
+            try d.duplicateSelection();
+            try d.setText(7, "Changed");
+            _ = try d.undo();
+            _ = try d.redo();
+            try d.deleteSelection();
+        }
+    }.run, .{});
+}
