@@ -24,3 +24,5 @@ result-*
 editors/zed/target/
 editors/zed/extension.wasm
 editors/zed/grammars/
+
+.DS_Store
