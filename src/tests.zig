@@ -580,3 +580,97 @@ test "shift-click in the layer list selects a range; the add key toggles one" {
     try std.testing.expectEqualSlices(Id, &.{ sun, moon }, state.doc.selection.items);
     try std.testing.expect(!state.dirty());
 }
+
+test "the home button and the zoom percentage fit the artboard again" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const fit = state.cv.zoom;
+
+    _ = t.shortcut(.{ .key = '=', .cmd = true });
+    t.settle(0.1);
+    try t.clickText("kann-was");
+    t.settle(0.1);
+    try std.testing.expectApproxEqAbs(fit, state.cv.zoom, 1e-4);
+
+    _ = t.shortcut(.{ .key = '=', .cmd = true });
+    t.settle(0.1);
+    var buf: [16]u8 = undefined;
+    try t.clickText(try std.mem.print(&buf, "{d:.0}%", .{state.cv.zoom * 100}));
+    t.settle(0.1);
+    try std.testing.expectApproxEqAbs(fit, state.cv.zoom, 1e-4);
+}
+
+test "clicking a status message clears it and opens the layer search" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    state.openPath("build.zig");
+    t.settle(0.1);
+    const msg = state.status_buf[0..state.status_len];
+    try std.testing.expect(std.mem.startsWith(u8, msg, "Couldn't open build.zig"));
+    var pill: ?ui.Rect = null;
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .text => |tx| if (std.mem.startsWith(u8, tx.str, "Couldn't open")) {
+            pill = n.rect;
+        },
+        else => {},
+    };
+    const r = pill orelse return error.TestNoStatus;
+    t.click(r.x + 4, r.y + r.h / 2);
+    t.settle(0.2);
+    try std.testing.expectEqual(0, state.status_len);
+    try std.testing.expect(state.layers_open);
+    t.typeText("moon"); // the search has the keyboard
+    t.settle(0.2);
+    try std.testing.expect(t.hasText("Moon"));
+    try std.testing.expect(!t.hasText("Sun"));
+}
+
+test "the selection bar sits above a shape near the bottom and hides when it's off screen" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const footnote = try named(&state, "Footnote");
+    try state.doc.select(footnote);
+    state.fitted = false;
+    state.cv.pan.y = 700 - (footnote_bottom: {
+        const f = state.doc.find(footnote).?;
+        break :footnote_bottom (f.y + f.h) * state.cv.zoom;
+    }); // the shape ends 100 points above the window's bottom
+    t.settle(0.1);
+    const shape = onScreen(&state, footnote);
+    const bar = findIcon(&t, "chevron.up") orelse return error.TestNoSelectionBar;
+    try std.testing.expect(bar.y + bar.h < shape.y); // no room below it
+
+    state.cv.pan.x -= 3000; // the shape is far left of the workspace
+    t.settle(0.1);
+    try std.testing.expect(findIcon(&t, "chevron.up") == null);
+}
+
+test "a text layer removed while it is being edited closes the editor" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const title = try named(&state, "Title");
+    try state.doc.select(title);
+    t.key(.enter);
+    t.settle(0.1);
+    try std.testing.expectEqual(title, state.editing.?);
+
+    try state.doc.remove(title); // as an undo or another tool would
+    t.settle(0.1);
+    try std.testing.expectEqual(null, state.editing);
+    t.typeText("v"); // keys reach the editor again: back to the select tool
+    try std.testing.expectEqual(.select, state.cv.tool);
+    t.typeText("r");
+    try std.testing.expectEqual(.rect, state.cv.tool);
+}
