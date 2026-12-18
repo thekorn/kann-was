@@ -336,3 +336,148 @@ test "saveToFile and openFile round trip and replace the old file" {
     try testing.expectError(error.Malformed, openFile(io, testing.allocator, path, &diag));
     try testing.expectEqual(@as(usize, 3), diag.line);
 }
+
+/// Opens `text`, printing where it failed when it does not open.
+fn openOk(text: []const u8) !Opened {
+    var diag: Diagnostics = .{};
+    return open(testing.allocator, text, &diag) catch |err| {
+        std.debug.print("{s}\nline {d}: {s}\n", .{ text, diag.line, diag.subject() });
+        return err;
+    };
+}
+
+/// The `nth` shape named `name`, in paint order.
+fn shapeNamed(doc: *Document, name: []const u8, nth: usize) *document.Shape {
+    var n = nth;
+    for (doc.shapes.items) |*s| if (std.mem.eql(u8, s.name, name)) {
+        if (n == 0) return s;
+        n -= 1;
+    };
+    std.debug.panic("no shape {s} #{d}", .{ name, nth });
+}
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.find(u8, haystack, needle) == null) {
+        std.debug.print("expected to find:\n{s}\nin:\n{s}\n", .{ needle, haystack });
+        return error.TestExpectedContains;
+    }
+}
+
+test "printReason says in plain words why a design did not open" {
+    const cases = [_]struct { src: []const u8, reason: []const u8 }{
+        .{ .src = "", .reason = "not a kann-was design" },
+        .{ .src = "kannwas 99\n", .reason = "uses a format version this kann-was can't read" },
+        .{ .src = "kannwas 2\nx = frame {fill: #12}\n", .reason = "damaged" },
+        .{ .src = "kannwas 2\nx = frame {padding: 1}\n", .reason = "uses padding, which this version can't keep" },
+        .{ .src = "kannwas 2\n@", .reason = "uses something this version can't keep" },
+        .{ .src = "kannwas 2\nx = frame {fill: c.ink}\n", .reason = "refers to unknown c.ink" },
+        .{ .src = "kannwas 2\nx = frame : x {}\n", .reason = "x refers to itself" },
+        .{ .src = "kannwas 2\nx = text {contents: 5}\n", .reason = "contents has the wrong kind of value" },
+    };
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    for (cases) |c| {
+        var diag: Diagnostics = .{};
+        const err = if (open(testing.allocator, c.src, &diag)) |o| {
+            var opened = o;
+            opened.deinit();
+            return error.TestUnexpectedResult;
+        } else |e| e;
+        out.clearRetainingCapacity();
+        try printReason(&out.writer, err, &diag);
+        try testing.expectEqualStrings(c.reason, out.written());
+    }
+
+    // Failures outside the file have no subject.
+    const none: Diagnostics = .{};
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.OutOfMemory, "out of memory" },
+        .{ error.FileNotFound, "not found" },
+        .{ error.AccessDenied, "AccessDenied" },
+    }) |c| {
+        out.clearRetainingCapacity();
+        try printReason(&out.writer, c[0], &none);
+        try testing.expectEqualStrings(c[1], out.written());
+    }
+}
+
+/// `big` builds on `primary`, which builds on `base`, and is written before
+/// the component it names.
+const chained =
+    \\kannwas 2
+    \\
+    \\colors = tokens {
+    \\  ink: #111111,
+    \\  paper: #FAFAFA
+    \\}
+    \\
+    \\big = frame : primary {top: 200, height: 80}
+    \\
+    \\primary = frame : base {
+    \\  top: 100,
+    \\  fill: #FF0000
+    \\  label {contents: "Primary"}
+    \\}
+    \\
+    \\export base = frame {
+    \\  width: 100,
+    \\  height: 40,
+    \\  fill: colors.ink,
+    \\  corner-radius: 4
+    \\
+    \\  label = text {top: 10, width: 100, height: 20, contents: "Base", fill: colors.paper}
+    \\}
+    \\
+;
+
+test "a component built on a component inherits through both" {
+    var o = try openOk(chained);
+    defer o.deinit();
+    const big = shapeNamed(&o.doc, "big", 0);
+    // Its own size and place; paint and corners from further up the chain.
+    try testing.expectEqual(@as(f32, 0), big.x);
+    try testing.expectEqual(@as(f32, 200), big.y);
+    try testing.expectEqual(@as(f32, 100), big.w);
+    try testing.expectEqual(@as(f32, 80), big.h);
+    try testing.expectEqual(document.Color.hex(0xFF0000), big.fill.?);
+    try testing.expectEqual(@as(f32, 4), big.corner_radius);
+    // Position is not inherited: `primary` sits at its own top only.
+    try testing.expectEqual(@as(f32, 100), shapeNamed(&o.doc, "primary", 0).y);
+    try testing.expectEqual(@as(f32, 0), shapeNamed(&o.doc, "base", 0).y);
+
+    const label = shapeNamed(&o.doc, "label", 0);
+    try testing.expectEqual(big.id, label.parent.?);
+    try testing.expectEqualStrings("Primary", label.text);
+    try testing.expectEqual(@as(f32, 210), label.y);
+    try testing.expectEqual(document.Color.hex(0xFAFAFA), label.fill.?);
+    try testing.expectEqualStrings("Base", shapeNamed(&o.doc, "label", 2).text);
+
+    const bytes = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(chained, bytes);
+}
+
+test "edits to a chain of components land on the layer that owns them" {
+    var o = try openOk(chained);
+    defer o.deinit();
+    (try o.doc.edit(shapeNamed(&o.doc, "label", 2).id)).font_size = 30;
+    try o.doc.setText(shapeNamed(&o.doc, "label", 0).id, "Big");
+    (try o.doc.edit(shapeNamed(&o.doc, "primary", 0).id)).fill = document.Color.hex(0x00FF00);
+
+    const bytes = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(bytes);
+    try expectContains(bytes, "big = frame : primary {\n  top: 200,\n  height: 80\n  label {contents: \"Big\"}\n}\n");
+    try expectContains(bytes, "  top: 100,\n  fill: #00FF00\n");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "font-size: 30"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "#00FF00"));
+
+    var r = try openOk(bytes);
+    defer r.deinit();
+    for (0..3) |i| try testing.expectEqual(@as(f32, 30), shapeNamed(&r.doc, "label", i).font_size);
+    try testing.expectEqualStrings("Big", shapeNamed(&r.doc, "label", 0).text);
+    try testing.expectEqualStrings("Primary", shapeNamed(&r.doc, "label", 1).text);
+    try testing.expectEqualStrings("Base", shapeNamed(&r.doc, "label", 2).text);
+    // `big` sets no fill of its own, so it follows `primary`.
+    try testing.expectEqual(document.Color.hex(0x00FF00), shapeNamed(&r.doc, "big", 0).fill.?);
+    try testing.expectEqual(document.Color.hex(0x111111), shapeNamed(&r.doc, "base", 0).fill.?);
+}
