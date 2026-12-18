@@ -6,7 +6,7 @@ A design tool built with Zig and NanoUI.
 
 The toolchain comes from [devenv](https://devenv.sh), so everyone gets the same Zig (0.17) and zls, pinned in `devenv.lock`. Install [Nix](https://nixos.org/download) and [devenv](https://devenv.sh/getting-started/), then work from the repository root.
 
-`devenv shell` opens a shell with `zig` and `zls` on the `PATH`. Run Zig commands there:
+`devenv shell` opens a shell with `zig`, `zls` and `codebook-lsp` on the `PATH`. Run Zig commands there:
 
 ```sh
 devenv shell
@@ -17,7 +17,7 @@ zig build test   # run the tests
 
 To run a single command without entering the shell, put it after `--`, such as `devenv shell -- zig build run`.
 
-`devenv test` checks the whole project in one step: it confirms Zig is 0.17, builds the app, runs the tests, and runs the linter. It exits non-zero when any of these fail, so run it before you push.
+`devenv test` checks the whole project in one step: it confirms Zig is 0.17, builds the app, runs the tests, runs the linter, and spell checks the project. It exits non-zero when any of these fail, so run it before you push.
 
 With [direnv](https://direnv.net), the included `.envrc` loads the environment when you enter the directory; run `direnv allow` once.
 
@@ -35,6 +35,32 @@ zig build lint -- --fix                        # apply automatic fixes
 ```
 
 Findings are warnings and do not fail the build. To fail on them, add `-- --max-warnings 0`.
+
+## Spell checking
+
+[Codebook](https://github.com/blopker/codebook) spell checks comments, strings and identifiers. It splits names such as `snapToGrid` or `draw_rect` into words, and it checks prose in Markdown. The devenv shell provides it as `codebook-lsp`, and `devenv test` fails when it finds a word it doesn't know.
+
+```sh
+codebook-lsp lint .                      # check the project, as devenv test does
+codebook-lsp lint --suggest src/app.zig  # check one file and suggest fixes
+codebook-lsp add squircle                # accept a word for this project
+```
+
+Accepted words live in `words` in `codebook.toml`, so add real project terms there (or with `codebook-lsp add`) rather than rewording around them. The same file skips package hashes, hex literals and the lock file. The dictionary is US English. `lint .` follows `.gitignore` and skips dotfiles.
+
+For spelling hints while you type, point your editor's language server at `codebook-lsp serve`, started from the devenv shell so it uses the pinned version. In Zed, install the Codebook extension. It prefers a `codebook-lsp` on the `PATH`. In Neovim, nvim-lspconfig ships a `codebook` config: `vim.lsp.enable('codebook')`. In Helix, add it to the languages you edit in `languages.toml`:
+
+```toml
+[language-server.codebook]
+command = "codebook-lsp"
+args = ["serve"]
+
+[[language]]
+name = "zig"
+language-servers = ["zls", "codebook"]
+```
+
+The editor and `codebook-lsp lint` read the same `codebook.toml`, so a word you accept in the editor also passes `devenv test`.
 
 ## Amp orbs
 

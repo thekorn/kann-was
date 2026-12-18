@@ -1,0 +1,63 @@
+# Codebook spell checker settings: https://github.com/blopker/codebook
+# `codebook-lsp lint` and the editor language server both read this file.
+# Add project words with `codebook-lsp add <word>` or the editor's code action.
+
+words = [
+    "apos",
+    "artboard",
+    "bgra",
+    "bufs",
+    "cflags",
+    "deinit",
+    "devenv",
+    "dialogs",
+    "direnv",
+    "direnvrc",
+    "dtest",
+    "elyx",
+    "envrc",
+    "esc",
+    "euo",
+    "fqx",
+    "grabbable",
+    "kann",
+    "kannwas",
+    "ldflags",
+    "libobjc",
+    "linecap",
+    "linejoin",
+    "lspconfig",
+    "nanoui",
+    "neovim",
+    "nvim",
+    "pipefail",
+    "rects",
+    "rrggbb",
+    "rrggbbaa",
+    "seg",
+    "squircle",
+    "textformat",
+    "trackpad",
+    "tspan",
+    "ui's",
+    "undoable",
+    "zeile",
+    "zig's",
+    "zitiert",
+    "zlinter",
+    "zls",
+    "zon",
+]
+
+# Generated files and this file's own regexes
+ignore_paths = ["devenv.lock", "codebook.toml"]
+
+ignore_patterns = [
+    # Package hashes in build.zig.zon
+    '\.hash = "[^"]*"',
+    # Hex literals, such as the package fingerprint
+    '\b0x[0-9a-fA-F]+\b',
+    # A word right after an escape sequence, such as "\nanything", which
+    # Codebook would otherwise read as one word
+    '\\[nrt][a-zA-Z]+',
+]
