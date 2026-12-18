@@ -482,6 +482,54 @@ test "edits to a chain of components land on the layer that owns them" {
     try testing.expectEqual(document.Color.hex(0x111111), shapeNamed(&r.doc, "base", 0).fill.?);
 }
 
+test "v2 syntax errors name their line and what is wrong" {
+    const head = "kannwas 2\nb = frame {label = text {}}\n";
+    const cases = [_]struct { src: []const u8, err: anyerror, line: usize, subject: []const u8 }{
+        .{ .src = head ++ "artboard {width: 10}\nartboard {width: 20}\n", .err = error.Malformed, .line = 4, .subject = "artboard" },
+        .{ .src = head ++ "x = frame {\n  @if(a)\n}\n", .err = error.Unsupported, .line = 4, .subject = "if" },
+        .{ .src = head ++ "x = frame {5}\n", .err = error.Malformed, .line = 3, .subject = "5" },
+        .{ .src = head ++ "x = frame {left 5}\n", .err = error.Malformed, .line = 3, .subject = "5" },
+        .{ .src = head ++ "x = frame {left: $}\n", .err = error.Malformed, .line = 3, .subject = "$" },
+        .{ .src = head ++ "x = frame {left: 1e999}\n", .err = error.Malformed, .line = 3, .subject = "1e999" },
+        .{ .src = head ++ "x = frame : b.c {}\n", .err = error.Malformed, .line = 3, .subject = "b.c" },
+        .{ .src = head ++ "export = frame {}\n", .err = error.Malformed, .line = 3, .subject = "=" },
+        .{ .src = head ++ "x = frame {a = text {}, a = text {}}\n", .err = error.Malformed, .line = 3, .subject = "a" },
+        .{ .src = head ++ "x = frame : b {label {}, label {}}\n", .err = error.Malformed, .line = 3, .subject = "label" },
+        .{ .src = head ++ "x = frame : b {label {y = text {}}}\n", .err = error.Unsupported, .line = 3, .subject = "y" },
+        .{ .src = head ++ "x = frame : b {\n  label {\n    inner {}\n  }\n}\n", .err = error.UnknownReference, .line = 5, .subject = "inner" },
+        .{ .src = head ++ "x = frame {fill: a.b.c}\n", .err = error.Unsupported, .line = 3, .subject = "a.b.c" },
+        .{ .src = head ++ "x = frame {fill: a.}\n", .err = error.Malformed, .line = 3, .subject = "a." },
+        .{ .src = head ++ "x = text {contents: \"\\q\"}\n", .err = error.Malformed, .line = 3, .subject = "\"\\q\"" },
+        .{ .src = head ++ "x = text {contents: \"\xff\"}\n", .err = error.Malformed, .line = 3, .subject = "" },
+        .{ .src = head ++ "// \xff\nx = frame {}\n", .err = error.Malformed, .line = 3, .subject = "" },
+        .{ .src = head ++ "t = tokens {5: 1}\n", .err = error.Malformed, .line = 3, .subject = "5" },
+        .{ .src = head ++ "t = tokens {a: 1, a: 2}\n", .err = error.Malformed, .line = 3, .subject = "a" },
+        .{ .src = head ++ "t = tokens {on: true}\n", .err = error.TypeMismatch, .line = 3, .subject = "on" },
+        .{ .src = head ++ "t = tokens {side: .left}\n", .err = error.TypeMismatch, .line = 3, .subject = "side" },
+        .{ .src = head ++ "t = tokens {\n  a: b,\n  b: c,\n  c: a\n}\n", .err = error.CircularReference, .line = 4, .subject = "a" },
+        .{ .src = head ++ "c = tokens {ink: #111111}\nartboard {width: c.ink}\n", .err = error.TypeMismatch, .line = 4, .subject = "width" },
+        .{ .src = head ++ "artboard {fill: #FFFFFF}\n", .err = error.Unsupported, .line = 3, .subject = "fill" },
+        .{ .src = head ++ "artboard {width: 0, height: 10}\n", .err = error.Malformed, .line = 3, .subject = "artboard" },
+        .{ .src = head ++ "x = text {font-size: 0}\n", .err = error.Malformed, .line = 3, .subject = "x" },
+        .{ .src = head ++ "x = frame {opacity: 1.5}\n", .err = error.Malformed, .line = 3, .subject = "x" },
+        .{ .src = head ++ "x = frame : b {\n  label {contents: 5}\n}\n", .err = error.TypeMismatch, .line = 4, .subject = "contents" },
+    };
+    for (cases) |c| {
+        var diag: Diagnostics = .{};
+        if (open(testing.allocator, c.src, &diag)) |o| {
+            var opened = o;
+            opened.deinit();
+            std.debug.print("opened:\n{s}\n", .{c.src});
+            return error.TestUnexpectedResult;
+        } else |err| {
+            errdefer std.debug.print("source:\n{s}\ngot {t} at line {d}: {s}\n", .{ c.src, err, diag.line, diag.subject() });
+            try testing.expectEqual(c.err, err);
+            try testing.expectEqual(c.line, diag.line);
+            try testing.expectEqualStrings(c.subject, diag.subject());
+        }
+    }
+}
+
 test "an instance overrides any child of its component, not only the first" {
     const text =
         \\kannwas 2
