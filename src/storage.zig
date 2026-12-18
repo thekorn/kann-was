@@ -179,7 +179,7 @@ fn parseFloat(s: []const u8) ParseError!f32 {
 
 /// Checks the `kannwas <version>` header and returns the remaining text.
 fn parseHeader(bytes: []const u8) ParseError![]const u8 {
-    const nl = std.mem.indexOfScalar(u8, bytes, '\n') orelse bytes.len;
+    const nl = std.mem.findScalar(u8, bytes, '\n') orelse bytes.len;
     const line = std.mem.trimEnd(u8, bytes[0..nl], "\r");
     var it = std.mem.splitScalar(u8, line, ' ');
     if (!std.mem.eql(u8, it.first(), magic)) return error.BadMagic;
@@ -418,7 +418,7 @@ test "strings round trip through escapes" {
     defer out.deinit();
     try out.writer.writeAll("t s=");
     try writeString(&out.writer, original);
-    try testing.expect(std.mem.indexOfScalar(u8, out.written(), '\n') == null);
+    try testing.expect(std.mem.findScalar(u8, out.written(), '\n') == null);
 
     const r = try Record.parse(arena, out.written());
     try testing.expectEqualStrings(original, try r.string("s"));
@@ -633,7 +633,7 @@ test "saveFile and loadFile round trip and replace the old file" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/poster" ++ extension, .{&tmp.sub_path});
+    const path = try testing.allocator.print(".zig-cache/tmp/{s}/poster" ++ extension, .{&tmp.sub_path});
     defer testing.allocator.free(path);
 
     var diag: Diagnostics = .{};
