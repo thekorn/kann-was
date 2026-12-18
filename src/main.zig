@@ -4,8 +4,26 @@ const nanoui = @import("nanoui");
 const App = @import("app.zig").App;
 
 pub const panic = nanoui.panic;
-pub const std_options = nanoui.std_options;
+pub const std_options: std.Options = blk: {
+    var options = nanoui.std_options;
+    if (nanoui.std_options_debug_threaded_io == null) options.logFn = logToStderr;
+    break :blk options;
+};
 pub const std_options_debug_threaded_io = nanoui.std_options_debug_threaded_io;
+
+/// On macOS nanoui leaves std's debug Io to its runtime library, so std.log's
+/// default handler can't compile in the app; write to stderr through libc.
+fn logToStderr(
+    comptime level: std.log.Level,
+    comptime scope: @EnumLiteral(),
+    comptime format: []const u8,
+    args: anytype,
+) void {
+    const prefix = comptime level.asText() ++ (if (scope == .default) ": " else "(" ++ @tagName(scope) ++ "): ");
+    var buf: [512]u8 = undefined;
+    const msg = std.mem.print(&buf, prefix ++ format ++ "\n", args) catch &buf;
+    _ = std.c.write(2, msg.ptr, msg.len);
+}
 
 pub fn main(init: nanoui.Init) void {
     run(init) catch |e| {
