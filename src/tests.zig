@@ -129,6 +129,59 @@ test "a design saves, reopens and exports as SVG" {
     try std.testing.expect(std.mem.find(u8, bytes, "<ellipse") != null);
 }
 
+test "the example designs open and save back unchanged" {
+    const storage = @import("storage.zig");
+    const io = std.testing.io;
+    var dir = try std.Io.Dir.cwd().openDir(io, "examples", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, storage.extension)) continue;
+        count += 1;
+        const bytes = try dir.readFileAlloc(io, entry.name, gpa, .limited(storage.max_file_bytes));
+        defer gpa.free(bytes);
+        var diag: storage.Diagnostics = .{};
+        var o = storage.open(gpa, bytes, &diag) catch |e| {
+            std.debug.print("{s}: line {d} {s}\n", .{ entry.name, diag.line, diag.subject() });
+            return e;
+        };
+        defer o.deinit();
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try storage.save(&o.doc, o.source, &out.writer);
+        try std.testing.expectEqualStrings(bytes, out.written());
+    }
+    try std.testing.expect(count >= 2);
+}
+
+test "new designs save as version 2, and other versions are refused" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const design = try std.mem.print(&buf, ".zig-cache/tmp/{s}/new.kannwas", .{tmp.sub_path});
+    var old_buf: [256]u8 = undefined;
+    const old = try std.mem.print(&old_buf, ".zig-cache/tmp/{s}/old.kannwas", .{tmp.sub_path});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "old.kannwas", .data = "kannwas 1\ndocument width=10 height=10 background=none\n" });
+
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    state.saveTo(design);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, design, gpa, .limited(1 << 20));
+    defer gpa.free(bytes);
+    try std.testing.expect(std.mem.startsWith(u8, bytes, "kannwas 2\n"));
+
+    const count = state.doc.shapes.items.len;
+    state.openPath(old);
+    try std.testing.expectEqualStrings("Couldn't open old.kannwas: uses a format version this kann-was can't read (line 1)", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqual(count, state.doc.shapes.items.len);
+    try std.testing.expectEqualStrings("new.kannwas", std.Io.Dir.path.basename(state.path.?));
+
+    state.openPath(design);
+    try std.testing.expectEqual(count, state.doc.shapes.items.len);
+    try std.testing.expectEqualStrings("Opened new.kannwas", state.status_buf[0..state.status_len]);
+}
+
 test "opening a file that isn't a design keeps the current one" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();

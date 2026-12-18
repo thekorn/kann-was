@@ -25,9 +25,8 @@ pub const App = struct {
     window: ?*nanoui.Window = null,
 
     doc: Document,
-    /// The authored structure of an opened version 2 design, which saving
-    /// writes back; null for version 1 and new designs.
-    source: ?*storage.Source = null,
+    /// The authored structure of the design, which saving writes back.
+    source: *storage.Source,
     cv: canvas.Canvas = .{},
     panels: panels_mod.Panels = .{},
     /// Where the document was opened from or last saved to (owned).
@@ -56,14 +55,16 @@ pub const App = struct {
     title_len: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) !App {
-        var s: App = .{ .gpa = gpa, .io = io, .doc = try Document.example(gpa) };
+        var doc = try Document.example(gpa);
+        errdefer doc.deinit();
+        var s: App = .{ .gpa = gpa, .io = io, .doc = doc, .source = try storage.newSource(gpa) };
         s.setStatus("Example design: draw with R, O and T, select with V", .{});
         return s;
     }
 
     pub fn deinit(s: *App) void {
         s.doc.deinit();
-        if (s.source) |src| src.destroy();
+        s.source.destroy();
         s.panels.deinit();
         s.text_buf.deinit();
         if (s.path) |p| s.gpa.free(p);
@@ -413,7 +414,8 @@ pub const App = struct {
         switch (a) {
             .new => {
                 if (!s.confirmDiscard()) return;
-                s.replaceDocument(.{ .doc = Document.init(s.gpa), .source = null }, null);
+                const src = storage.newSource(s.gpa) catch |e| return s.setStatus("Couldn't start a new design: {t}", .{e});
+                s.replaceDocument(.{ .doc = Document.init(s.gpa), .source = src }, null);
                 s.setStatus("New design", .{});
             },
             .open => {
@@ -471,7 +473,7 @@ pub const App = struct {
         s.pressing = false;
         s.doc.deinit();
         s.doc = opened.doc;
-        if (s.source) |src| src.destroy();
+        s.source.destroy();
         s.source = opened.source;
         s.cv = .{};
         s.saved_revision = s.doc.revision;

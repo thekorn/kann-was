@@ -79,7 +79,7 @@ pub const Diagnostics = struct {
         return d.subject_buf[0..d.subject_len];
     }
 
-    fn set(d: *Diagnostics, line: usize, what: []const u8) void {
+    pub fn set(d: *Diagnostics, line: usize, what: []const u8) void {
         d.line = line;
         d.subject_len = @min(what.len, d.subject_buf.len);
         @memcpy(d.subject_buf[0..d.subject_len], what[0..d.subject_len]);
@@ -285,7 +285,7 @@ const Entry = struct {
     base: Shape = undefined,
 };
 
-/// The authored structure of a version 2 file. It is kept beside the
+/// The authored structure of a design file. It is kept beside the
 /// `Document` it was loaded into and passed back to `write`.
 pub const Source = struct {
     arena_state: std.heap.ArenaAllocator,
@@ -294,7 +294,7 @@ pub const Source = struct {
     trailing: []const []const u8 = &.{},
     entries: std.AutoHashMapUnmanaged(Id, *Entry) = .empty,
 
-    /// An empty source, to save a document as version 2 for the first time.
+    /// An empty source, to save a document for the first time.
     pub fn create(gpa: Allocator) Allocator.Error!*Source {
         const s = try gpa.create(Source);
         s.* = .{ .arena_state = .init(gpa) };

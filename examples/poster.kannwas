@@ -1,13 +1,105 @@
-kannwas 1
-document width=1280 height=800 background=#f5f1eaff next_id=12
-rect id=1 name="Card" x=80 y=80 w=1120 h=640 fill=#ffffffff stroke=#e4ded3ff stroke_width=1 opacity=1 corner_radius=32 visible=true locked=false
-ellipse id=2 name="Halo" x=700 y=120 w=440 h=440 fill=none stroke=#ff6b4aff stroke_width=2 opacity=0.4 visible=true locked=false
-ellipse id=3 name="Sun" x=760 y=180 w=320 h=320 fill=#ff6b4aff stroke=none stroke_width=0 opacity=1 visible=true locked=false
-rect id=4 name="Hill" x=700 y=420 w=440 h=220 fill=#2d4a3eff stroke=none stroke_width=0 opacity=1 corner_radius=24 visible=true locked=false
-ellipse id=5 name="Moon" x=1060 y=150 w=56 h=56 fill=#f2c14eff stroke=none stroke_width=0 opacity=1 visible=true locked=false
-text id=6 name="Eyebrow" x=160 y=200 w=480 h=24 fill=#ff6b4aff stroke=none stroke_width=0 opacity=1 text="KANN WAS · DESIGN STUDIO" font_size=16 text_align=left visible=true locked=false
-text id=7 name="Title" x=160 y=240 w=520 h=84 fill=#1f1b16ff stroke=none stroke_width=0 opacity=1 text="Design anything." font_size=64 text_align=left visible=true locked=false
-text id=8 name="Body" x=160 y=344 w=500 h=64 fill=#6b645aff stroke=none stroke_width=0 opacity=1 text="Draw shapes, set type, then move,\nrestyle and reorder every layer." font_size=20 text_align=left visible=true locked=false
-rect id=9 name="Button" x=160 y=460 w=220 h=64 fill=#1f1b16ff stroke=none stroke_width=0 opacity=1 corner_radius=32 visible=true locked=false
-text id=10 name="Button label" x=160 y=480 w=220 h=24 fill=#ffffffff stroke=none stroke_width=0 opacity=1 text="Start editing" font_size=20 text_align=center visible=true locked=false
-text id=11 name="Footnote" x=160 y=640 w=400 h=20 fill=#a39b8fff stroke=none stroke_width=0 opacity=1 text="Made with Zig and NanoUI" font_size=14 text_align=left visible=true locked=false
+kannwas 2
+
+artboard {background: #F5F1EA}
+
+card = frame {
+  name: "Card",
+  left: 80,
+  top: 80,
+  width: 1120,
+  height: 640,
+  fill: #FFFFFF,
+  stroke: #E4DED3,
+  stroke-width: 1,
+  corner-radius: 32
+}
+
+halo = ellipse {
+  name: "Halo",
+  left: 700,
+  top: 120,
+  width: 440,
+  height: 440,
+  stroke: #FF6B4A,
+  stroke-width: 2,
+  opacity: 0.4
+}
+
+sun = ellipse {name: "Sun", left: 760, top: 180, width: 320, height: 320, fill: #FF6B4A}
+
+hill = frame {
+  name: "Hill",
+  left: 700,
+  top: 420,
+  width: 440,
+  height: 220,
+  fill: #2D4A3E,
+  corner-radius: 24
+}
+
+moon = ellipse {name: "Moon", left: 1060, top: 150, width: 56, height: 56, fill: #F2C14E}
+
+eyebrow = text {
+  name: "Eyebrow",
+  left: 160,
+  top: 200,
+  width: 480,
+  height: 24,
+  contents: "KANN WAS · DESIGN STUDIO",
+  fill: #FF6B4A
+}
+
+title = text {
+  name: "Title",
+  left: 160,
+  top: 240,
+  width: 520,
+  height: 84,
+  contents: "Design anything.",
+  font-size: 64,
+  fill: #1F1B16
+}
+
+body = text {
+  name: "Body",
+  left: 160,
+  top: 344,
+  width: 500,
+  height: 64,
+  contents: "Draw shapes, set type, then move,\nrestyle and reorder every layer.",
+  font-size: 20,
+  fill: #6B645A
+}
+
+button = frame {
+  name: "Button",
+  left: 160,
+  top: 460,
+  width: 220,
+  height: 64,
+  fill: #1F1B16,
+  corner-radius: 32
+}
+
+button-label = text {
+  name: "Button label",
+  left: 160,
+  top: 480,
+  width: 220,
+  height: 24,
+  contents: "Start editing",
+  font-size: 20,
+  align: .center,
+  fill: #FFFFFF
+}
+
+footnote = text {
+  name: "Footnote",
+  left: 160,
+  top: 640,
+  width: 400,
+  height: 20,
+  contents: "Made with Zig and NanoUI",
+  font-size: 14,
+  fill: #A39B8F
+}

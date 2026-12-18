@@ -1248,11 +1248,7 @@ pub const Features = struct {
         const an = f.an;
         var out: std.ArrayList(Diagnostic) = .empty;
         if (an.version != 2) {
-            const msg = if (an.version == 1)
-                "kannwas-lsp understands version 2 designs; this file is version 1."
-            else
-                "A design starts with the line `kannwas 2`.";
-            try out.append(f.a(), .{ .range = an.range(an.lineSpan(0)), .severity = if (an.version == 1) 3 else 1, .message = msg });
+            try out.append(f.a(), .{ .range = an.range(an.lineSpan(0)), .severity = 1, .message = "A design starts with the line `kannwas 2`." });
             return out.items;
         }
         for (an.occurrences.items) |o| if (o.target == .unknown) {
@@ -1272,7 +1268,7 @@ pub const Features = struct {
         if (storage.open(gpa, an.text, &diag)) |opened| {
             var doc = opened.doc;
             doc.deinit();
-            if (opened.source) |s| s.destroy();
+            opened.source.destroy();
         } else |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const line = if (diag.line > 0) diag.line - 1 else 0;
