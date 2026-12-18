@@ -8,6 +8,7 @@ words = [
     "atexit",
     "bgra",
     "bufs",
+    "bytewise",
     "cdylib",
     "cflags",
     "consolas",
@@ -32,14 +33,20 @@ words = [
     "ericsssan",
     "esc",
     "euo",
+    "fflate",
     "ffuzz",
+    "figma",
+    "figma's",
     "fileset",
     "fixup",
+    "flate",
     "fqx",
     "futex",
+    "fzstd",
     "gesturechange",
     "gesturestart",
     "grabbable",
+    "guids",
     "highp",
     "iend",
     "ihdr",
@@ -84,8 +91,10 @@ words = [
     "ui's",
     "undoable",
     "vao",
+    "varints",
     "wasip",
     "webgl",
+    "xyz",
     "zcov",
     "zeile",
     "zig's",
@@ -93,6 +102,8 @@ words = [
     "zlinter",
     "zls",
     "zon",
+    "zstandard",
+    "zstd",
 ]
 
 # Generated files and this file's own regexes
@@ -102,6 +113,8 @@ ignore_paths = [
     "codebook.toml",
     "tree-sitter-kannwas/src/**",
     "editors/zed/Cargo.lock",
+    # Third-party license text
+    "src/testdata/fig/LICENSE",
 ]
 
 ignore_patterns = [
