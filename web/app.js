@@ -254,7 +254,7 @@ function wireKeys() {
     // A focused field keeps plain keys; file shortcuts still work there.
     if (inField(e) && !((e.ctrlKey || e.metaKey) && /^[sone]$/i.test(e.key))) return;
     if (e.key === " ") spaceDown = true;
-    const r = editor.keyDown(e.key, mods(e));
+    const r = editor.keyDown(e.key, mods(e), ...viewSize());
     if (!r.handled) return;
     e.preventDefault();
     if (r.action) runAction(r.action);

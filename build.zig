@@ -44,6 +44,27 @@ pub fn build(b: *std.Build) void {
     snapshot.addPassthruArgs();
     b.step("snapshot", "Render the editor offscreen to a PNG (-- out.png [design.kannwas])").dependOn(&snapshot.step);
 
+    // The web editor: the document and canvas logic compiled to WebAssembly,
+    // next to the JavaScript UI and WebGL renderer in web/. It is part of the
+    // install step, so `zig build` catches a broken web build too. Serve
+    // zig-out/web/ with any static file server.
+    const wasm = b.addExecutable(.{
+        .name = "kann-was",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wasm.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    // No main: the browser calls the exported functions.
+    wasm.entry = .disabled;
+    wasm.rdynamic = true;
+    const web_dir: std.Build.InstallDir = .{ .custom = "web" };
+    const web = b.step("web", "Build the web editor into zig-out/web/");
+    web.dependOn(&b.addInstallArtifact(wasm, .{ .dest_dir = .{ .override = web_dir } }).step);
+    web.dependOn(&b.addInstallDirectory(.{ .source_dir = b.path("web"), .install_dir = web_dir, .install_subdir = "" }).step);
+    b.getInstallStep().dependOn(web);
+
     // Tests render views offscreen with ui.Tester: no window opens.
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
