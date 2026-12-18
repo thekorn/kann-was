@@ -44,6 +44,19 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lsp);
     b.step("lsp", "Build the language server into zig-out/bin/").dependOn(&b.addInstallArtifact(lsp, .{}).step);
 
+    // The stdio MCP server for agents, which relays to an editor started
+    // with --mcp. libc for the socket directory's owner and mode checks.
+    const mcp_bridge = b.addExecutable(.{
+        .name = "kann-was-mcp",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mcp_bridge.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    b.installArtifact(mcp_bridge);
+
     // The editor rendered offscreen to a PNG: `zig build snapshot -- out.png`.
     const snapshot = b.addRunArtifact(b.addExecutable(.{
         .name = "kann-was-snapshot",
