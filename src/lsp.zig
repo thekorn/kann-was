@@ -1057,7 +1057,9 @@ pub const Features = struct {
 
     // ---- completion
 
-    pub fn complete(f: Features, pos: u32) (Allocator.Error || Io.Writer.Error)![]CompletionItem {
+    /// Completions at `pos`. `space` says a typed space asked for them,
+    /// which only `=` and `:` before it answer.
+    pub fn complete(f: Features, pos: u32, space: bool) (Allocator.Error || Io.Writer.Error)![]CompletionItem {
         const an = f.an;
         var c: Completer = .{ .f = f, .pos = pos, .start = pos };
         if (an.version != 2) return c.out.items;
@@ -1081,6 +1083,7 @@ pub const Features = struct {
         }
         const block = an.blockAt(c.start);
         const prev = before[0];
+        if (space and (prefix.len > 0 or prev == null or (prev.?.tag != .colon and prev.?.tag != .equals))) return c.out.items;
 
         if (prev != null and prev.?.tag == .colon) {
             const key = before[1] orelse return c.out.items;
@@ -1360,13 +1363,18 @@ const Completer = struct {
     /// Values for a property of type `t`: literals and every token that
     /// resolves to that type.
     fn values(c: *Completer, t: Key.Type, prefix: []const u8) (Allocator.Error || Io.Writer.Error)!void {
-        switch (t) {
+        const literals = c.out.items.len;
+        // `colors.` asks for a token: no literals then.
+        const dot = std.mem.findScalar(u8, prefix, '.');
+        if (dot == null or dot == 0) switch (t) {
             .color => try c.word("none", item_kind.keyword, "no color", null),
             .boolean => for ([_][]const u8{ "true", "false" }) |w| try c.word(w, item_kind.keyword, null, null),
             .text_align => for ([_][]const u8{ ".left", ".center", ".right" }) |w|
                 try c.word(w, item_kind.enum_member, "alignment", keywordDoc(w)),
             .number, .string => {},
-        }
+        };
+        // Literals sort after the tokens.
+        for (c.out.items[literals..]) |*it| it.sort_text = try c.f.a().print("9{s}", .{it.label});
         try c.tokens(t, null, "", prefix);
     }
 
@@ -1498,7 +1506,7 @@ pub const Server = struct {
                 .capabilities = .{
                     .positionEncoding = "utf-16",
                     .textDocumentSync = .{ .openClose = true, .change = 1 },
-                    .completionProvider = .{ .triggerCharacters = &[_][]const u8{ ".", ":" } },
+                    .completionProvider = .{ .triggerCharacters = &[_][]const u8{ ".", ":", " " } },
                     .hoverProvider = true,
                     .definitionProvider = true,
                     .referencesProvider = true,
@@ -1551,7 +1559,9 @@ pub const Server = struct {
         }) else 0;
 
         if (matches(method, "textDocument/completion")) {
-            try s.reply(w, req_id, .{ .isIncomplete = false, .items = try f.complete(pos) });
+            const ctx = get(params, "context") orelse json_null;
+            const triggered_by_space = if (str(get(ctx, "triggerCharacter"))) |ch| matches(ch, " ") else false;
+            try s.reply(w, req_id, .{ .isIncomplete = false, .items = try f.complete(pos, triggered_by_space) });
         } else if (matches(method, "textDocument/hover")) {
             if (try f.hover(pos)) |md| {
                 try s.reply(w, req_id, .{ .contents = Markup{ .value = md } });
@@ -1665,10 +1675,21 @@ const sample =
 
 /// Completion labels at the `|` in `text`.
 fn labelsAt(a: Allocator, text: []const u8) ![]const []const u8 {
+    return labelsAfter(a, text, false);
+}
+
+/// Like `labelsAt`, with `space` set as when a typed space triggers it;
+/// sorted the way editors sort them.
+fn labelsAfter(a: Allocator, text: []const u8, space: bool) ![]const []const u8 {
     const i = std.mem.findScalar(u8, text, '|').?;
     const t = try std.mem.concat(a, u8, &.{ text[0..i], text[i + 1 ..] });
     var an: Analysis = try .init(a, t);
-    const items = try (Features{ .an = &an, .uri = "" }).complete(@intCast(i));
+    const items = try (Features{ .an = &an, .uri = "" }).complete(@intCast(i), space);
+    std.mem.sort(CompletionItem, items, {}, struct {
+        fn less(_: void, x: CompletionItem, y: CompletionItem) bool {
+            return std.mem.order(u8, x.sort_text orelse x.label, y.sort_text orelse y.label) == .lt;
+        }
+    }.less);
     const out = try a.alloc([]const u8, items.len);
     for (items, out) |it, *o| o.* = it.label;
     return out;
@@ -1713,6 +1734,16 @@ test "completion offers what fits where the cursor is in half-typed text" {
     // After `frame :` only frame components, without the one being declared.
     l = try labelsAt(a, sample ++ "pill = frame : |");
     try expectLabels(&.{ "button", "ok" }, l);
+    // A typed space asks again right after `:` or `=`, and nowhere else.
+    l = try labelsAfter(a, sample ++ "pill = frame : |", true);
+    try expectLabels(&.{ "button", "ok" }, l);
+    l = try labelsAfter(a, try insertAt(a, "dot = ellipse {width: 10,", " |"), true);
+    try testing.expectEqual(0, l.len);
+    // After `colors.` only its tokens; before a group, `none` comes last.
+    l = try labelsAt(a, try insertAt(a, "dot = ellipse {", "\n  fill: colors.|\n"));
+    try expectLabels(&.{ "colors.accent", "colors.coral", "colors.ink" }, l);
+    l = try labelsAt(a, try insertAt(a, "dot = ellipse {", "\n  fill: |\n"));
+    try testing.expectEqualStrings("none", l[l.len - 1]);
     // Nothing inside strings and comments.
     l = try labelsAt(a, try insertAt(a, "// A pill", " |"));
     try testing.expectEqual(0, l.len);
