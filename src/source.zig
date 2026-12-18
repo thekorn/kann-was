@@ -93,7 +93,8 @@ const max_depth = 64;
 
 // ---- syntax tree -------------------------------------------------------
 
-const Key = enum {
+/// A property a layer or the artboard can set. Shared with the language server.
+pub const Key = enum {
     name,
     left,
     top,
@@ -111,9 +112,9 @@ const Key = enum {
     locked,
     background,
 
-    const Type = enum { number, color, string, text_align, boolean };
+    pub const Type = enum { number, color, string, text_align, boolean };
 
-    fn text(k: Key) []const u8 {
+    pub fn text(k: Key) []const u8 {
         return switch (k) {
             .stroke_width => "stroke-width",
             .corner_radius => "corner-radius",
@@ -122,14 +123,14 @@ const Key = enum {
         };
     }
 
-    fn parse(s: []const u8) ?Key {
+    pub fn parse(s: []const u8) ?Key {
         inline for (comptime std.enums.values(Key)) |k| {
             if (std.mem.eql(u8, s, k.text())) return k;
         }
         return null;
     }
 
-    fn valueType(k: Key) Type {
+    pub fn valueType(k: Key) Type {
         return switch (k) {
             .name, .contents => .string,
             .fill, .stroke, .background => .color,
@@ -140,7 +141,7 @@ const Key = enum {
     }
 
     /// Whether a layer of `kind` may set this key; null is the artboard.
-    fn allowed(k: Key, kind: ?Kind) bool {
+    pub fn allowed(k: Key, kind: ?Kind) bool {
         const layer = kind orelse return k == .width or k == .height or k == .background;
         return switch (k) {
             .background => false,
@@ -635,7 +636,7 @@ fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
 }
 
-fn parseKind(s: []const u8) ?Kind {
+pub fn parseKind(s: []const u8) ?Kind {
     if (std.mem.eql(u8, s, "frame")) return .rect;
     if (std.mem.eql(u8, s, "ellipse")) return .ellipse;
     if (std.mem.eql(u8, s, "text")) return .text;
@@ -651,7 +652,7 @@ fn kindText(k: Kind) []const u8 {
 }
 
 /// `#RGB`, `#RRGGBB` or `#RRGGBBAA`.
-fn parseColor(s: []const u8) ?Color {
+pub fn parseColor(s: []const u8) ?Color {
     if (s.len < 1 or s[0] != '#') return null;
     const h = s[1..];
     const v = std.fmt.parseInt(u32, h, 16) catch return null;

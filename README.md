@@ -59,6 +59,31 @@ The editor still works on a flat list of layers, so saving merges your edits bac
 
 The editor refuses any file it couldn't save without losing something, and names the line and the reason. That includes unknown or circular references, values of the wrong type, and Elyx constructs it can't keep yet, such as `import`, `@variants` or `padding`. Version 1 files, with one shape per line, still open, and save as version 1. New designs are saved as version 1 for now.
 
+## Editing designs in Zed
+
+`editors/zed` is a [Zed](https://zed.dev) extension for version 2 `.kannwas` files. It highlights them with the Tree-sitter grammar in `tree-sitter-kannwas`, lists token groups and nested layers in the outline (⌘⇧O or Ctrl-Shift-O), matches and indents braces, and toggles `//` comments. With the language server `kannwas-lsp` it also shows a swatch next to every color, including token references such as `colors.accent`, previews colors in hovers and completions, completes properties, tokens, components and override blocks as you type, finds definitions and references, and reports the same errors the editor would refuse a file for. Version 1 files are not supported.
+
+The extension isn't in Zed's registry, so install it from your checkout as a dev extension. Zed doesn't need Rust for it:
+
+1. In the devenv shell, run `just zed-extension`. It builds `kannwas-lsp` into `zig-out/bin`, compiles the extension, and stages it in `zig-out/zed-kannwas`.
+2. In Zed, run **zed: install dev extension** from the command palette and pick `zig-out/zed-kannwas`. The first install downloads Zed's WebAssembly C compiler to build the grammar, which takes a few seconds.
+3. Open a `.kannwas` file. If Zed opened the project in Restricted Mode, choose **Trust and Continue**, because Restricted Mode doesn't start language servers.
+
+The staged extension reads the grammar from your checkout at the commit you staged, so it works without access to the private repository and with commits you haven't pushed. After pulling or changing the grammar, run `just zed-extension` again and then **zed: rebuild dev extension**. The highlight and outline queries in `editors/zed/languages` are linked, so changes to them need only the rebuild. After rebuilding `kannwas-lsp`, run **editor: restart language server**.
+
+Zed looks for `kannwas-lsp` in the Zed setting `lsp.kannwas-lsp.binary.path`, then on the project's `PATH`, then in the project's `zig-out/bin`. In this repository the last one finds it after `zig build`. For designs elsewhere, put it on your `PATH`, for example with `nix profile install git+ssh://git@github.com/thekorn/kann-was`, or point the setting at it:
+
+```json
+{
+  "lsp": {
+    "kannwas-lsp": { "binary": { "path": "/path/to/kann-was/zig-out/bin/kannwas-lsp" } }
+  },
+  "lsp_document_colors": "inlay"
+}
+```
+
+`lsp_document_colors` chooses how Zed draws colors: `inlay` (a swatch before the color, the default), `background`, `border`, or `none`. If your settings limit `language_servers`, as this repository's `.zed/settings.json` does for Zig, add `kannwas-lsp` to the list for the `Kannwas` language.
+
 ## Development environment
 
 The toolchain comes from [devenv](https://devenv.sh), so everyone gets the same Zig (0.17) and zls, pinned in `devenv.lock`. Install [Nix](https://nixos.org/download) and [devenv](https://devenv.sh/getting-started/), then work from the repository root.
