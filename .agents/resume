@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Loads the devenv environment (Zig 0.17, zls) into login shells started in
+# this repository, which covers agent shells and supervised services.
+# ~/.bash_profile is reset with each snapshot, so this runs on every resume.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+marker="# kann-was devenv shell"
+if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
+  cat >>"$HOME/.bash_profile" <<EOF
+
+$marker
+if [[ -z "\${DEVENV_ROOT:-}" && ( "\$PWD" == "$repo_root" || "\$PWD" == "$repo_root"/* ) ]]; then
+  eval "\$(cd "$repo_root" && "\$HOME/.nix-profile/bin/devenv" print-dev-env 2>/dev/null)"
+fi
+EOF
+fi

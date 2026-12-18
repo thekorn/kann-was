@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb with the same toolchain as local development:
+# devenv on top of the orb's Nix, then the devenv shell from devenv.lock
+# (Zig 0.17, zls) and a warm Zig cache. Safe to rerun.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+step() {
+  printf '\n==> %s\n' "$1"
+  local start=$SECONDS
+  "${@:2}"
+  printf '    (%ss)\n' "$((SECONDS - start))"
+}
+
+export PATH="$HOME/.nix-profile/bin:$PATH"
+if ! command -v nix >/dev/null; then
+  echo "Nix is missing from the orb image; install it before running this setup." >&2
+  exit 1
+fi
+
+install_devenv() {
+  if command -v devenv >/dev/null; then
+    devenv version
+    return
+  fi
+  # Same nixpkgs revision as devenv.lock, so devenv and the shell match.
+  local rev
+  rev=$(jq -r '.nodes.nixpkgs.locked.rev' devenv.lock)
+  nix profile add "github:NixOS/nixpkgs/$rev#devenv"
+}
+
+step "Install devenv" install_devenv
+step "Build devenv shell" devenv shell -- zig version
+# Warms ~/.cache/zig and .zig-cache for the snapshot. A broken build on main
+# must not block orb startup, so this step only warns.
+step "Warm Zig cache" bash -c 'devenv shell -- zig build || echo "warning: zig build failed" >&2'
