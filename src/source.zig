@@ -1244,6 +1244,12 @@ const Merge = struct {
             const copy = try m.tmp.create(Node);
             copy.* = o.node.*;
             copy.name = try m.uniqueName(o.node.name, list.items);
+            // The layer keeps the name the editor shows.
+            if (copy.kind != null and copy.prop(.name) == null) {
+                copy.props = .empty;
+                try copy.props.append(m.tmp, .{ .key = .name, .value = .{ .string = o.node.name } });
+                try copy.props.appendSlice(m.tmp, o.node.props.items);
+            }
             o.node = copy;
         }
         for (list.items) |o| try m.arrange(&o.children, o.node.kind != null and o.node.base == null, null);

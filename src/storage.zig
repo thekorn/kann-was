@@ -678,3 +678,37 @@ test "artboard edits keep the token references they did not change" {
     defer testing.allocator.free(grown);
     try testing.expectEqualStrings("kannwas 2\n\nartboard {height: 900}\n\nx = frame {width: 1, height: 1}\n", grown);
 }
+
+test "a layer moved up beside one of the same name keeps its name in the editor" {
+    const text =
+        \\kannwas 2
+        \\
+        \\title = text {width: 100, height: 20, contents: "Top"}
+        \\
+        \\card = frame {
+        \\  left: 50,
+        \\  top: 60,
+        \\  width: 300,
+        \\  height: 200
+        \\
+        \\  title = text {left: 10, top: 10, width: 100, height: 20, contents: "Inner"}
+        \\}
+        \\
+    ;
+    var o = try openOk(text);
+    defer o.deinit();
+    try o.doc.remove(shapeNamed(&o.doc, "card", 0).id);
+
+    const bytes = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(bytes);
+    try expectContains(bytes, "\ntitle-2 = text {\n  name: \"title\",\n  left: 60,\n  top: 70,\n");
+    var r = try openOk(bytes);
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 2), r.doc.shapes.items.len);
+    const inner = shapeNamed(&r.doc, "title", 1);
+    try testing.expectEqualStrings("Inner", inner.text);
+    try testing.expectEqual(@as(f32, 60), inner.x);
+    try testing.expectEqual(@as(f32, 70), inner.y);
+    try testing.expect(inner.parent == null);
+    try testing.expectEqualStrings("Top", shapeNamed(&r.doc, "title", 0).text);
+}
