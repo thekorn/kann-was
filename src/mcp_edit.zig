@@ -543,29 +543,37 @@ fn applyStyle(c: *Ctx, args: Args, id: Id) Failure!void {
 
     if (try args.string("name")) |name| {
         if (name.len == 0) return c.fail("a layer's name can't be empty", .{});
-        try must(d.setName(id, name));
+        if (!std.mem.eql(u8, name, shapeOf(c, id).name)) try must(d.setName(id, name));
     }
-    if (try args.string("text")) |text| try must(d.setText(id, text));
+    if (try args.string("text")) |text| if (!std.mem.eql(u8, text, shapeOf(c, id).text)) try must(d.setText(id, text));
     const x = try args.number("x");
     const y = try args.number("y");
     if (x != null or y != null) {
         const s = shapeOf(c, id);
         try must(d.moveTo(id, x orelse s.x, y orelse s.y));
     }
-    if (try args.atLeast("width", 0, false)) |w| (try must(d.edit(id))).w = w;
-    if (try args.atLeast("height", 0, false)) |h| (try must(d.edit(id))).h = h;
-    if (try args.color("fill")) |fill| (try must(d.edit(id))).fill = fill;
-    if (try args.color("stroke")) |stroke| (try must(d.edit(id))).stroke = stroke;
-    if (try args.atLeast("stroke_width", 0, false)) |sw| (try must(d.edit(id))).stroke_width = sw;
+    if (try args.atLeast("width", 0, false)) |w| try setField(c, id, "w", w);
+    if (try args.atLeast("height", 0, false)) |h| try setField(c, id, "h", h);
+    if (try args.color("fill")) |fill| try setField(c, id, "fill", fill);
+    if (try args.color("stroke")) |stroke| try setField(c, id, "stroke", stroke);
+    if (try args.atLeast("stroke_width", 0, false)) |sw| try setField(c, id, "stroke_width", sw);
     if (try args.atLeast("opacity", 0, false)) |o| {
         if (o > 1) return c.fail("opacity must be at most 1, not {d}", .{o});
-        (try must(d.edit(id))).opacity = o;
+        try setField(c, id, "opacity", o);
     }
-    if (try args.atLeast("corner_radius", 0, false)) |r| (try must(d.edit(id))).corner_radius = r;
-    if (try args.atLeast("font_size", 0, true)) |f| (try must(d.edit(id))).font_size = f;
-    if (try args.oneOf(TextAlign, "align")) |a| (try must(d.edit(id))).text_align = a;
-    if (try args.boolean("visible")) |v| (try must(d.edit(id))).visible = v;
-    if (try args.boolean("locked")) |v| (try must(d.edit(id))).locked = v;
+    if (try args.atLeast("corner_radius", 0, false)) |r| try setField(c, id, "corner_radius", r);
+    if (try args.atLeast("font_size", 0, true)) |f| try setField(c, id, "font_size", f);
+    if (try args.oneOf(TextAlign, "align")) |a| try setField(c, id, "text_align", a);
+    if (try args.boolean("visible")) |v| try setField(c, id, "visible", v);
+    if (try args.boolean("locked")) |v| try setField(c, id, "locked", v);
+}
+
+/// Sets a field only when it differs, so setting a value the layer already
+/// has records no change.
+fn setField(c: *Ctx, id: Id, comptime name: []const u8, value: @FieldType(Shape, name)) Failure!void {
+    if (std.meta.eql(@field(shapeOf(c, id).*, name), value)) return;
+    const s = try must(c.doc.edit(id));
+    @field(s.*, name) = value;
 }
 
 fn update(c: *Ctx, args: Args) Failure!void {
@@ -1272,4 +1280,29 @@ test "running out of memory mid-batch leaks nothing and leaves the design whole"
             try testing.expect(r == .ok);
         }
     }.run, .{});
+}
+
+test "setting values a layer already has records no change and keeps redo" {
+    const h = try Harness.open(testing.allocator, null);
+    defer h.deinit();
+    const d = h.live.doc;
+    _ = try h.ok("create_layer", "{\"kind\":\"frame\",\"name\":\"A\",\"x\":10,\"y\":20}");
+    _ = try h.ok("update_layer", "{\"id\":1,\"fill\":\"#000000\"}");
+    try testing.expect(field(try h.ok("undo", "{}"), "can_redo").bool);
+    const steps = d.undo_stack.items.len;
+    const revision = d.revision;
+
+    // Each of these names what the design already is.
+    _ = try h.ok("update_layer", "{\"id\":1,\"name\":\"A\",\"x\":10,\"y\":20,\"width\":100,\"fill\":\"#D9D4CC\",\"corner_radius\":8,\"visible\":true,\"locked\":false}");
+    _ = try h.ok("set_canvas", "{\"width\":1280,\"background\":\"#FFFFFF\"}");
+    _ = try h.ok("set_parent", "{\"id\":1,\"parent\":null}");
+    _ = try h.ok("reorder_layer", "{\"id\":1,\"position\":\"front\"}");
+    _ = try h.ok("move_layers", "{\"ids\":[1]}");
+    try testing.expectEqual(steps, d.undo_stack.items.len);
+    try testing.expectEqual(revision, d.revision);
+
+    // So the undone change can still come back.
+    const redone = try h.ok("redo", "{}");
+    try testing.expect(field(redone, "changed").bool and !field(redone, "can_redo").bool);
+    try testing.expectEqual(Color.hex(0x000000), d.find(1).?.fill.?);
 }
