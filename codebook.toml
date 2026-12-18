@@ -13,17 +13,21 @@ words = [
     "dialogs",
     "direnv",
     "direnvrc",
+    "dlopen",
     "dtest",
     "elyx",
     "envrc",
     "esc",
     "euo",
+    "fileset",
+    "fixup",
     "fqx",
     "grabbable",
     "kann",
     "kannwas",
     "ldflags",
     "libobjc",
+    "libx",
     "linecap",
     "linejoin",
     "lspconfig",
@@ -51,7 +55,7 @@ words = [
 ]
 
 # Generated files and this file's own regexes
-ignore_paths = ["devenv.lock", "codebook.toml"]
+ignore_paths = ["devenv.lock", "flake.lock", "codebook.toml"]
 
 ignore_patterns = [
     # Package hashes in build.zig.zon
