@@ -9,6 +9,7 @@ test {
     _ = @import("document.zig");
     _ = @import("canvas.zig");
     _ = @import("storage.zig");
+    _ = @import("svg.zig");
 }
 
 test "the editor shell renders its regions offscreen" {

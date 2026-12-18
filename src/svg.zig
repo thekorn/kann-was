@@ -1,0 +1,339 @@
+//! SVG export of a whole document: a standalone SVG 1.1 file sized to the
+//! artboard, with every visible shape in paint order (bottom first).
+//!
+//! Mapping from the document model:
+//! - Colors become `#rrggbb`; alpha below 255 becomes fill-opacity or
+//!   stroke-opacity. A null fill becomes `fill="none"` (SVG defaults to
+//!   black), and a stroke is written only when it has a color and a width.
+//! - Shape opacity below 1 becomes `opacity`. Hidden shapes are skipped.
+//! - Corner radius is clamped to half the shorter side, as SVG does for rx.
+//! - Text hangs from the top of its bounds (dominant-baseline
+//!   text-before-edge), is anchored at the left, center or right of `w`,
+//!   keeps repeated spaces, and starts a new line at 1.2 × font size for
+//!   every '\n'.
+
+const std = @import("std");
+const document = @import("document.zig");
+const Document = document.Document;
+const Shape = document.Shape;
+const Color = document.Color;
+const Writer = std.Io.Writer;
+
+pub const font_family = "Inter, Helvetica, Arial, sans-serif";
+pub const line_height = 1.2;
+
+/// Writes `doc` as a standalone SVG document.
+pub fn write(w: *Writer, doc: *const Document) Writer.Error!void {
+    try w.writeAll("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"");
+    try writeNum(w, doc.width);
+    try w.writeAll("\" height=\"");
+    try writeNum(w, doc.height);
+    try w.writeAll("\" viewBox=\"0 0 ");
+    try writeNum(w, doc.width);
+    try w.writeAll(" ");
+    try writeNum(w, doc.height);
+    try w.writeAll("\">\n");
+    if (doc.background) |bg| {
+        try w.writeAll("<rect width=\"100%\" height=\"100%\"");
+        try writePaint(w, "fill", bg);
+        try w.writeAll("/>\n");
+    }
+    for (doc.shapes.items) |s| {
+        if (s.visible) try writeShape(w, s);
+    }
+    try w.writeAll("</svg>\n");
+}
+
+/// Returns `doc` as an SVG document owned by the caller.
+pub fn allocPrint(gpa: std.mem.Allocator, doc: *const Document) std.mem.Allocator.Error![]u8 {
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    write(&out.writer, doc) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeShape(w: *Writer, s: Shape) Writer.Error!void {
+    switch (s.kind) {
+        .rect => {
+            try w.writeAll("<rect");
+            try writeAttr(w, "x", s.x);
+            try writeAttr(w, "y", s.y);
+            try writeAttr(w, "width", s.w);
+            try writeAttr(w, "height", s.h);
+            const r = std.math.clamp(s.corner_radius, 0, @min(s.w, s.h) / 2);
+            if (r > 0) try writeAttr(w, "rx", r);
+        },
+        .ellipse => {
+            try w.writeAll("<ellipse");
+            try writeAttr(w, "cx", s.x + s.w / 2);
+            try writeAttr(w, "cy", s.y + s.h / 2);
+            try writeAttr(w, "rx", s.w / 2);
+            try writeAttr(w, "ry", s.h / 2);
+        },
+        .text => {
+            const anchor_x, const anchor = switch (s.text_align) {
+                .left => .{ s.x, "start" },
+                .center => .{ s.x + s.w / 2, "middle" },
+                .right => .{ s.x + s.w, "end" },
+            };
+            try w.writeAll("<text xml:space=\"preserve\"");
+            try writeAttr(w, "x", anchor_x);
+            try writeAttr(w, "y", s.y);
+            try writeAttr(w, "font-size", s.font_size);
+            try w.print(" font-family=\"{s}\" text-anchor=\"{s}\" dominant-baseline=\"text-before-edge\"", .{ font_family, anchor });
+        },
+    }
+    try writeStyle(w, s);
+    if (s.kind != .text) return w.writeAll("/>\n");
+
+    try w.writeAll(">");
+    if (std.mem.indexOfScalar(u8, s.text, '\n') == null) {
+        try writeEscaped(w, s.text);
+    } else {
+        const anchor_x = switch (s.text_align) {
+            .left => s.x,
+            .center => s.x + s.w / 2,
+            .right => s.x + s.w,
+        };
+        var lines = std.mem.splitScalar(u8, s.text, '\n');
+        var first = true;
+        while (lines.next()) |line| {
+            try w.writeAll("<tspan");
+            try writeAttr(w, "x", anchor_x);
+            try writeAttr(w, "dy", if (first) 0 else s.font_size * line_height);
+            try w.writeAll(">");
+            try writeEscaped(w, std.mem.trimEnd(u8, line, "\r"));
+            try w.writeAll("</tspan>");
+            first = false;
+        }
+    }
+    try w.writeAll("</text>\n");
+}
+
+fn writeStyle(w: *Writer, s: Shape) Writer.Error!void {
+    if (s.fill) |c| try writePaint(w, "fill", c) else try w.writeAll(" fill=\"none\"");
+    if (s.stroke) |c| if (s.stroke_width > 0) {
+        try writePaint(w, "stroke", c);
+        try writeAttr(w, "stroke-width", s.stroke_width);
+    };
+    const opacity = std.math.clamp(s.opacity, 0, 1);
+    if (opacity < 1) try writeAttr(w, "opacity", opacity);
+}
+
+fn writePaint(w: *Writer, comptime name: []const u8, c: Color) Writer.Error!void {
+    try w.print(" " ++ name ++ "=\"#{x:0>2}{x:0>2}{x:0>2}\"", .{ c.r, c.g, c.b });
+    if (c.a < 255) try writeAttr(w, name ++ "-opacity", @as(f32, @floatFromInt(c.a)) / 255);
+}
+
+fn writeAttr(w: *Writer, name: []const u8, v: f32) Writer.Error!void {
+    try w.print(" {s}=\"", .{name});
+    try writeNum(w, v);
+    try w.writeAll("\"");
+}
+
+/// Rounds to 3 decimals and drops trailing zeros: 10.33333 -> 10.333.
+fn writeNum(w: *Writer, v: f32) Writer.Error!void {
+    const x: f64 = if (std.math.isFinite(v)) @round(@as(f64, v) * 1000) / 1000 else 0;
+    try w.print("{d}", .{if (x == 0) 0 else x}); // no "-0"
+}
+
+/// Escapes the five XML special characters and drops the control characters
+/// XML 1.0 cannot represent at all.
+fn writeEscaped(w: *Writer, s: []const u8) Writer.Error!void {
+    var start: usize = 0;
+    for (s, 0..) |c, i| {
+        const rep: []const u8 = switch (c) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            '\t', '\n', '\r' => continue,
+            0...8, 11, 12, 14...31 => "",
+            else => continue,
+        };
+        try w.writeAll(s[start..i]);
+        try w.writeAll(rep);
+        start = i + 1;
+    }
+    try w.writeAll(s[start..]);
+}
+
+// ---- tests ---------------------------------------------------------------
+
+const testing = std.testing;
+
+fn render(doc: *const Document) ![]u8 {
+    return allocPrint(testing.allocator, doc);
+}
+
+/// A document with no background, so the output holds only `shapes`.
+fn docWith(shapes: []const Shape) !Document {
+    var d = Document.init(testing.allocator);
+    errdefer d.deinit();
+    d.width = 200;
+    d.height = 100;
+    d.background = null;
+    for (shapes) |s| _ = try d.insert(s);
+    return d;
+}
+
+/// The SVG body between the root element's tags.
+fn body(svg: []const u8) []const u8 {
+    const open = std.mem.indexOf(u8, svg, "\">\n").? + 3;
+    const close = std.mem.lastIndexOf(u8, svg, "</svg>").?;
+    return svg[open..close];
+}
+
+fn expectBody(shapes: []const Shape, expected: []const u8) !void {
+    var d = try docWith(shapes);
+    defer d.deinit();
+    const svg = try render(&d);
+    defer testing.allocator.free(svg);
+    try testing.expectEqualStrings(expected, body(svg));
+}
+
+test "root element matches the artboard and paints the background first" {
+    var d = try docWith(&.{.{ .id = 0, .kind = .rect, .name = "a", .x = 0, .y = 0, .w = 1, .h = 1 }});
+    defer d.deinit();
+    d.width = 1280.5;
+    d.height = 800;
+    d.background = .{ .r = 0xF5, .g = 0xF1, .b = 0x0A };
+    const svg = try render(&d);
+    defer testing.allocator.free(svg);
+    try testing.expectEqualStrings(
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="1280.5" height="800" viewBox="0 0 1280.5 800">
+        \\<rect width="100%" height="100%" fill="#f5f10a"/>
+        \\<rect x="0" y="0" width="1" height="1" fill="none"/>
+        \\</svg>
+        \\
+    , svg);
+}
+
+test "transparent background writes no backdrop" {
+    try expectBody(&.{}, "");
+}
+
+test "rect: bounds, corner radius clamped to half the shorter side, fill and stroke" {
+    try expectBody(&.{
+        .{ .id = 0, .kind = .rect, .name = "a", .x = 10, .y = 20.25, .w = 30, .h = 40, .fill = .{ .r = 255, .g = 107, .b = 74 }, .corner_radius = 8 },
+        .{ .id = 0, .kind = .rect, .name = "b", .x = 0, .y = 0, .w = 30, .h = 10, .stroke = .{ .r = 0, .g = 0, .b = 0 }, .stroke_width = 2.5, .corner_radius = 99 },
+    },
+        \\<rect x="10" y="20.25" width="30" height="40" rx="8" fill="#ff6b4a"/>
+        \\<rect x="0" y="0" width="30" height="10" rx="5" fill="none" stroke="#000000" stroke-width="2.5"/>
+        \\
+    );
+}
+
+test "ellipse: center and radii come from the bounds" {
+    try expectBody(&.{
+        .{ .id = 0, .kind = .ellipse, .name = "e", .x = 10, .y = 20, .w = 30, .h = 50, .fill = .{ .r = 1, .g = 2, .b = 3 } },
+    },
+        \\<ellipse cx="25" cy="45" rx="15" ry="25" fill="#010203"/>
+        \\
+    );
+}
+
+test "alpha, shape opacity, and strokes without width or color" {
+    try expectBody(&.{
+        // Half-transparent fill, quarter-transparent stroke, 40% shape opacity.
+        .{ .id = 0, .kind = .rect, .name = "a", .x = 0, .y = 0, .w = 4, .h = 4, .fill = .{ .r = 255, .g = 255, .b = 255, .a = 128 }, .stroke = .{ .r = 0, .g = 0, .b = 0, .a = 191 }, .stroke_width = 1, .opacity = 0.4 },
+        // A stroke color with zero width draws nothing; so does a width with no color.
+        .{ .id = 0, .kind = .ellipse, .name = "b", .x = 0, .y = 0, .w = 4, .h = 4, .stroke = .{ .r = 9, .g = 9, .b = 9 }, .stroke_width = 0 },
+        .{ .id = 0, .kind = .ellipse, .name = "c", .x = 0, .y = 0, .w = 4, .h = 4, .stroke_width = 3, .opacity = 1.5 },
+    },
+        \\<rect x="0" y="0" width="4" height="4" fill="#ffffff" fill-opacity="0.502" stroke="#000000" stroke-opacity="0.749" stroke-width="1" opacity="0.4"/>
+        \\<ellipse cx="2" cy="2" rx="2" ry="2" fill="none"/>
+        \\<ellipse cx="2" cy="2" rx="2" ry="2" fill="none"/>
+        \\
+    );
+}
+
+test "text: color, size, alignment anchors within the box" {
+    const ink: Color = .{ .r = 0x1F, .g = 0x1B, .b = 0x16 };
+    try expectBody(&.{
+        .{ .id = 0, .kind = .text, .name = "l", .x = 10, .y = 5, .w = 100, .h = 20, .fill = ink, .text = "Left", .font_size = 24 },
+        .{ .id = 0, .kind = .text, .name = "c", .x = 10, .y = 5, .w = 100, .h = 20, .fill = ink, .text = "Mid", .text_align = .center },
+        .{ .id = 0, .kind = .text, .name = "r", .x = 10, .y = 5, .w = 100, .h = 20, .text = "End", .text_align = .right },
+    },
+        \\<text xml:space="preserve" x="10" y="5" font-size="24" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="#1f1b16">Left</text>
+        \\<text xml:space="preserve" x="60" y="5" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="#1f1b16">Mid</text>
+        \\<text xml:space="preserve" x="110" y="5" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="end" dominant-baseline="text-before-edge" fill="none">End</text>
+        \\
+    );
+}
+
+test "text: newlines become lines 1.2 em apart at the same anchor" {
+    try expectBody(&.{
+        .{ .id = 0, .kind = .text, .name = "t", .x = 0, .y = 0, .w = 50, .h = 60, .text = "a\r\n\nb  c", .font_size = 10, .text_align = .center },
+    },
+        \\<text xml:space="preserve" x="25" y="0" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="none"><tspan x="25" dy="0">a</tspan><tspan x="25" dy="12"></tspan><tspan x="25" dy="12">b  c</tspan></text>
+        \\
+    );
+}
+
+test "text is XML-escaped and keeps UTF-8" {
+    try expectBody(&.{
+        .{ .id = 0, .kind = .text, .name = "t", .x = 0, .y = 0, .w = 1, .h = 1, .text = "<b>Tom & \"Jerry's\"</b>\x01\x1b · ü 🎨" },
+    },
+        \\<text xml:space="preserve" x="0" y="0" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="none">&lt;b&gt;Tom &amp; &quot;Jerry&apos;s&quot;&lt;/b&gt; · ü 🎨</text>
+        \\
+    );
+}
+
+test "shapes follow paint order and hidden shapes are skipped" {
+    var d = try docWith(&.{
+        .{ .id = 0, .kind = .rect, .name = "bottom", .x = 1, .y = 0, .w = 1, .h = 1 },
+        .{ .id = 0, .kind = .ellipse, .name = "hidden", .x = 2, .y = 0, .w = 2, .h = 2, .visible = false },
+        .{ .id = 0, .kind = .rect, .name = "middle", .x = 2, .y = 0, .w = 1, .h = 1, .locked = true },
+        .{ .id = 0, .kind = .rect, .name = "top", .x = 3, .y = 0, .w = 1, .h = 1 },
+    });
+    defer d.deinit();
+    try d.arrange(4, .back); // top -> bottom
+    try d.arrange(1, .front); // bottom -> top
+    const svg = try render(&d);
+    defer testing.allocator.free(svg);
+    try testing.expectEqualStrings(
+        \\<rect x="3" y="0" width="1" height="1" fill="none"/>
+        \\<rect x="2" y="0" width="1" height="1" fill="none"/>
+        \\<rect x="1" y="0" width="1" height="1" fill="none"/>
+        \\
+    , body(svg));
+}
+
+test "numbers are rounded to 3 decimals without -0" {
+    try expectBody(&.{
+        .{ .id = 0, .kind = .rect, .name = "a", .x = 1.0 / 3.0, .y = -0.0001, .w = 2.0 / 3.0, .h = 1e6 },
+    },
+        \\<rect x="0.333" y="0" width="0.667" height="1000000" fill="none"/>
+        \\
+    );
+}
+
+test "example document exports one element per visible shape" {
+    var d = try Document.example(testing.allocator);
+    defer d.deinit();
+    d.shapes.items[1].visible = false;
+    const svg = try render(&d);
+    defer testing.allocator.free(svg);
+    var elements: usize = 0;
+    var lines = std.mem.splitScalar(u8, body(svg), '\n');
+    while (lines.next()) |line| {
+        if (line.len > 0) elements += 1;
+    }
+    // Backdrop plus every shape except the hidden one.
+    try testing.expectEqual(d.shapes.items.len, elements);
+    try testing.expect(std.mem.indexOf(u8, svg, "KANN WAS · DESIGN STUDIO") != null);
+    try testing.expect(std.mem.endsWith(u8, svg, "</svg>\n"));
+}
+
+test "allocPrint leaks nothing on allocation failure" {
+    var d = try Document.example(testing.allocator);
+    defer d.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, doc: *const Document) !void {
+            gpa.free(try allocPrint(gpa, doc));
+        }
+    }.run, .{@as(*const Document, &d)});
+}
