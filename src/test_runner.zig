@@ -255,6 +255,43 @@ pub const panic = std.debug.FullPanic(struct {
     }
 }.panicFn);
 
+// `just coverage` builds the tests with -ffuzz, which links Zig's fuzzer, and
+// the fuzzer calls back into the test runner through these functions. Only
+// fuzzing calls them, and this runner never starts it.
+comptime {
+    if (builtin.fuzz) _ = fuzz_hooks;
+}
+
+const fuzz_hooks = struct {
+    const Slice = std.Build.abi.fuzz.Slice;
+
+    fn unsupported() noreturn {
+        @panic("this test runner does not support fuzzing");
+    }
+
+    export fn runner_test_run(_: u32) void {
+        unsupported();
+    }
+    export fn runner_test_name(_: u32) Slice {
+        unsupported();
+    }
+    export fn runner_broadcast_input(_: u32, _: Slice) void {
+        unsupported();
+    }
+    export fn runner_start_input_poller() void {
+        unsupported();
+    }
+    export fn runner_stop_input_poller() void {
+        unsupported();
+    }
+    export fn runner_futex_wait(_: *const u32, _: u32) bool {
+        unsupported();
+    }
+    export fn runner_futex_wake(_: *const u32, _: u32) void {
+        unsupported();
+    }
+};
+
 fn isSetup(t: std.lang.TestFn) bool {
     return std.mem.endsWith(u8, t.name, "tests:beforeAll");
 }

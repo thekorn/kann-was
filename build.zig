@@ -89,6 +89,17 @@ pub fn build(b: *std.Build) void {
         .filters = filters,
         .test_runner = .{ .path = b.path("src/test_runner.zig"), .mode = .simple },
     });
+    // `just coverage` runs these tests under zig-cov, which passes both
+    // options. Instrumenting needs the LLVM backend, SanitizerCoverage
+    // counters (fuzz) and libc, whose atexit handler writes the counts.
+    if (b.option(bool, "coverage", "Instrument the tests for zig-cov") orelse false) {
+        tests.use_llvm = true;
+        tests.root_module.fuzz = true;
+        tests.root_module.link_libc = true;
+        if (b.option([]const u8, "coverage-rt", "Path to zig-cov-rt.o")) |rt| {
+            tests.root_module.addObjectFile(.{ .cwd_relative = rt });
+        }
+    }
     b.step("test", "Run the tests").dependOn(&b.addRunArtifact(tests).step);
 
     // Lint with zlinter. Only our own sources: not zig-pkg/ or .zig-cache/.
@@ -106,7 +117,9 @@ pub fn build(b: *std.Build) void {
             .union_field_min_len = .off,
         });
         linter.addRule(.{ .builtin = .declaration_naming }, .{ .decl_name_min_len = .off });
-        linter.addRule(.{ .builtin = .function_naming }, .{});
+        // Exported functions are named by the ABI they serve, such as the
+        // fuzzer hooks in the test runner.
+        linter.addRule(.{ .builtin = .function_naming }, .{ .exclude_export = true });
         linter.addRule(.{ .builtin = .file_naming }, .{});
         linter.addRule(.{ .builtin = .switch_case_ordering }, .{});
         linter.addRule(.{ .builtin = .no_unused }, .{});
