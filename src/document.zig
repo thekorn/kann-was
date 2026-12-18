@@ -91,6 +91,9 @@ pub const Shape = struct {
 pub const Arrange = enum { forward, backward, front, back };
 
 const Snapshot = struct {
+    width: f32,
+    height: f32,
+    background: ?Color,
     shapes: std.ArrayList(Shape),
     selection: std.ArrayList(Id),
     next_id: Id,
@@ -215,13 +218,16 @@ pub const Document = struct {
         errdefer freeShapes(d.gpa, &shapes);
         for (d.shapes.items) |s| shapes.appendAssumeCapacity(try s.clone(d.gpa));
         const selection = try d.selection.clone(d.gpa);
-        return .{ .shapes = shapes, .selection = selection, .next_id = d.next_id };
+        return .{ .width = d.width, .height = d.height, .background = d.background, .shapes = shapes, .selection = selection, .next_id = d.next_id };
     }
 
     /// Takes ownership of `s`.
     fn restore(d: *Document, s: Snapshot) void {
         freeShapes(d.gpa, &d.shapes);
         d.selection.deinit(d.gpa);
+        d.width = s.width;
+        d.height = s.height;
+        d.background = s.background;
         d.shapes = s.shapes;
         d.selection = s.selection;
         d.next_id = s.next_id;
