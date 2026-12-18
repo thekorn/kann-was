@@ -578,10 +578,21 @@ const wasm = struct {
         counter += 1;
     }
 
+    /// The output buffer could not hold a failure message: memory ran out.
+    var out_of_memory = false;
+    const out_of_memory_message = "Out of memory";
+
+    fn clearOut() void {
+        out.clearRetainingCapacity();
+        out_of_memory = false;
+    }
+
     /// 0, or -1 with `message` in the output buffer.
     fn fail(comptime message: []const u8) i32 {
-        out.clearRetainingCapacity();
-        out.writer.writeAll(message) catch {};
+        clearOut();
+        out.writer.writeAll(message) catch {
+            out_of_memory = true;
+        };
         return -1;
     }
 
@@ -614,7 +625,7 @@ const wasm = struct {
     /// Fills the output buffer with `write`'s bytes and returns their length.
     fn produce(comptime write: anytype) i32 {
         changed();
-        out.clearRetainingCapacity();
+        clearOut();
         write(&editor, &out.writer) catch return fail("Out of memory");
         return @intCast(out.written().len);
     }
@@ -633,16 +644,16 @@ const wasm = struct {
         gpa.free(ptr[0..@max(len, 1)]);
     }
     pub fn outPtr() callconv(.c) [*]const u8 {
-        return out.written().ptr;
+        return if (out_of_memory) out_of_memory_message else out.written().ptr;
     }
     pub fn outLen() callconv(.c) usize {
-        return out.written().len;
+        return if (out_of_memory) out_of_memory_message.len else out.written().len;
     }
     pub fn revision() callconv(.c) f64 {
         return @floatFromInt(counter);
     }
     pub fn state() callconv(.c) i32 {
-        out.clearRetainingCapacity();
+        clearOut();
         editor.writeState(counter, &out.writer) catch return fail("Out of memory");
         return @intCast(out.written().len);
     }
@@ -796,8 +807,11 @@ const wasm = struct {
     }
     pub fn load(ptr: [*]const u8, len: usize, name_ptr: [*]const u8, name_len: usize) callconv(.c) i32 {
         changed();
-        out.clearRetainingCapacity();
-        editor.load(bytes(ptr, len), bytes(name_ptr, name_len), &out.writer) catch return -1;
+        clearOut();
+        editor.load(bytes(ptr, len), bytes(name_ptr, name_len), &out.writer) catch |err| return switch (err) {
+            error.Failed => -1,
+            error.WriteFailed => fail("Out of memory"),
+        };
         return 0;
     }
     pub fn save() callconv(.c) i32 {
@@ -1712,4 +1726,49 @@ test "kw_alloc and kw_free agree on zero-length buffers" {
     @memcpy(q[0..3], "abc");
     wasm.free(q, 3);
     try testing.expectEqual(wasm.test_gpa.allocations, wasm.test_gpa.deallocations);
+}
+
+test "kw_ calls out of memory fail with a message and keep the design" {
+    kwOpen(0);
+    defer kwClose();
+    try testing.expectEqual(null, wasm.alloc(4));
+    // The buffer has no room for the message, which still reaches JavaScript.
+    try expectFail(wasm.init(), "Out of memory");
+
+    kwClose();
+    kwOpen(null);
+    try testing.expectEqual(0, wasm.init());
+    _ = wasm.state(); // gives the output buffer room for a message
+    const d = &wasm.editor.doc;
+    try d.selectAll();
+    const n = d.shapes.items.len;
+    const revision = d.revision;
+
+    wasm.test_gpa.fail_index = wasm.test_gpa.alloc_index;
+    try expectFail(wasm.duplicateSelection(), "Out of memory");
+    // ⌘D straight from a key, with the key in memory JavaScript already owns.
+    try expectFail(wasm.keyDown("d", 1, 4, 800, 600), "Out of memory");
+    try testing.expectEqual(n, d.shapes.items.len);
+    try testing.expectEqual(revision, d.revision);
+
+    try expectFail(wasm.save(), "Out of memory");
+    // Opening a design that needs memory fails like a damaged file would.
+    const design = "kannwas 2\n\nb = frame {width: 10, height: 10}\n";
+    try testing.expectEqual(-1, wasm.load(design, design.len, "b.kannwas", 9));
+    try testing.expect(std.mem.startsWith(u8, kwOut(), "Couldn't open b.kannwas: "));
+    try testing.expectEqual(n, d.shapes.items.len);
+    try testing.expectEqual(revision, d.revision);
+
+    wasm.test_gpa.fail_index = std.math.maxInt(usize);
+    try testing.expectEqual(0, wasm.duplicateSelection());
+    try testing.expectEqual(2 * n, d.shapes.items.len);
+    try testing.expect(wasm.state() > 0);
+
+    // Without room for the reason, the open still says why it failed.
+    kwClose();
+    kwOpen(null);
+    try testing.expectEqual(0, wasm.init());
+    wasm.test_gpa.fail_index = wasm.test_gpa.alloc_index;
+    try expectFail(wasm.load(design, design.len, "b.kannwas", 9), "Out of memory");
+    try expectFail(wasm.state(), "Out of memory");
 }
