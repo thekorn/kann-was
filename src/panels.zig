@@ -39,20 +39,12 @@ pub const Panels = struct {
     renaming: Id = 0,
     /// A field label being dragged to change its value.
     scrub: ?Scrub = null,
-    /// `focusText` asked for the text field to take the keyboard.
-    want_text: bool = false,
 
     const Scrub = struct { field: Field, start: f32, from_x: f32 };
 
     pub fn deinit(p: *Panels) void {
         for (&p.bufs.values) |*b| b.deinit();
         p.* = .{};
-    }
-
-    /// Gives the inspector's text field the keyboard with its text selected,
-    /// for a text shape the canvas just placed (and selected).
-    pub fn focusText(p: *Panels) void {
-        p.want_text = true;
     }
 
     // ---- layers ----------------------------------------------------------
@@ -225,13 +217,6 @@ pub const Panels = struct {
 
         if (kind == .text) {
             section(c, "Text");
-            if (p.want_text) {
-                p.want_text = false;
-                const b = p.bufs.getPtr(.text);
-                b.focus();
-                b.want_selection = .{ 0, s.text.len };
-                p.focus = null; // let it take the document's text first
-            }
             if (p.textInput(c, doc, .text, s.text, .{ .placeholder = "Text", .multiline = true, .max_lines = 6 })) |v| p.apply(doc, .text, .{ .str = v });
             if (p.focus == .text) focused = .text;
             p.numberRow(c, doc, .font_size, "Size", s.font_size, null, "", 0, &focused);
