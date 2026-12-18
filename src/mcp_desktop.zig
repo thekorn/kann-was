@@ -45,7 +45,7 @@ pub const tools: []const Tool = blk: {
     break :blk list;
 };
 
-const tool_modules = [_][]const Tool{@import("mcp_edit.zig").tools};
+const tool_modules = [_][]const Tool{ @import("mcp_read.zig").tools, @import("mcp_edit.zig").tools };
 
 /// Runs `tools[index]` on the UI thread, on the design the window shows.
 pub fn dispatch(app: *App, arena: Allocator, index: usize, args: json.Value) Allocator.Error!Result {
