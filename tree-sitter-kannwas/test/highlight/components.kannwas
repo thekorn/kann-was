@@ -1,0 +1,48 @@
+kannwas 2
+// <- keyword
+//      ^ number
+
+colors = tokens {
+// <- namespace
+//        ^ keyword
+  ink: #1F1B16,
+  // <- constant
+  //    ^ string.special
+  accent: ink
+  //      ^ constant
+}
+
+// A pill button.
+// <- comment
+export button = frame {
+// <- keyword
+//      ^ variable
+//            ^ operator
+//               ^ type
+  fill: colors.ink,
+  // <- property
+  //     ^ namespace
+  //           ^ constant
+  corner-radius: 32
+
+  label = text {contents: "Button", align: .center}
+  // <- variable
+  //      ^ type
+  //             ^ property
+  //                       ^ string
+  //                                        ^ enum
+}
+
+cancel = frame : button {
+//               ^ type
+  visible: true,
+  //        ^ boolean
+  stroke: none
+  //       ^ constant.builtin
+  label {contents: "a \"b\""}
+  // <- variable
+  //                  ^ string.escape
+}
+
+artboard {width: 1280}
+// <- keyword

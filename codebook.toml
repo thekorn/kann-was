@@ -79,7 +79,7 @@ words = [
 ]
 
 # Generated files and this file's own regexes
-ignore_paths = ["devenv.lock", "flake.lock", "codebook.toml"]
+ignore_paths = ["devenv.lock", "flake.lock", "codebook.toml", "tree-sitter-kannwas/src/**"]
 
 ignore_patterns = [
     # Package hashes in build.zig.zon

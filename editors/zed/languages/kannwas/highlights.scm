@@ -1,0 +1,52 @@
+; Syntax highlighting for .kannwas version 2.
+
+(comment) @comment
+
+[
+  "kannwas"
+  "export"
+  "tokens"
+  "artboard"
+] @keyword
+
+; `= frame`, `= text`, `= ellipse`, and the component after `:`.
+(layer kind: (identifier) @type)
+(layer base: (identifier) @type)
+
+; Names that the file defines.
+(token_group name: (identifier) @namespace)
+(token_definition name: (identifier) @constant)
+(layer name: (identifier) @variable)
+(override name: (identifier) @variable)
+
+(property key: (identifier) @property)
+
+; `colors.ink`, and a token aliasing another token of its group.
+(reference group: (identifier) @namespace)
+(reference name: (identifier) @constant)
+(token_definition value: (identifier) @constant)
+
+(header version: (number) @number)
+(number) @number
+(string) @string
+(escape_sequence) @string.escape
+(color) @string.special
+(enum_literal) @enum
+(boolean) @boolean
+(none) @constant.builtin
+
+[
+  "="
+] @operator
+
+[
+  ":"
+  ","
+] @punctuation.delimiter
+
+(reference "." @punctuation.delimiter)
+
+[
+  "{"
+  "}"
+] @punctuation.bracket

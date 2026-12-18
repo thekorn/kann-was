@@ -1,0 +1,20 @@
+{
+  "grammars": [
+    {
+      "name": "kannwas",
+      "camelcase": "Kannwas",
+      "scope": "source.kannwas",
+      "path": ".",
+      "file-types": ["kannwas"],
+      "highlights": "../editors/zed/languages/kannwas/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "UNLICENSED",
+    "description": "Version 2 of the .kannwas design format",
+    "links": {
+      "repository": "https://github.com/thekorn/kann-was"
+    }
+  }
+}

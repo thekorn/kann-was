@@ -1,0 +1,131 @@
+/**
+ * Tree-sitter grammar for version 2 of the `.kannwas` design format.
+ *
+ * It follows the parser in src/source.zig, but accepts any key, layer kind
+ * and value where that parser checks them, so an editor can still highlight
+ * a file the app would refuse.
+ */
+
+/// <reference types="tree-sitter-cli/dsl" />
+// @ts-check
+
+// Names may contain `-`, as in `corner-radius`.
+const IDENTIFIER = /[A-Za-z_][A-Za-z0-9_-]*/;
+
+module.exports = grammar({
+  name: 'kannwas',
+
+  extras: $ => [/\s/, $.comment],
+
+  word: $ => $.identifier,
+
+  rules: {
+    source_file: $ => seq(
+      optional($.header),
+      repeat(choice($.token_group, $.artboard, $.layer)),
+    ),
+
+    // `kannwas 2`, the first line.
+    header: $ => seq('kannwas', field('version', $.number)),
+
+    // `colors = tokens { ink: #1F1B16, accent: coral }`
+    token_group: $ => seq(
+      optional('export'),
+      field('name', $.identifier),
+      '=',
+      'tokens',
+      field('body', $.token_block),
+    ),
+
+    token_block: $ => seq('{', commaOptional($.token_definition), '}'),
+
+    token_definition: $ => seq(
+      field('name', $.identifier),
+      ':',
+      field('value', $._value),
+    ),
+
+    artboard: $ => seq('artboard', field('body', $.block)),
+
+    // `name = frame { ... }`, or an instance `name = frame : base { ... }`.
+    layer: $ => seq(
+      optional('export'),
+      field('name', $.identifier),
+      '=',
+      field('kind', $.identifier),
+      optional(seq(':', field('base', $.identifier))),
+      field('body', $.block),
+    ),
+
+    block: $ => seq(
+      '{',
+      commaOptional(choice($.property, $.layer, $.override)),
+      '}',
+    ),
+
+    property: $ => seq(
+      field('key', $.identifier),
+      ':',
+      field('value', $._value),
+    ),
+
+    // `label { contents: "OK" }` inside an instance.
+    override: $ => seq(field('name', $.identifier), field('body', $.block)),
+
+    _value: $ => choice(
+      $.number,
+      $.string,
+      $.color,
+      $.enum_literal,
+      $.boolean,
+      $.none,
+      $.reference,
+      // A token aliasing another token of its group.
+      $.identifier,
+    ),
+
+    // `colors.ink`
+    reference: $ => seq(
+      field('group', $.identifier),
+      token.immediate('.'),
+      field('name', alias(token.immediate(IDENTIFIER), $.identifier)),
+    ),
+
+    number: _ => /-?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?(px)?/,
+
+    string: $ => seq(
+      '"',
+      repeat(choice(
+        alias(token.immediate(prec(1, /[^"\\\n]+/)), $.string_content),
+        $.escape_sequence,
+      )),
+      token.immediate('"'),
+    ),
+
+    escape_sequence: _ => token.immediate(/\\["\\ntr]/),
+
+    // `#RGB`, `#RRGGBB` or `#RRGGBBAA`.
+    color: _ => /#[0-9A-Za-z]+/,
+
+    // `.center`
+    enum_literal: _ => token(seq('.', IDENTIFIER)),
+
+    boolean: _ => choice('true', 'false'),
+
+    none: _ => 'none',
+
+    identifier: _ => IDENTIFIER,
+
+    comment: _ => token(seq('//', /[^\n]*/)),
+  },
+});
+
+/**
+ * Items separated by commas, newlines or nothing, as the app's parser allows.
+ *
+ * @param {RuleOrLiteral} rule
+ * @returns {RuleOrLiteral}
+ */
+function commaOptional(rule) {
+  return repeat(choice(rule, ','));
+}

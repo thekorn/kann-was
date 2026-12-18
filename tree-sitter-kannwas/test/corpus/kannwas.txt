@@ -1,0 +1,276 @@
+==================
+Header, token groups and aliases
+==================
+
+kannwas 2
+
+// Colors that layers refer to.
+colors = tokens {
+  ink: #1F1B16,
+  // The role layers use.
+  accent: ink
+}
+
+export sizes = tokens {pill: 32, small: 1.5e-3, tight: -2px}
+
+---
+
+(source_file
+  (header
+    (number))
+  (comment)
+  (token_group
+    (identifier)
+    (token_block
+      (token_definition
+        (identifier)
+        (color))
+      (comment)
+      (token_definition
+        (identifier)
+        (identifier))))
+  (token_group
+    (identifier)
+    (token_block
+      (token_definition
+        (identifier)
+        (number))
+      (token_definition
+        (identifier)
+        (number))
+      (token_definition
+        (identifier)
+        (number)))))
+
+==================
+Artboard
+==================
+
+artboard {width: 1280, height: 800, background: colors.paper}
+
+---
+
+(source_file
+  (artboard
+    (block
+      (property
+        (identifier)
+        (number))
+      (property
+        (identifier)
+        (number))
+      (property
+        (identifier)
+        (reference
+          (identifier)
+          (identifier))))))
+
+==================
+Nested frames with optional commas
+==================
+
+card = frame {
+  name: "Card",
+  fill: colors.card
+  stroke-width: 1
+
+  sun = ellipse {left: 700, top: 100}
+
+  actions = frame {
+    width: 470,
+    label = text {contents: copy.title, align: .center}
+  }
+}
+
+---
+
+(source_file
+  (layer
+    (identifier)
+    (identifier)
+    (block
+      (property
+        (identifier)
+        (string
+          (string_content)))
+      (property
+        (identifier)
+        (reference
+          (identifier)
+          (identifier)))
+      (property
+        (identifier)
+        (number))
+      (layer
+        (identifier)
+        (identifier)
+        (block
+          (property
+            (identifier)
+            (number))
+          (property
+            (identifier)
+            (number))))
+      (layer
+        (identifier)
+        (identifier)
+        (block
+          (property
+            (identifier)
+            (number))
+          (layer
+            (identifier)
+            (identifier)
+            (block
+              (property
+                (identifier)
+                (reference
+                  (identifier)
+                  (identifier)))
+              (property
+                (identifier)
+                (enum_literal)))))))))
+
+==================
+Component instance with overrides
+==================
+
+export button = frame {
+  label = text {contents: "Button"}
+}
+
+cancel = frame : button {
+  left: 250,
+  fill: colors.outline
+  label {contents: copy.cancel, fill: colors.ink}
+}
+
+---
+
+(source_file
+  (layer
+    name: (identifier)
+    kind: (identifier)
+    body: (block
+      (layer
+        name: (identifier)
+        kind: (identifier)
+        body: (block
+          (property
+            key: (identifier)
+            value: (string
+              (string_content)))))))
+  (layer
+    name: (identifier)
+    kind: (identifier)
+    base: (identifier)
+    body: (block
+      (property
+        key: (identifier)
+        value: (number))
+      (property
+        key: (identifier)
+        value: (reference
+          group: (identifier)
+          name: (identifier)))
+      (override
+        name: (identifier)
+        body: (block
+          (property
+            key: (identifier)
+            value: (reference
+              group: (identifier)
+              name: (identifier)))
+          (property
+            key: (identifier)
+            value: (reference
+              group: (identifier)
+              name: (identifier))))))))
+
+==================
+Literal values
+==================
+
+x = text {
+  contents: "a \"quote\" \\ \n // not a comment",
+  visible: false,
+  locked: true,
+  fill: none,
+  stroke: #FFF,
+  opacity: .5
+} // trailing
+
+---
+
+(source_file
+  (layer
+    (identifier)
+    (identifier)
+    (block
+      (property
+        (identifier)
+        (string
+          (string_content)
+          (escape_sequence)
+          (string_content)
+          (escape_sequence)
+          (string_content)
+          (escape_sequence)
+          (string_content)
+          (escape_sequence)
+          (string_content)))
+      (property
+        (identifier)
+        (boolean))
+      (property
+        (identifier)
+        (boolean))
+      (property
+        (identifier)
+        (none))
+      (property
+        (identifier)
+        (color))
+      (property
+        (identifier)
+        (number))))
+  (comment))
+
+==================
+Keywords used as names
+==================
+
+text = text {}
+frame = frame : text {
+  text {contents: "a"}
+}
+t = tokens {none: 1, true: 2}
+
+---
+
+(source_file
+  (layer
+    (identifier)
+    (identifier)
+    (block))
+  (layer
+    (identifier)
+    (identifier)
+    (identifier)
+    (block
+      (override
+        (identifier)
+        (block
+          (property
+            (identifier)
+            (string
+              (string_content)))))))
+  (token_group
+    (identifier)
+    (token_block
+      (token_definition
+        (identifier)
+        (number))
+      (token_definition
+        (identifier)
+        (number)))))
