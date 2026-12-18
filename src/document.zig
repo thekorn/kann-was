@@ -491,40 +491,58 @@ pub const Document = struct {
         d.selection.clearRetainingCapacity();
     }
 
-    /// Copies every selected shape directly above its original, offset by
-    /// 16 units, and selects the copies. A copied child whose parent was
-    /// copied too belongs to the parent's copy. One undo step.
+    /// Copies every selected shape with all its descendants, offset by 16
+    /// units, and selects the copies of the selected shapes. Each copied
+    /// group goes directly above the topmost layer of its original, in the
+    /// same order, so a frame's copy keeps its contents together. Copied
+    /// descendants belong to their parent's copy. One undo step.
     pub fn duplicateSelection(d: *Document) Allocator.Error!void {
         if (d.selection.items.len == 0) return;
         try d.record();
-        var copies: std.ArrayList(Id) = .empty;
-        defer copies.deinit(d.gpa);
+        // Top shapes of the copied groups, in paint order.
+        var roots: std.ArrayList(Id) = .empty;
+        defer roots.deinit(d.gpa);
+        for (d.shapes.items) |sh| {
+            if (!d.underSelection(sh.id)) continue;
+            if (sh.parent) |p| if (d.underSelection(p) and d.indexOf(p) != null) continue;
+            try roots.append(d.gpa, sh.id);
+        }
+        var selected: std.ArrayList(Id) = .empty;
+        defer selected.deinit(d.gpa);
+        var group: std.ArrayList(Shape) = .empty;
+        defer group.deinit(d.gpa);
         var sources: std.ArrayList(Id) = .empty;
         defer sources.deinit(d.gpa);
-        var i: usize = 0;
-        while (i < d.shapes.items.len) : (i += 1) {
-            const src = d.shapes.items[i];
-            if (!d.isSelected(src.id)) continue;
-            var copy = try src.clone(d.gpa);
-            errdefer copy.deinit(d.gpa);
-            copy.id = d.next_id;
-            copy.x += 16;
-            copy.y += 16;
-            try copies.ensureUnusedCapacity(d.gpa, 1);
-            try sources.ensureUnusedCapacity(d.gpa, 1);
-            try d.shapes.insert(d.gpa, i + 1, copy);
-            d.next_id += 1;
-            copies.appendAssumeCapacity(copy.id);
-            sources.appendAssumeCapacity(src.id);
-            i += 1; // skip the copy
-        }
-        for (copies.items) |id| {
-            const s = d.find(id).?;
-            const p = s.parent orelse continue;
-            if (std.mem.findScalar(Id, sources.items, p)) |k| s.parent = copies.items[k];
+        for (roots.items) |root| {
+            group.clearRetainingCapacity();
+            sources.clearRetainingCapacity();
+            errdefer for (group.items) |c| c.deinit(d.gpa);
+            var last: usize = 0;
+            for (d.shapes.items, 0..) |sh, i| {
+                if (sh.id != root and !d.isDescendant(sh.id, root)) continue;
+                try group.ensureUnusedCapacity(d.gpa, 1);
+                try sources.append(d.gpa, sh.id);
+                var copy = try sh.clone(d.gpa);
+                copy.id = d.next_id + @as(Id, @intCast(group.items.len));
+                copy.x += 16;
+                copy.y += 16;
+                group.appendAssumeCapacity(copy);
+                last = i;
+            }
+            for (group.items) |*c| {
+                const p = c.parent orelse continue;
+                if (std.mem.findScalar(Id, sources.items, p)) |k| c.parent = group.items[k].id;
+            }
+            try selected.ensureUnusedCapacity(d.gpa, group.items.len);
+            try d.shapes.insertSlice(d.gpa, last + 1, group.items);
+            d.next_id += @intCast(group.items.len);
+            for (sources.items, group.items) |src, c| {
+                if (d.isSelected(src)) selected.appendAssumeCapacity(c.id);
+            }
+            group.clearRetainingCapacity(); // now owned by the document
         }
         d.selection.clearRetainingCapacity();
-        try d.selection.appendSlice(d.gpa, copies.items);
+        try d.selection.appendSlice(d.gpa, selected.items);
     }
 
     /// Moves a shape to `index` in paint order (clamped; 0 = bottom).
@@ -864,22 +882,40 @@ test "deleting a frame keeps its children under the next ancestor" {
     try testing.expectEqual(@as(usize, 2), d.shapes.items.len);
 }
 
-test "duplicating a frame with its child links the copies" {
+test "duplicating a frame copies its contents as one group above it" {
     var d = Document.init(testing.allocator);
     defer d.deinit();
     try frameWithChildren(&d);
+    try d.select(1); // the frame alone; its pill and label come along
+    try d.duplicateSelection();
+    try testing.expectEqual([5]Id{ 1, 2, 3, 5, 6 }, firstIds(5, &d));
+    try testing.expectEqualSlices(Id, &.{5}, d.selection.items);
+    try testing.expectEqual(@as(?Id, null), d.find(5).?.parent);
+    try testing.expectEqual(@as(?Id, 5), d.find(6).?.parent);
+    try testing.expectEqual(@as(?Id, 6), d.find(7).?.parent);
+    try testing.expectEqualStrings("Label", d.find(7).?.name);
+    try expectAt(&d, 7, 146, 151);
+    try testing.expectEqual(@as(?Id, 2), d.find(3).?.parent); // originals untouched
+    _ = try d.undo();
+    try testing.expectEqual(@as(usize, 4), d.shapes.items.len);
+
+    // Selecting a parent and its child copies the child once.
     try d.select(1);
     try d.addToSelection(2);
     try d.duplicateSelection();
-    const frame_copy = d.selection.items[0];
-    const pill_copy = d.selection.items[1];
-    try testing.expectEqual(@as(?Id, null), d.find(frame_copy).?.parent);
-    try testing.expectEqual(@as(?Id, frame_copy), d.find(pill_copy).?.parent);
-    try testing.expectEqual(@as(?Id, 2), d.find(3).?.parent); // original untouched
+    try testing.expectEqual(@as(usize, 7), d.shapes.items.len);
+    try testing.expectEqualSlices(Id, &.{ 5, 6 }, d.selection.items); // undo restored next_id
 
     try d.select(3); // a lone copied child stays in the same parent
     try d.duplicateSelection();
     try testing.expectEqual(@as(?Id, 2), d.find(d.selection.items[0]).?.parent);
+    try testing.expectEqual(@as(usize, 3), d.indexOf(d.selection.items[0]).?);
+}
+
+fn firstIds(comptime n: usize, d: *const Document) [n]Id {
+    var out: [n]Id = undefined;
+    for (out[0..], d.shapes.items[0..n]) |*o, sh| o.* = sh.id;
+    return out;
 }
 
 test "selection set operations" {
