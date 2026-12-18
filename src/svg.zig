@@ -311,6 +311,59 @@ test "numbers are rounded to 3 decimals without -0" {
     );
 }
 
+test "non-finite numbers write 0 and out-of-range styles are clamped" {
+    try expectBody(&.{
+        .{ .id = 0, .kind = .rect, .name = "a", .x = std.math.nan(f32), .y = std.math.inf(f32), .w = 4, .h = 2, .fill = .{ .r = 0, .g = 0, .b = 0, .a = 0 }, .corner_radius = -3, .opacity = -0.5 },
+    },
+        \\<rect x="0" y="0" width="4" height="2" fill="#000000" fill-opacity="0" opacity="0"/>
+        \\
+    );
+}
+
+test "a design file exports nested layers at absolute positions and skips only hidden layers" {
+    const storage = @import("storage.zig");
+    // A hidden frame hides only itself: visibility is per layer, as on the canvas.
+    var o = try storage.open(testing.allocator,
+        \\kannwas 2
+        \\
+        \\colors = tokens {
+        \\  ink: #1F1B16,
+        \\  glass: #FFFFFF80
+        \\}
+        \\
+        \\artboard {width: 400, height: 300, background: #F5F1EA80}
+        \\
+        \\export chip = frame {
+        \\  left: 10, top: 20, width: 100, height: 40, fill: colors.ink, corner-radius: 8
+        \\  label = text {top: 10, width: 100, height: 20, contents: "<Tom & Jerry>", align: .center, fill: #FFFFFF}
+        \\}
+        \\
+        \\panel = frame {
+        \\  left: 150, top: 100, width: 200, height: 150, fill: colors.glass, visible: false
+        \\  dot = ellipse {left: 10, top: 10, width: 20, height: 10, fill: colors.ink}
+        \\  gone = ellipse {left: 50, top: 10, width: 20, height: 10, fill: colors.ink, visible: false}
+        \\  copy = frame : chip {
+        \\    left: 20, top: 100, opacity: 0.5
+        \\    label {contents: "Say \"hi\"\n\tbye"}
+        \\  }
+        \\}
+        \\
+    , null);
+    defer o.deinit();
+    const svg = try render(&o.doc);
+    defer testing.allocator.free(svg);
+    try testing.expectEqualStrings(
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">
+        \\<rect width="100%" height="100%" fill="#f5f1ea" fill-opacity="0.502"/>
+        \\<rect x="10" y="20" width="100" height="40" rx="8" fill="#1f1b16"/>
+        \\<text xml:space="preserve" x="60" y="30" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="#ffffff">&lt;Tom &amp; Jerry&gt;</text>
+        \\<ellipse cx="170" cy="115" rx="10" ry="5" fill="#1f1b16"/>
+        \\<rect x="170" y="200" width="100" height="40" rx="8" fill="#1f1b16" opacity="0.5"/>
+        \\<text xml:space="preserve" x="220" y="210" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="#ffffff"><tspan x="220" dy="0">Say &quot;hi&quot;</tspan><tspan x="220" dy="19.2">
+    ++ "\tbye</tspan></text>\n</svg>\n", svg);
+}
+
 test "example document exports one element per visible shape" {
     var d = try Document.example(testing.allocator);
     defer d.deinit();
