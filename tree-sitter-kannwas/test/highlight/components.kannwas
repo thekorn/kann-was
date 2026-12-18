@@ -7,7 +7,7 @@ colors = tokens {
 //        ^ keyword
   ink: #1F1B16,
   // <- constant
-  //    ^ string.special
+  //    ^ number
   accent: ink
   //      ^ constant
 }

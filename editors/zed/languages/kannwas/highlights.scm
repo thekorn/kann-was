@@ -30,7 +30,7 @@
 (number) @number
 (string) @string
 (escape_sequence) @string.escape
-(color) @string.special
+(color) @number
 (enum_literal) @enum
 (boolean) @boolean
 (none) @constant.builtin
