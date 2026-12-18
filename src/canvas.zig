@@ -847,3 +847,72 @@ test "nudge and delete are single undo steps; zoom to fit frames everything" {
     try testing.expectApproxEqAbs(@as(f32, 0.55), c.zoom, 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 150), c.toScreen(.{ .x = 200, .y = 100 }).x, 1e-3);
 }
+
+test "cancelling a press that changed nothing keeps the change before it" {
+    var doc = Document.init(testing.allocator);
+    defer doc.deinit();
+    const a = try doc.addShape(.rect, 0, 0, 50, 50);
+    var c = Canvas{};
+    try c.nudge(&doc, 5, 0);
+    const steps = doc.undo_stack.items.len;
+    try c.pointerDown(&doc, .{ .x = 20, .y = 20 }, .left, .{}); // on a, not dragged
+    c.cancel(&doc);
+    try expectRect(.{ .x = 5, .y = 0, .w = 50, .h = 50 }, doc.find(a).?.*);
+    try testing.expectEqual(steps, doc.undo_stack.items.len);
+}
+
+test "other buttons pressed during a drag neither restart nor pan it" {
+    var doc = Document.init(testing.allocator);
+    defer doc.deinit();
+    const a = try doc.addShape(.rect, 0, 0, 50, 50);
+    doc.clearSelection();
+    var c = Canvas{};
+    try c.pointerDown(&doc, .{ .x = 20, .y = 20 }, .right, .{}); // a context click
+    try testing.expect(!doc.isSelected(a));
+    try c.pointerUp(&doc, .{ .x = 20, .y = 20 }, .{});
+
+    try c.pointerDown(&doc, .{ .x = 20, .y = 20 }, .left, .{});
+    try c.pointerMove(&doc, .{ .x = 40, .y = 20 }, .{});
+    try c.pointerDown(&doc, .{ .x = 40, .y = 20 }, .middle, .{});
+    try c.pointerMove(&doc, .{ .x = 60, .y = 20 }, .{});
+    try c.pointerUp(&doc, .{ .x = 60, .y = 20 }, .{});
+    try expectRect(.{ .x = 40, .y = 0, .w = 50, .h = 50 }, doc.find(a).?.*);
+    try testing.expectEqual(Vec2{}, c.pan);
+    _ = try doc.undo(); // the whole move was one step
+    try expectRect(.{ .x = 0, .y = 0, .w = 50, .h = 50 }, doc.find(a).?.*);
+}
+
+test "arrow keys and delete wait for a drag; a marquee skips hidden and locked shapes" {
+    var doc = Document.init(testing.allocator);
+    defer doc.deinit();
+    const a = try doc.addShape(.rect, 0, 0, 20, 20);
+    const hidden = try doc.addShape(.rect, 40, 0, 20, 20);
+    const locked = try doc.addShape(.rect, 80, 0, 20, 20);
+    doc.find(hidden).?.visible = false;
+    doc.find(locked).?.locked = true;
+    doc.clearSelection();
+    var c = Canvas{};
+    try drag(&c, &doc, .{ .x = 150, .y = 50 }, .{ .x = -10, .y = -10 }, .{});
+    try testing.expectEqualSlices(Id, &.{a}, doc.selection.items);
+
+    try c.pointerDown(&doc, .{ .x = 10, .y = 10 }, .left, .{});
+    try c.pointerMove(&doc, .{ .x = 20, .y = 10 }, .{});
+    try c.nudge(&doc, 0, 100);
+    try c.deleteSelection(&doc);
+    try c.pointerUp(&doc, .{ .x = 20, .y = 10 }, .{});
+    try expectRect(.{ .x = 10, .y = 0, .w = 20, .h = 20 }, doc.find(a).?.*);
+    try testing.expectEqual(@as(usize, 3), doc.shapes.items.len);
+}
+
+test "shift+wheel scrolls sideways; double-clicking a shape that isn't text edits nothing" {
+    var doc = Document.init(testing.allocator);
+    defer doc.deinit();
+    _ = try doc.addShape(.rect, 0, 0, 50, 50);
+    var c = Canvas{};
+    c.wheel(.{}, 0, 30, .{ .shift = true });
+    try testing.expectEqual(Vec2{ .x = -30, .y = 0 }, c.pan);
+    c.pan = .{};
+    c.doubleClick(&doc, .{ .x = 20, .y = 20 });
+    c.doubleClick(&doc, .{ .x = 300, .y = 300 });
+    try testing.expectEqual(@as(?Id, null), c.edit_text);
+}
