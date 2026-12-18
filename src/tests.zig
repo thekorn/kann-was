@@ -42,7 +42,7 @@ test "R and a drag draw a rectangle; ⌘Z takes it back" {
     defer t.deinit();
     const before = state.doc.shapes.items.len;
 
-    _ = t.shortcut(.{ .key = 'r' });
+    t.typeText("r"); // Linux delivers plain letters as typed text
     t.drag(500, 300, 640, 420);
     t.settle(0.1);
     try std.testing.expectEqual(before + 1, state.doc.shapes.items.len);
@@ -59,6 +59,22 @@ test "R and a drag draw a rectangle; ⌘Z takes it back" {
     try std.testing.expectEqual(before, state.doc.shapes.items.len);
 }
 
+test "Delete removes the selection; Escape clears it" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const before = state.doc.shapes.items.len;
+    try state.doc.select(state.doc.shapes.items[before - 1].id);
+    t.key(.backspace);
+    try std.testing.expectEqual(before - 1, state.doc.shapes.items.len);
+    try state.doc.select(state.doc.shapes.items[0].id);
+    t.key(.escape);
+    try std.testing.expectEqual(0, state.doc.selection.items.len);
+    try std.testing.expectEqual(before - 1, state.doc.shapes.items.len);
+}
+
 test "the text tool places text that is typed in place" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();
@@ -66,7 +82,7 @@ test "the text tool places text that is typed in place" {
     try open(&t, &state);
     defer t.deinit();
 
-    _ = t.shortcut(.{ .key = 't' });
+    t.typeText("t");
     t.click(520, 600);
     t.settle(0.1);
     const id = state.editing orelse return error.TestNoTextField;

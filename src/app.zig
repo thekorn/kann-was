@@ -330,7 +330,7 @@ pub const App = struct {
         if (c.shortcut(.{ .key = '-', .cmd = true })) s.zoomBy(1.0 / 1.25);
 
         if (s.editing != null) {
-            if (c.shortcut(.{ .key = Key.escape })) s.commitEdit();
+            if (plainKey(c, Key.escape, false)) s.commitEdit();
             return;
         }
         // Plain keys belong to a focused field (the inspector's).
@@ -339,13 +339,13 @@ pub const App = struct {
         if (c.shortcut(.{ .key = 'z', .cmd = true, .shift = true }) or c.shortcut(.{ .key = 'y', .cmd = true })) s.redo();
         if (c.shortcut(.{ .key = 'a', .cmd = true })) s.doc.selectAll() catch {};
         if (c.shortcut(.{ .key = 'd', .cmd = true })) s.doc.duplicateSelection() catch {};
-        if (c.shortcut(.{ .key = 'v' })) s.cv.tool = .select;
-        if (c.shortcut(.{ .key = 'r' })) s.cv.tool = .rect;
-        if (c.shortcut(.{ .key = 'o' }) or c.shortcut(.{ .key = 'e' })) s.cv.tool = .ellipse;
-        if (c.shortcut(.{ .key = 't' })) s.cv.tool = .text;
-        if (c.shortcut(.{ .key = Key.backspace }) or c.shortcut(.{ .key = Key.forward_delete }))
+        if (plainKey(c, 'v', false)) s.cv.tool = .select;
+        if (plainKey(c, 'r', false)) s.cv.tool = .rect;
+        if (plainKey(c, 'o', false) or plainKey(c, 'e', false)) s.cv.tool = .ellipse;
+        if (plainKey(c, 't', false)) s.cv.tool = .text;
+        if (plainKey(c, Key.backspace, false) or plainKey(c, Key.forward_delete, false))
             s.cv.deleteSelection(&s.doc) catch {};
-        if (c.shortcut(.{ .key = Key.escape })) {
+        if (plainKey(c, Key.escape, false)) {
             if (s.pressing) {
                 s.pressing = false;
                 s.cv.cancel(&s.doc);
@@ -354,10 +354,10 @@ pub const App = struct {
                 s.cv.tool = .select;
             }
         }
-        if (c.shortcut(.{ .key = Key.enter })) if (s.doc.primarySelected()) |p| if (p.kind == .text) s.startEdit(p.id);
+        if (plainKey(c, Key.enter, false)) if (s.doc.primarySelected()) |p| if (p.kind == .text) s.startEdit(p.id);
         inline for (.{ .{ Key.left, -1, 0 }, .{ Key.right, 1, 0 }, .{ Key.up, 0, -1 }, .{ Key.down, 0, 1 } }) |a| {
-            if (c.shortcut(.{ .key = a[0] })) s.cv.nudge(&s.doc, a[1], a[2]) catch {};
-            if (c.shortcut(.{ .key = a[0], .shift = true })) s.cv.nudge(&s.doc, a[1] * 10, a[2] * 10) catch {};
+            if (plainKey(c, a[0], false)) s.cv.nudge(&s.doc, a[1], a[2]) catch {};
+            if (plainKey(c, a[0], true)) s.cv.nudge(&s.doc, a[1] * 10, a[2] * 10) catch {};
         }
     }
 
@@ -513,6 +513,41 @@ pub const App = struct {
         s.setStatus("Exported {s}", .{std.Io.Dir.path.basename(path)});
     }
 };
+
+/// A key pressed without ⌘, Ctrl or ⌥, however the platform delivers it:
+/// offered as a shortcut, or (on Linux) as a named key or typed text.
+/// Taken, it is cleared, so the frame's rebuild passes don't see it again.
+fn plainKey(c: *ui.Context, code: u21, shift: bool) bool {
+    if (c.shortcut(.{ .key = code, .shift = shift })) return true;
+    const in = &c.input;
+    if (in.cmd or in.ctrl or in.alt or in.shift != shift) return false;
+    if (in.key) |k| if (namedCode(k) == code) {
+        in.key = null;
+        c.changed = true;
+        return true;
+    };
+    if (code < 128 and in.chars.len == 1 and std.ascii.toLower(in.chars[0]) == code) {
+        in.chars = "";
+        c.changed = true;
+        return true;
+    }
+    return false;
+}
+
+fn namedCode(k: anytype) ?u21 {
+    const Key = ui.Shortcut;
+    return switch (k) {
+        .backspace => Key.backspace,
+        .delete => Key.forward_delete,
+        .left => Key.left,
+        .right => Key.right,
+        .up => Key.up,
+        .down => Key.down,
+        .enter => Key.enter,
+        .escape => Key.escape,
+        else => null,
+    };
+}
 
 fn fitArtboard(cv: *canvas.Canvas, doc: *const Document, size: Vec2) void {
     const margin: f32 = 48;
