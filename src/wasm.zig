@@ -1,0 +1,920 @@
+//! The editor core of the web build, compiled to WebAssembly. It holds one
+//! `Document` and one `canvas.Canvas`, and applies the native editor's
+//! rules to them: the same gestures, undo steps, shortcuts, in-place text
+//! commits and file handling as app.zig, minus the drawing and widgets,
+//! which live in JavaScript (web/bridge.js wraps the exports below).
+//!
+//! `Editor` is plain Zig, tested with the rest of the app by `zig build test`. The
+//! `kw_*` exports at the bottom adapt it to WebAssembly: numbers in, status
+//! codes out, and bytes through linear memory. JavaScript writes strings into
+//! buffers from `kw_alloc`; anything the core returns (state JSON, a saved
+//! design, SVG, an error message) is left in one output buffer read with
+//! `kw_out_ptr` and `kw_out_len`. A call that fails returns -1 and leaves its
+//! error message in the output buffer.
+//!
+//! Coordinates are CSS pixels from the canvas element's top left, as in
+//! canvas.zig: `screen = doc * zoom + pan`.
+const std = @import("std");
+const builtin = @import("builtin");
+const document = @import("document.zig");
+const canvas = @import("canvas.zig");
+const storage = @import("storage.zig");
+const svg = @import("svg.zig");
+
+const Allocator = std.mem.Allocator;
+const Document = document.Document;
+const Shape = document.Shape;
+const Color = document.Color;
+const Id = document.Id;
+const Vec2 = canvas.Vec2;
+
+/// What a key did: nothing, an edit, or a file action JavaScript must run
+/// (it owns the file pickers), as native ⌘N, ⌘O, ⌘S, ⇧⌘S and ⌘E do.
+pub const KeyResult = enum(i32) { unhandled, handled, new, open, save, save_as, export_svg };
+
+/// Modifier keys of a key press; `ctrl` is Ctrl or ⌘.
+pub const KeyMods = struct { shift: bool = false, alt: bool = false, ctrl: bool = false };
+
+/// A shape property JavaScript can set, as in the inspector and layer list.
+pub const Prop = enum(u8) {
+    name,
+    text,
+    x,
+    y,
+    w,
+    h,
+    corner_radius,
+    opacity,
+    font_size,
+    stroke_width,
+    fill,
+    stroke,
+    text_align,
+    visible,
+    locked,
+};
+
+pub const Editor = struct {
+    gpa: Allocator,
+    doc: Document,
+    cv: canvas.Canvas = .{},
+    /// `doc.revision` when the design was last opened or saved.
+    saved_revision: u64 = 0,
+    /// A canvas gesture is under way (pointer down on the canvas).
+    pressing: bool = false,
+    /// The text shape being edited in place, and its live text.
+    editing: ?Id = null,
+    edit_text: std.ArrayList(u8) = .empty,
+    /// JavaScript opened a group of updates (`beginEdit`). Its undo step
+    /// starts at the first real change, so a group that changes nothing
+    /// records nothing, as native inspector fields do.
+    grouping: bool = false,
+    /// The undo step `update` or `setDocument` opened, closed when the
+    /// update or group ends.
+    owns_edit: bool = false,
+
+    pub fn init(gpa: Allocator) Allocator.Error!Editor {
+        return .{ .gpa = gpa, .doc = try Document.example(gpa) };
+    }
+
+    pub fn deinit(e: *Editor) void {
+        e.doc.deinit();
+        e.edit_text.deinit(e.gpa);
+    }
+
+    pub fn dirty(e: *const Editor) bool {
+        return e.doc.revision != e.saved_revision;
+    }
+
+    // ---- canvas input ------------------------------------------------------
+
+    pub fn pointerDown(e: *Editor, pos: Vec2, button: canvas.Button, mods: canvas.Mods) Allocator.Error!void {
+        e.settle();
+        try e.cv.pointerDown(&e.doc, pos, button, mods);
+        e.pressing = true;
+        try e.syncTextEdit();
+    }
+
+    pub fn pointerMove(e: *Editor, pos: Vec2, mods: canvas.Mods) Allocator.Error!void {
+        try e.cv.pointerMove(&e.doc, pos, mods);
+    }
+
+    pub fn pointerUp(e: *Editor, pos: Vec2, mods: canvas.Mods) Allocator.Error!void {
+        if (!e.pressing) return;
+        e.pressing = false;
+        try e.cv.pointerUp(&e.doc, pos, mods);
+    }
+
+    pub fn doubleClick(e: *Editor, pos: Vec2) Allocator.Error!void {
+        e.settle();
+        e.cv.doubleClick(&e.doc, pos);
+        try e.syncTextEdit();
+    }
+
+    /// Abandons the gesture under way (Esc, or a cancelled pointer).
+    pub fn cancel(e: *Editor) void {
+        if (!e.pressing) return;
+        e.pressing = false;
+        e.cv.cancel(&e.doc);
+    }
+
+    // ---- view ----------------------------------------------------------------
+
+    /// Zooms about the center of a `size` viewport.
+    pub fn zoomBy(e: *Editor, factor: f32, size: Vec2) void {
+        e.cv.zoomAt(size.scale(0.5), factor);
+    }
+
+    /// 100%, about the center (⌘0).
+    pub fn resetZoom(e: *Editor, size: Vec2) void {
+        e.zoomBy(1 / e.cv.zoom, size);
+    }
+
+    /// The whole artboard in view, never past 100% (⌘1).
+    pub fn zoomToFit(e: *Editor, size: Vec2) void {
+        e.cv.fitArtboard(&e.doc, size);
+    }
+
+    // ---- text in place -------------------------------------------------------
+
+    /// Opens the shape the canvas asked to edit (text placed, double-clicked).
+    fn syncTextEdit(e: *Editor) Allocator.Error!void {
+        const id = e.cv.edit_text orelse return;
+        if (e.editing != id) try e.startTextEdit(id);
+    }
+
+    pub fn startTextEdit(e: *Editor, id: Id) Allocator.Error!void {
+        e.commitText();
+        const shape = e.doc.find(id) orelse return;
+        e.edit_text.clearRetainingCapacity();
+        try e.edit_text.appendSlice(e.gpa, shape.text);
+        e.editing = id;
+        e.cv.edit_text = id;
+    }
+
+    pub fn setEditText(e: *Editor, text: []const u8) Allocator.Error!void {
+        if (e.editing == null) return;
+        e.edit_text.clearRetainingCapacity();
+        try e.edit_text.appendSlice(e.gpa, text);
+    }
+
+    /// Writes the edited text to its shape as one undo step and closes the
+    /// field. An emptied text shape is removed, as design tools do.
+    pub fn commitText(e: *Editor) void {
+        e.cv.edit_text = null;
+        const id = e.editing orelse return;
+        e.editing = null;
+        const t = e.edit_text.items;
+        const shape = e.doc.find(id) orelse return;
+        if (std.mem.trim(u8, t, " \t\r\n").len == 0) {
+            e.doc.remove(id) catch {};
+        } else if (!std.mem.eql(u8, t, shape.text)) {
+            e.doc.setText(id, t) catch {};
+        }
+    }
+
+    /// Closes what is open before another action, as native does before a
+    /// click, undo or file action: a group of updates, and a text edit.
+    fn settle(e: *Editor) void {
+        e.endEdit();
+        e.commitText();
+    }
+
+    // ---- commands ------------------------------------------------------------
+
+    pub fn undo(e: *Editor) Allocator.Error!void {
+        if (e.pressing) return;
+        e.settle();
+        _ = try e.doc.undo();
+    }
+
+    pub fn redo(e: *Editor) Allocator.Error!void {
+        if (e.pressing) return;
+        e.settle();
+        _ = try e.doc.redo();
+    }
+
+    /// The selection or one layer (`id`) one step or all the way up or down.
+    pub fn arrange(e: *Editor, id: ?Id, how: document.Arrange) document.Document.Error!void {
+        if (id) |i| return e.doc.arrange(i, how);
+        try e.doc.arrangeSelection(how);
+    }
+
+    pub const SelectMode = enum(u8) { replace, add, toggle, range };
+
+    pub fn select(e: *Editor, id: Id, mode: SelectMode) Document.Error!void {
+        if (e.doc.indexOf(id) == null) return error.UnknownShape;
+        switch (mode) {
+            .replace => try e.doc.select(id),
+            .add => try e.doc.addToSelection(id),
+            .toggle => try e.doc.toggleSelected(id),
+            .range => try e.doc.selectRange(id),
+        }
+    }
+
+    // ---- updates -------------------------------------------------------------
+
+    /// Starts a group of updates that make one undo step until `endEdit`:
+    /// a slider drag, a typing burst, a label scrub.
+    pub fn beginEdit(e: *Editor) void {
+        e.endEdit();
+        e.grouping = true;
+    }
+
+    pub fn endEdit(e: *Editor) void {
+        e.grouping = false;
+        e.closeEdit();
+    }
+
+    fn closeEdit(e: *Editor) void {
+        if (!e.owns_edit) return;
+        e.owns_edit = false;
+        e.doc.endEdit();
+    }
+
+    /// Opens the undo step for a real change, unless one is open already.
+    fn openEdit(e: *Editor) Allocator.Error!void {
+        if (e.doc.editing) return;
+        try e.doc.beginEdit();
+        e.owns_edit = true;
+    }
+
+    /// Ends one `update` or `setDocument` call: its step stays open while a
+    /// group is.
+    pub fn endUpdate(e: *Editor) void {
+        if (!e.grouping) e.closeEdit();
+    }
+
+    pub const Value = union(enum) { num: f32, color: ?Color, str: []const u8, flag: bool, text_align: document.TextAlign };
+
+    /// Sets `prop` on shape `id`, or on every selected shape that has it when
+    /// `id` is null, clamped as the inspector clamps it. Call `endUpdate`
+    /// after the last property of one update.
+    pub fn set(e: *Editor, id: ?Id, prop: Prop, v: Value) Document.Error!void {
+        if (v == .num and !std.math.isFinite(v.num)) return;
+        if (id) |one| {
+            if (e.doc.indexOf(one) == null) return error.UnknownShape;
+            return e.setOne(one, prop, v);
+        }
+        // Ids first: setName and setText keep the selection, but copy it so
+        // writes cannot disturb the loop.
+        const ids = try e.gpa.dupe(Id, e.doc.selection.items);
+        defer e.gpa.free(ids);
+        for (ids) |one| if (e.doc.indexOf(one) != null) try e.setOne(one, prop, v);
+    }
+
+    fn setOne(e: *Editor, id: Id, prop: Prop, v: Value) Document.Error!void {
+        const s = e.doc.find(id).?;
+        if (!applies(s, prop) or !differs(s, prop, v)) return;
+        try e.openEdit();
+        switch (prop) {
+            .name => try e.doc.setName(id, v.str),
+            .text => try e.doc.setText(id, v.str),
+            else => {
+                const shape = try e.doc.edit(id);
+                switch (prop) {
+                    .fill => shape.fill = v.color,
+                    .stroke => shape.stroke = v.color,
+                    .text_align => shape.text_align = v.text_align,
+                    .visible => shape.visible = v.flag,
+                    .locked => shape.locked = v.flag,
+                    else => numberSlot(shape, prop).* = clamp(prop, v.num),
+                }
+            },
+        }
+    }
+
+    /// Changes the artboard: positive sizes, any background.
+    pub fn setDocument(e: *Editor, width: ?f32, height: ?f32, background: ?Color, set_background: bool) Allocator.Error!void {
+        const w = if (width) |v| (if (std.math.isFinite(v)) @max(1, v) else e.doc.width) else e.doc.width;
+        const h = if (height) |v| (if (std.math.isFinite(v)) @max(1, v) else e.doc.height) else e.doc.height;
+        const bg = if (set_background) background else e.doc.background;
+        if (w == e.doc.width and h == e.doc.height and std.meta.eql(bg, e.doc.background)) return;
+        try e.openEdit();
+        e.doc.width = w;
+        e.doc.height = h;
+        e.doc.background = bg;
+    }
+
+    // ---- keys ----------------------------------------------------------------
+
+    /// The native shortcut table for one key press. `key` is a DOM
+    /// `KeyboardEvent.key`, such as "z", "Z", "ArrowLeft" or " ".
+    pub fn key(e: *Editor, name: []const u8, m: KeyMods, viewport: Vec2) Allocator.Error!KeyResult {
+        var buf: [16]u8 = undefined;
+        if (name.len > buf.len) return .unhandled;
+        const k = std.ascii.lowerString(&buf, name);
+        const cmd = m.ctrl and !m.alt;
+        const plain = !m.ctrl and !m.alt;
+        if (cmd) {
+            const file: ?KeyResult = if (is(k, "s")) (if (m.shift) .save_as else .save) else if (m.shift) null else if (is(k, "o")) .open else if (is(k, "n")) .new else if (is(k, "e")) .export_svg else null;
+            if (file) |f| {
+                e.settle();
+                return f;
+            }
+            if (!m.shift and is(k, "0")) return e.done(e.resetZoom(viewport));
+            if (!m.shift and is(k, "1")) return e.done(e.zoomToFit(viewport));
+            if (is(k, "=") or is(k, "+")) return e.done(e.zoomBy(1.25, viewport));
+            if (!m.shift and is(k, "-")) return e.done(e.zoomBy(1.0 / 1.25, viewport));
+        }
+        if (e.editing != null) {
+            if (plain and !m.shift and is(k, "escape")) return e.done(e.commitText());
+            return .unhandled;
+        }
+        if (cmd) {
+            if (is(k, "z")) return e.done(if (m.shift) try e.redo() else try e.undo());
+            if (!m.shift and is(k, "y")) return e.done(try e.redo());
+            if (!m.shift and is(k, "a")) return e.done(try e.doc.selectAll());
+            if (!m.shift and is(k, "d")) return e.done(try e.doc.duplicateSelection());
+            return .unhandled;
+        }
+        if (!plain) return .unhandled;
+        if (is(k, " ")) return e.done(e.cv.setSpace(true));
+        const arrows = [_]struct { []const u8, f32, f32 }{ .{ "ArrowLeft", -1, 0 }, .{ "ArrowRight", 1, 0 }, .{ "ArrowUp", 0, -1 }, .{ "ArrowDown", 0, 1 } };
+        for (arrows) |a| if (is(name, a[0])) {
+            const step: f32 = if (m.shift) 10 else 1;
+            return e.done(try e.cv.nudge(&e.doc, a[1] * step, a[2] * step));
+        };
+        if (m.shift) return .unhandled;
+        if (is(k, "v")) return e.setTool(.select);
+        if (is(k, "r")) return e.setTool(.rect);
+        if (is(k, "o") or is(k, "e")) return e.setTool(.ellipse);
+        if (is(k, "t")) return e.setTool(.text);
+        if (is(k, "backspace") or is(k, "delete")) return e.done(try e.cv.deleteSelection(&e.doc));
+        if (is(k, "escape")) {
+            if (e.pressing) {
+                e.cancel();
+            } else {
+                e.doc.clearSelection();
+                e.cv.tool = .select;
+            }
+            return .handled;
+        }
+        if (is(k, "enter")) {
+            if (e.doc.primarySelected()) |p| if (p.kind == .text) try e.startTextEdit(p.id);
+            return .handled;
+        }
+        return .unhandled;
+    }
+
+    pub fn keyUp(e: *Editor, name: []const u8) bool {
+        if (!is(name, " ")) return false;
+        e.cv.setSpace(false);
+        return true;
+    }
+
+    fn setTool(e: *Editor, tool: canvas.Tool) KeyResult {
+        e.cv.tool = tool;
+        return .handled;
+    }
+
+    fn done(_: *Editor, _: void) KeyResult {
+        return .handled;
+    }
+
+    // ---- files ---------------------------------------------------------------
+
+    fn replaceDocument(e: *Editor, doc: Document) void {
+        e.grouping = false;
+        e.owns_edit = false;
+        e.editing = null;
+        e.pressing = false;
+        e.doc.deinit();
+        e.doc = doc;
+        const space = e.cv.space;
+        e.cv = .{ .space = space };
+        e.saved_revision = e.doc.revision;
+    }
+
+    pub fn newDocument(e: *Editor) void {
+        e.replaceDocument(Document.init(e.gpa));
+    }
+
+    pub fn exampleDocument(e: *Editor) Allocator.Error!void {
+        e.replaceDocument(try Document.example(e.gpa));
+    }
+
+    /// Opens a .kannwas design. On failure the current design stays, and
+    /// `message` gets the native status text, such as
+    /// "Couldn't open a.kannwas: damaged (line 3)".
+    pub fn load(e: *Editor, bytes: []const u8, name: []const u8, message: *std.Io.Writer) error{ Failed, WriteFailed }!void {
+        var diag: storage.Diagnostics = .{};
+        const doc = storage.read(e.gpa, bytes, &diag) catch |err| {
+            const why = switch (err) {
+                error.BadMagic => "not a kann-was design",
+                error.UnsupportedVersion => "made by a newer kann-was",
+                error.Malformed => "damaged",
+                error.OutOfMemory => "out of memory",
+            };
+            try message.print("Couldn't open {s}: {s}", .{ name, why });
+            if (diag.line > 0) try message.print(" (line {d})", .{diag.line});
+            return error.Failed;
+        };
+        e.replaceDocument(doc);
+    }
+
+    pub fn save(e: *Editor, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        e.settle();
+        try storage.write(&e.doc, w);
+    }
+
+    pub fn markSaved(e: *Editor) void {
+        e.saved_revision = e.doc.revision;
+    }
+
+    pub fn exportSvg(e: *Editor, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        e.settle();
+        try svg.write(w, &e.doc);
+    }
+
+    // ---- state ---------------------------------------------------------------
+
+    /// Everything the UI and the renderer draw from, as one JSON object.
+    pub fn writeState(e: *Editor, revision: u64, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var j: std.json.Stringify = .{ .writer = w };
+        const d = &e.doc;
+        try j.beginObject();
+        try j.objectField("revision");
+        try j.write(revision);
+        try j.objectField("doc");
+        try j.write(.{ .width = d.width, .height = d.height, .background = rgba(d.background) });
+        try j.objectField("shapes");
+        try j.beginArray();
+        for (d.shapes.items) |s| try j.write(.{
+            .id = s.id,
+            .kind = s.kind,
+            .name = s.name,
+            .x = s.x,
+            .y = s.y,
+            .w = s.w,
+            .h = s.h,
+            .fill = rgba(s.fill),
+            .stroke = rgba(s.stroke),
+            .strokeWidth = s.stroke_width,
+            .opacity = s.opacity,
+            .cornerRadius = s.corner_radius,
+            .text = s.text,
+            .fontSize = s.font_size,
+            .textAlign = s.text_align,
+            .visible = s.visible,
+            .locked = s.locked,
+        });
+        try j.endArray();
+        try j.objectField("selection");
+        try j.write(d.selection.items);
+        try j.objectField("tool");
+        try j.write(e.cv.tool);
+        try j.objectField("view");
+        try j.write(.{ .panX = e.cv.pan.x, .panY = e.cv.pan.y, .zoom = e.cv.zoom });
+        try j.objectField("canUndo");
+        try j.write(d.canUndo());
+        try j.objectField("canRedo");
+        try j.write(d.canRedo());
+        try j.objectField("dirty");
+        try j.write(e.dirty());
+        try j.objectField("editing");
+        if (e.editing) |id| try j.write(.{ .id = id, .text = e.edit_text.items }) else try j.write(null);
+        const f = e.cv.feedback(d);
+        try j.objectField("feedback");
+        try j.write(.{
+            .hover = f.hover,
+            .selection = f.selection,
+            .handles = f.handles,
+            .showHandles = f.show_handles,
+            .marquee = f.marquee,
+            .cursor = f.cursor,
+            .editText = f.edit_text,
+        });
+        try j.endObject();
+    }
+};
+
+fn is(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn rgba(c: ?Color) ?[4]u8 {
+    const v = c orelse return null;
+    return .{ v.r, v.g, v.b, v.a };
+}
+
+/// Text properties belong to text shapes and the radius to rectangles, as
+/// in the inspector; the rest to every shape.
+fn applies(s: *const Shape, prop: Prop) bool {
+    return switch (prop) {
+        .text, .font_size, .text_align => s.kind == .text,
+        .corner_radius => s.kind == .rect,
+        else => true,
+    };
+}
+
+fn differs(s: *Shape, prop: Prop, v: Editor.Value) bool {
+    return switch (prop) {
+        .name => !is(s.name, v.str),
+        .text => !is(s.text, v.str),
+        .fill => !std.meta.eql(s.fill, v.color),
+        .stroke => !std.meta.eql(s.stroke, v.color),
+        .text_align => s.text_align != v.text_align,
+        .visible => s.visible != v.flag,
+        .locked => s.locked != v.flag,
+        else => numberSlot(s, prop).* != clamp(prop, v.num),
+    };
+}
+
+fn numberSlot(s: *Shape, prop: Prop) *f32 {
+    return switch (prop) {
+        .x => &s.x,
+        .y => &s.y,
+        .w => &s.w,
+        .h => &s.h,
+        .corner_radius => &s.corner_radius,
+        .opacity => &s.opacity,
+        .font_size => &s.font_size,
+        .stroke_width => &s.stroke_width,
+        else => unreachable,
+    };
+}
+
+/// The inspector's limits, plus a stroke width that is never negative, as
+/// .kannwas files require.
+fn clamp(prop: Prop, v: f32) f32 {
+    return switch (prop) {
+        .w, .h => @max(1, v),
+        .corner_radius, .stroke_width => @max(0, v),
+        .opacity => std.math.clamp(v, 0, 1),
+        .font_size => std.math.clamp(v, 1, 999),
+        else => v,
+    };
+}
+
+// ---- WebAssembly exports ---------------------------------------------------
+
+const wasm = struct {
+    const gpa = std.heap.wasm_allocator;
+    var editor: Editor = undefined;
+    var ready = false;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    /// Grows with every call that may have changed what `kw_state` shows.
+    var counter: u64 = 1;
+
+    fn changed() void {
+        counter += 1;
+    }
+
+    /// 0, or -1 with `message` in the output buffer.
+    fn fail(comptime message: []const u8) i32 {
+        out.clearRetainingCapacity();
+        out.writer.writeAll(message) catch {};
+        return -1;
+    }
+
+    fn status(r: anyerror!void) i32 {
+        changed();
+        r catch |err| return switch (err) {
+            error.OutOfMemory => fail("Out of memory"),
+            error.UnknownShape => fail("No shape with that id"),
+            else => fail("Failed"),
+        };
+        return 0;
+    }
+
+    fn bytes(ptr: [*]const u8, len: usize) []const u8 {
+        return if (len == 0) "" else ptr[0..len];
+    }
+
+    fn mods(bits: u32) canvas.Mods {
+        return .{ .shift = bits & 1 != 0, .alt = bits & 2 != 0, .ctrl = bits & 4 != 0, .space = bits & 8 != 0 };
+    }
+
+    fn optId(id: u32) ?Id {
+        return if (id == 0) null else id;
+    }
+
+    fn color(present: bool, r: u8, g: u8, b: u8, a: u8) ?Color {
+        return if (present) .{ .r = r, .g = g, .b = b, .a = a } else null;
+    }
+
+    /// Fills the output buffer with `write`'s bytes and returns their length.
+    fn produce(comptime write: anytype) i32 {
+        changed();
+        out.clearRetainingCapacity();
+        write(&editor, &out.writer) catch return fail("Out of memory");
+        return @intCast(out.written().len);
+    }
+
+    pub fn init() callconv(.c) i32 {
+        if (ready) return 0;
+        editor = Editor.init(gpa) catch return fail("Out of memory");
+        ready = true;
+        return 0;
+    }
+    pub fn alloc(len: usize) callconv(.c) ?[*]u8 {
+        const s = gpa.alloc(u8, @max(len, 1)) catch return null;
+        return s.ptr;
+    }
+    pub fn free(ptr: [*]u8, len: usize) callconv(.c) void {
+        gpa.free(ptr[0..@max(len, 1)]);
+    }
+    pub fn outPtr() callconv(.c) [*]const u8 {
+        return out.written().ptr;
+    }
+    pub fn outLen() callconv(.c) usize {
+        return out.written().len;
+    }
+    pub fn revision() callconv(.c) f64 {
+        return @floatFromInt(counter);
+    }
+    pub fn state() callconv(.c) i32 {
+        out.clearRetainingCapacity();
+        editor.writeState(counter, &out.writer) catch return fail("Out of memory");
+        return @intCast(out.written().len);
+    }
+
+    pub fn pointerDown(x: f32, y: f32, button: u32, m: u32) callconv(.c) i32 {
+        const b: canvas.Button = switch (button) {
+            1 => .right,
+            2 => .middle,
+            else => .left,
+        };
+        return status(editor.pointerDown(.{ .x = x, .y = y }, b, mods(m)));
+    }
+    pub fn pointerMove(x: f32, y: f32, m: u32) callconv(.c) i32 {
+        return status(editor.pointerMove(.{ .x = x, .y = y }, mods(m)));
+    }
+    pub fn pointerUp(x: f32, y: f32, m: u32) callconv(.c) i32 {
+        return status(editor.pointerUp(.{ .x = x, .y = y }, mods(m)));
+    }
+    pub fn doubleClick(x: f32, y: f32) callconv(.c) i32 {
+        return status(editor.doubleClick(.{ .x = x, .y = y }));
+    }
+    pub fn cancel() callconv(.c) i32 {
+        return status(editor.cancel());
+    }
+    pub fn wheel(x: f32, y: f32, dx: f32, dy: f32, m: u32) callconv(.c) i32 {
+        return status(editor.cv.wheel(.{ .x = x, .y = y }, dx, dy, mods(m)));
+    }
+    pub fn pinch(x: f32, y: f32, factor: f32) callconv(.c) i32 {
+        if (!(factor > 0) or !std.math.isFinite(factor)) return 0;
+        return status(editor.cv.pinch(.{ .x = x, .y = y }, factor));
+    }
+    pub fn setSpace(down: bool) callconv(.c) i32 {
+        return status(editor.cv.setSpace(down));
+    }
+    pub fn setTool(tool: u32) callconv(.c) i32 {
+        const t = std.enums.fromInt(canvas.Tool, tool) orelse return fail("Unknown tool");
+        _ = editor.setTool(t);
+        return status({});
+    }
+    pub fn zoomBy(factor: f32, w: f32, h: f32) callconv(.c) i32 {
+        return status(editor.zoomBy(factor, .{ .x = w, .y = h }));
+    }
+    pub fn zoomToFit(w: f32, h: f32) callconv(.c) i32 {
+        return status(editor.zoomToFit(.{ .x = w, .y = h }));
+    }
+    pub fn resetZoom(w: f32, h: f32) callconv(.c) i32 {
+        return status(editor.resetZoom(.{ .x = w, .y = h }));
+    }
+
+    pub fn nudge(dx: f32, dy: f32) callconv(.c) i32 {
+        return status(editor.cv.nudge(&editor.doc, dx, dy));
+    }
+    pub fn deleteSelection() callconv(.c) i32 {
+        return status(editor.cv.deleteSelection(&editor.doc));
+    }
+    pub fn selectAll() callconv(.c) i32 {
+        return status(editor.doc.selectAll());
+    }
+    pub fn duplicateSelection() callconv(.c) i32 {
+        return status(editor.doc.duplicateSelection());
+    }
+    pub fn clearSelection() callconv(.c) i32 {
+        return status(editor.doc.clearSelection());
+    }
+    pub fn undo() callconv(.c) i32 {
+        return status(editor.undo());
+    }
+    pub fn redo() callconv(.c) i32 {
+        return status(editor.redo());
+    }
+    pub fn select(id: u32, mode: u32) callconv(.c) i32 {
+        const m = std.enums.fromInt(Editor.SelectMode, mode) orelse return fail("Unknown selection mode");
+        return status(editor.select(id, m));
+    }
+    pub fn moveToIndex(id: u32, index: u32) callconv(.c) i32 {
+        return status(editor.doc.moveToIndex(id, index));
+    }
+    pub fn arrange(id: u32, how: u32) callconv(.c) i32 {
+        const a = std.enums.fromInt(document.Arrange, how) orelse return fail("Unknown arrangement");
+        return status(editor.arrange(optId(id), a));
+    }
+    pub fn remove(id: u32) callconv(.c) i32 {
+        return status(editor.doc.remove(id));
+    }
+
+    pub fn beginEdit() callconv(.c) i32 {
+        return status(editor.beginEdit());
+    }
+    pub fn endEdit() callconv(.c) i32 {
+        return status(editor.endEdit());
+    }
+    pub fn endUpdate() callconv(.c) i32 {
+        return status(editor.endUpdate());
+    }
+    pub fn setNumber(id: u32, prop: u32, v: f32) callconv(.c) i32 {
+        const p = std.enums.fromInt(Prop, prop) orelse return fail("Unknown property");
+        return status(editor.set(optId(id), p, .{ .num = v }));
+    }
+    pub fn setColor(id: u32, prop: u32, present: bool, r: u8, g: u8, b: u8, a: u8) callconv(.c) i32 {
+        const p = std.enums.fromInt(Prop, prop) orelse return fail("Unknown property");
+        return status(editor.set(optId(id), p, .{ .color = color(present, r, g, b, a) }));
+    }
+    pub fn setString(id: u32, prop: u32, ptr: [*]const u8, len: usize) callconv(.c) i32 {
+        const p = std.enums.fromInt(Prop, prop) orelse return fail("Unknown property");
+        return status(editor.set(optId(id), p, .{ .str = bytes(ptr, len) }));
+    }
+    pub fn setFlag(id: u32, prop: u32, v: bool) callconv(.c) i32 {
+        const p = std.enums.fromInt(Prop, prop) orelse return fail("Unknown property");
+        return status(editor.set(optId(id), p, .{ .flag = v }));
+    }
+    pub fn setTextAlign(id: u32, how: u32) callconv(.c) i32 {
+        const a = std.enums.fromInt(document.TextAlign, how) orelse return fail("Unknown alignment");
+        return status(editor.set(optId(id), .text_align, .{ .text_align = a }));
+    }
+    /// Width and height <= 0 keep the current size.
+    pub fn setDocument(w: f32, h: f32, set_background: bool, present: bool, r: u8, g: u8, b: u8, a: u8) callconv(.c) i32 {
+        return status(editor.setDocument(
+            if (w > 0) w else null,
+            if (h > 0) h else null,
+            color(present, r, g, b, a),
+            set_background,
+        ));
+    }
+
+    pub fn setEditText(ptr: [*]const u8, len: usize) callconv(.c) i32 {
+        return status(editor.setEditText(bytes(ptr, len)));
+    }
+    pub fn clearEditText() callconv(.c) i32 {
+        return status(editor.commitText());
+    }
+    /// A KeyResult.
+    pub fn keyDown(ptr: [*]const u8, len: usize, m: u32, w: f32, h: f32) callconv(.c) i32 {
+        changed();
+        const km = mods(m);
+        const r = editor.key(bytes(ptr, len), .{ .shift = km.shift, .alt = km.alt, .ctrl = km.ctrl }, .{ .x = w, .y = h }) catch return fail("Out of memory");
+        return @intFromEnum(r);
+    }
+    pub fn keyUp(ptr: [*]const u8, len: usize) callconv(.c) i32 {
+        changed();
+        return @intFromBool(editor.keyUp(bytes(ptr, len)));
+    }
+
+    pub fn newDocument() callconv(.c) i32 {
+        return status(editor.newDocument());
+    }
+    pub fn exampleDocument() callconv(.c) i32 {
+        return status(editor.exampleDocument());
+    }
+    pub fn load(ptr: [*]const u8, len: usize, name_ptr: [*]const u8, name_len: usize) callconv(.c) i32 {
+        changed();
+        out.clearRetainingCapacity();
+        editor.load(bytes(ptr, len), bytes(name_ptr, name_len), &out.writer) catch return -1;
+        return 0;
+    }
+    pub fn save() callconv(.c) i32 {
+        return produce(Editor.save);
+    }
+    pub fn markSaved() callconv(.c) i32 {
+        return status(editor.markSaved());
+    }
+    pub fn exportSvg() callconv(.c) i32 {
+        return produce(Editor.exportSvg);
+    }
+};
+
+comptime {
+    if (builtin.target.cpu.arch.isWasm()) {
+        // Every public function of `wasm`, as kw_snake_case.
+        for (std.meta.declarations(wasm)) |name| @export(&@field(wasm, name), .{ .name = "kw_" ++ snake(name) });
+    }
+}
+
+/// "pointerDown" -> "pointer_down", for the export names.
+fn snake(comptime name: []const u8) []const u8 {
+    comptime var s: []const u8 = "";
+    inline for (name) |ch| s = s ++ if (std.ascii.isUpper(ch)) "_" ++ [_]u8{std.ascii.toLower(ch)} else [_]u8{ch};
+    return s;
+}
+
+// ---- tests -------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn testEditor() !Editor {
+    var e = try Editor.init(testing.allocator);
+    e.newDocument();
+    return e;
+}
+
+test "a group of updates is one undo step, and one that changes nothing is none" {
+    var e = try testEditor();
+    defer e.deinit();
+    const a = try e.doc.addShape(.rect, 0, 0, 10, 10);
+    const b = try e.doc.addShape(.text, 0, 0, 10, 10);
+    try e.doc.selectAll();
+    const steps = e.doc.undo_stack.items.len;
+
+    e.beginEdit();
+    try e.set(null, .opacity, .{ .num = 0.5 });
+    e.endUpdate();
+    try e.set(null, .opacity, .{ .num = 2 });
+    try e.set(null, .corner_radius, .{ .num = -4 });
+    e.endUpdate();
+    e.endEdit();
+    try testing.expectEqual(steps + 1, e.doc.undo_stack.items.len);
+    try testing.expectEqual(1, e.doc.find(a).?.opacity);
+    try testing.expectEqual(0, e.doc.find(a).?.corner_radius);
+    // The radius is the rectangle's alone.
+    try testing.expectEqual(0, e.doc.find(b).?.corner_radius);
+
+    e.beginEdit();
+    try e.set(a, .opacity, .{ .num = 1 });
+    e.endEdit();
+    try testing.expectEqual(steps + 1, e.doc.undo_stack.items.len);
+
+    try e.undo();
+    try testing.expectEqual(1, e.doc.find(a).?.opacity);
+    try testing.expectEqual(8, e.doc.find(a).?.corner_radius);
+
+    try e.setDocument(640, null, null, true);
+    e.endUpdate();
+    try testing.expectEqual(.{ 640, 800, null }, .{ e.doc.width, e.doc.height, e.doc.background });
+    try e.undo();
+    try testing.expectEqual(.{ 1280, 800, Color.hex(0xFFFFFF) }, .{ e.doc.width, e.doc.height, e.doc.background.? });
+}
+
+test "text edits commit before a click, and an emptied text shape goes" {
+    var e = try testEditor();
+    defer e.deinit();
+    e.cv.tool = .text;
+    try e.pointerDown(.{ .x = 50, .y = 50 }, .left, .{});
+    try e.pointerUp(.{ .x = 50, .y = 50 }, .{});
+    const id = e.editing.?;
+    try testing.expectEqual(id, e.cv.feedback(&e.doc).edit_text.?);
+
+    try e.setEditText("Hello");
+    try e.pointerDown(.{ .x = 900, .y = 900 }, .left, .{});
+    try e.pointerUp(.{ .x = 900, .y = 900 }, .{});
+    try testing.expectEqual(null, e.editing);
+    try testing.expectEqualStrings("Hello", e.doc.find(id).?.text);
+
+    try e.select(id, .replace);
+    try testing.expectEqual(.handled, try e.key("Enter", .{}, .{}));
+    try e.setEditText("  \n");
+    try testing.expectEqual(.save, try e.key("s", .{ .ctrl = true }, .{}));
+    try testing.expectEqual(null, e.doc.indexOf(id));
+}
+
+test "keys follow the native shortcut table" {
+    var e = try testEditor();
+    defer e.deinit();
+    const vp: Vec2 = .{ .x = 800, .y = 600 };
+    try testing.expectEqual(.handled, try e.key("R", .{}, vp));
+    try testing.expectEqual(.rect, e.cv.tool);
+    try testing.expectEqual(.unhandled, try e.key("R", .{ .shift = true }, vp));
+    try e.pointerDown(.{ .x = 10, .y = 10 }, .left, .{});
+    try e.pointerUp(.{ .x = 10, .y = 10 }, .{});
+    const id = e.doc.selection.items[0];
+    try testing.expectEqual(.handled, try e.key("ArrowRight", .{ .shift = true }, vp));
+    try testing.expectEqual(-30, e.doc.find(id).?.x);
+    try testing.expectEqual(.handled, try e.key("z", .{ .ctrl = true }, vp));
+    try testing.expectEqual(-40, e.doc.find(id).?.x);
+    try testing.expectEqual(.handled, try e.key("Z", .{ .ctrl = true, .shift = true }, vp));
+    try testing.expectEqual(-30, e.doc.find(id).?.x);
+    try testing.expectEqual(.save_as, try e.key("S", .{ .ctrl = true, .shift = true }, vp));
+    try testing.expectEqual(.export_svg, try e.key("e", .{ .ctrl = true }, vp));
+    try testing.expectEqual(.handled, try e.key("Backspace", .{}, vp));
+    try testing.expectEqual(0, e.doc.shapes.items.len);
+}
+
+test "a damaged design names its line and keeps the open one" {
+    var e = try Editor.init(testing.allocator);
+    defer e.deinit();
+    var msg: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer msg.deinit();
+    const n = e.doc.shapes.items.len;
+    try testing.expectError(error.Failed, e.load("kannwas 1\ndocument width=10 height=10 background=none\nrect id=1\n", "a.kannwas", &msg.writer));
+    try testing.expectEqualStrings("Couldn't open a.kannwas: damaged (line 3)", msg.written());
+    try testing.expectEqual(n, e.doc.shapes.items.len);
+
+    var saved: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer saved.deinit();
+    try e.set(e.doc.shapes.items[0].id, .x, .{ .num = 3 });
+    e.endUpdate();
+    try testing.expect(e.dirty());
+    try e.save(&saved.writer);
+    e.markSaved();
+    try testing.expect(!e.dirty());
+    try e.load(saved.written(), "b.kannwas", &msg.writer);
+    try testing.expectEqual(3, e.doc.shapes.items[0].x);
+    try testing.expect(!e.dirty() and !e.doc.canUndo());
+}
