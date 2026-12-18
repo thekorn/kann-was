@@ -458,7 +458,7 @@ pub const Document = struct {
 
     /// Children of removed shapes move up to the nearest surviving
     /// ancestor, keeping their place on the artboard.
-    fn reparentOrphans(d: *Document, removed: []const Id) void {
+    fn adoptOrphans(d: *Document, removed: []const Id) void {
         for (d.shapes.items) |*s| {
             while (s.parent) |p| {
                 if (std.mem.findScalar(Id, removed, p) == null) break;
@@ -471,7 +471,7 @@ pub const Document = struct {
     pub fn remove(d: *Document, id: Id) Error!void {
         const i = d.indexOf(id) orelse return error.UnknownShape;
         try d.record();
-        d.reparentOrphans(&.{id});
+        d.adoptOrphans(&.{id});
         d.shapes.orderedRemove(i).deinit(d.gpa);
         if (std.mem.findScalar(Id, d.selection.items, id)) |j| _ = d.selection.orderedRemove(j);
     }
@@ -481,7 +481,7 @@ pub const Document = struct {
     pub fn deleteSelection(d: *Document) Allocator.Error!void {
         if (d.selection.items.len == 0) return;
         try d.record();
-        d.reparentOrphans(d.selection.items);
+        d.adoptOrphans(d.selection.items);
         var i: usize = 0;
         while (i < d.shapes.items.len) {
             if (d.isSelected(d.shapes.items[i].id)) {
