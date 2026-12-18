@@ -975,3 +975,104 @@ test "a version 2 design reopens with its references and saves them back" {
     try e.load(saved.written(), "new.kannwas", &msg.writer);
     try testing.expectEqual(1, e.doc.shapes.items.len);
 }
+
+test "export numbers match what web/bridge.js sends" {
+    // The tables in bridge.js, by position.
+    const props = [_][]const u8{ "name", "text", "x", "y", "w", "h", "corner_radius", "opacity", "font_size", "stroke_width", "fill", "stroke", "text_align", "visible", "locked" };
+    try testing.expectEqual(props.len, @typeInfo(Prop).@"enum".field_names.len);
+    inline for (props, 0..) |p, i| try testing.expectEqual(i, @intFromEnum(@field(Prop, p)));
+    inline for (.{ "select", "rect", "ellipse", "text" }, 0..) |t, i| try testing.expectEqual(i, @intFromEnum(@field(canvas.Tool, t)));
+    inline for (.{ "replace", "add", "toggle", "range" }, 0..) |m, i| try testing.expectEqual(i, @intFromEnum(@field(Editor.SelectMode, m)));
+    inline for (.{ "forward", "backward", "front", "back" }, 0..) |a, i| try testing.expectEqual(i, @intFromEnum(@field(document.Arrange, a)));
+    inline for (.{ "left", "center", "right" }, 0..) |a, i| try testing.expectEqual(i, @intFromEnum(@field(document.TextAlign, a)));
+    // keyActions: 0 is unhandled, 1 handled, then the file actions.
+    inline for (.{ "unhandled", "handled", "new", "open", "save", "save_as", "export_svg" }, 0..) |r, i| try testing.expectEqual(i, @intFromEnum(@field(KeyResult, r)));
+    // modBits: shift 1, alt 2, ctrl or meta 4, space 8.
+    try testing.expectEqual(canvas.Mods{ .shift = true, .ctrl = true, .space = true }, wasm.mods(1 | 4 | 8));
+    try testing.expectEqual(canvas.Mods{ .alt = true }, wasm.mods(2));
+    try testing.expectEqualStrings("kw_set_edit_text", "kw_" ++ comptime snake("setEditText"));
+}
+
+test "the state JSON carries what the web UI and renderer read" {
+    var e = try testEditor();
+    defer e.deinit();
+    const r = try e.doc.addShape(.rect, 10, 20, 30, 40);
+    try e.set(r, .stroke, .{ .color = .{ .r = 1, .g = 2, .b = 3 } });
+    e.endUpdate();
+    const t = try e.doc.addShape(.text, 0, 0, 200, 40);
+    try e.startTextEdit(t);
+    try e.setEditText("Draft");
+    e.zoomBy(2, .{ .x = 800, .y = 600 });
+
+    // Read by the names web/app.js and web/renderer.js use.
+    const json = struct {
+        fn at(v: std.json.Value, key: []const u8) std.json.Value {
+            return v.object.get(key) orelse .null;
+        }
+        fn num(v: std.json.Value) f64 {
+            return switch (v) {
+                .integer => |i| @floatFromInt(i),
+                .float => |f| f,
+                else => std.math.nan(f64),
+            };
+        }
+        fn rgba(v: std.json.Value) ?[4]f64 {
+            if (v != .array) return null;
+            const a = v.array.items;
+            return .{ num(a[0]), num(a[1]), num(a[2]), num(a[3]) };
+        }
+        fn str(v: std.json.Value) []const u8 {
+            return if (v == .string) v.string else "";
+        }
+    };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try e.writeState(7, &out.writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const s = parsed.value;
+    try testing.expectEqual(7, json.num(json.at(s, "revision")));
+    const doc = json.at(s, "doc");
+    try testing.expectEqual(.{ 1280, 800 }, .{ json.num(json.at(doc, "width")), json.num(json.at(doc, "height")) });
+    try testing.expectEqual([4]f64{ 255, 255, 255, 255 }, json.rgba(json.at(doc, "background")).?);
+    const shapes = json.at(s, "shapes").array.items;
+    try testing.expectEqual(2, shapes.len);
+    try testing.expectEqual(r, json.num(json.at(shapes[0], "id")));
+    try testing.expectEqualStrings("rect", json.str(json.at(shapes[0], "kind")));
+    try testing.expectEqual([4]f64{ 0xD9, 0xD4, 0xCC, 255 }, json.rgba(json.at(shapes[0], "fill")).?);
+    try testing.expectEqual([4]f64{ 1, 2, 3, 255 }, json.rgba(json.at(shapes[0], "stroke")).?);
+    try testing.expectEqual(8, json.num(json.at(shapes[0], "cornerRadius")));
+    try testing.expectEqual(24, json.num(json.at(shapes[1], "fontSize")));
+    try testing.expectEqualStrings("text", json.str(json.at(shapes[1], "kind")));
+    try testing.expectEqualStrings("left", json.str(json.at(shapes[1], "textAlign")));
+    // The shape keeps its text until the field commits.
+    try testing.expectEqualStrings("Text", json.str(json.at(shapes[1], "text")));
+    const editing = json.at(s, "editing");
+    try testing.expectEqual(t, json.num(json.at(editing, "id")));
+    try testing.expectEqualStrings("Draft", json.str(json.at(editing, "text")));
+    const feedback = json.at(s, "feedback");
+    try testing.expectEqual(t, json.num(json.at(feedback, "editText")));
+    try testing.expectEqualStrings("default", json.str(json.at(feedback, "cursor")));
+    const selection = json.at(s, "selection").array.items;
+    try testing.expectEqual(1, selection.len);
+    try testing.expectEqual(t, json.num(selection[0]));
+    try testing.expectEqualStrings("select", json.str(json.at(s, "tool")));
+    const view = json.at(s, "view");
+    try testing.expectEqual(.{ -400, -300, 2 }, .{ json.num(json.at(view, "panX")), json.num(json.at(view, "panY")), json.num(json.at(view, "zoom")) });
+    try testing.expectEqual(.{ true, false, true }, .{ json.at(s, "canUndo").bool, json.at(s, "canRedo").bool, json.at(s, "dirty").bool });
+
+    // A transparent artboard is null, and a saved design is not dirty.
+    e.commitText();
+    try e.setDocument(null, null, null, true);
+    e.endUpdate();
+    e.markSaved();
+    out.clearRetainingCapacity();
+    try e.writeState(8, &out.writer);
+    const after = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer after.deinit();
+    const a = after.value;
+    try testing.expectEqual(.null, json.at(json.at(a, "doc"), "background"));
+    try testing.expectEqual(.null, json.at(a, "editing"));
+    try testing.expectEqualStrings("Draft", json.str(json.at(json.at(a, "shapes").array.items[1], "text")));
+    try testing.expect(!json.at(a, "dirty").bool);
+}
