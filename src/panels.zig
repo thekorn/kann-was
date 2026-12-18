@@ -384,9 +384,14 @@ pub const Panels = struct {
             if (!differs(s, field, v)) continue;
             switch (v) {
                 .str => |str| (if (field == .name) doc.setName(id, str) else doc.setText(id, str)) catch |e| report(e),
-                .num => |n| {
-                    const shape = doc.edit(id) catch |e| return report(e);
-                    numberSlot(shape, field).* = clampField(field, n);
+                .num => |n| switch (field) {
+                    // X and Y carry a frame's children along.
+                    .x => doc.moveTo(id, n, s.y) catch |e| report(e),
+                    .y => doc.moveTo(id, s.x, n) catch |e| report(e),
+                    else => {
+                        const shape = doc.edit(id) catch |e| return report(e);
+                        numberSlot(shape, field).* = clampField(field, n);
+                    },
                 },
                 .color => |col| (doc.edit(id) catch |e| return report(e)).fill = col,
             }

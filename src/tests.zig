@@ -137,3 +137,31 @@ test "opening a file that isn't a design keeps the current one" {
     try std.testing.expect(state.path == null);
     try std.testing.expect(std.mem.startsWith(u8, state.status_buf[0..state.status_len], "Couldn't open build.zig"));
 }
+
+test "moving a frame with arrows or the inspector carries its children" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const frame = try state.doc.addShape(.rect, 100, 100, 200, 100);
+    const child = try state.doc.addShape(.text, 120, 130, 80, 24);
+    (try state.doc.edit(child)).parent = frame;
+
+    try state.doc.select(frame);
+    t.key(.right); // GTK delivers arrows as named keys
+    _ = t.shortcut(.{ .key = ui.Shortcut.down, .shift = true });
+    try std.testing.expectEqual(101, state.doc.find(frame).?.x);
+    try std.testing.expectEqual(121, state.doc.find(child).?.x);
+    try std.testing.expectEqual(140, state.doc.find(child).?.y);
+
+    // A frame and its child selected together move once.
+    try state.doc.addToSelection(child);
+    t.key(.left);
+    try std.testing.expectEqual(120, state.doc.find(child).?.x);
+
+    // ⌘Z takes back the last nudge for both.
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    try std.testing.expectEqual(121, state.doc.find(child).?.x);
+    try std.testing.expectEqual(101, state.doc.find(frame).?.x);
+}

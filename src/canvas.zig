@@ -250,7 +250,7 @@ pub const Canvas = struct {
                 const delta = want.sub(g.applied);
                 if (delta.x == 0 and delta.y == 0) return;
                 try c.beginChange(doc);
-                moveSelection(doc, delta);
+                try doc.moveSelectionBy(delta.x, delta.y);
                 g.applied = want;
             },
             .resize => |g| {
@@ -323,7 +323,7 @@ pub const Canvas = struct {
         if (c.gesture != .none or selectionBounds(doc) == null) return;
         try doc.beginEdit();
         defer doc.endEdit();
-        moveSelection(doc, .{ .x = dx, .y = dy });
+        try doc.moveSelectionBy(dx, dy);
     }
 
     /// Deletes the selected shapes, as one undo step.
@@ -451,15 +451,6 @@ pub fn selectionBounds(doc: *const Document) ?Rect {
         if (doc.isSelected(s.id)) out = if (out) |b| b.merge(shapeRect(s)) else shapeRect(s);
     }
     return out;
-}
-
-fn moveSelection(doc: *Document, d: Vec2) void {
-    for (doc.shapes.items) |*s| {
-        if (doc.isSelected(s.id)) {
-            s.x += d.x;
-            s.y += d.y;
-        }
-    }
 }
 
 /// Maps every selected shape from box `from` to box `to`, scaling positions

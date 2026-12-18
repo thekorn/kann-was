@@ -272,6 +272,9 @@ pub const Editor = struct {
         if (!applies(s, prop) or !differs(s, prop, v)) return;
         try e.openEdit();
         switch (prop) {
+            // X and Y carry a frame's children along.
+            .x => try e.doc.moveTo(id, clamp(prop, v.num), s.y),
+            .y => try e.doc.moveTo(id, s.x, clamp(prop, v.num)),
             .name => try e.doc.setName(id, v.str),
             .text => try e.doc.setText(id, v.str),
             else => {
