@@ -931,6 +931,103 @@ test "selection set operations" {
     try testing.expect(!d.isSelected(2));
 }
 
+test "shift-click range selection runs from the primary to the target, either way" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    for (0..5) |_| _ = try d.addShape(.rect, 0, 0, 1, 1); // ids 1..5, paint order
+    d.clearSelection();
+    const steps = d.undo_stack.items.len;
+    const revision = d.revision;
+
+    try d.selectRange(3); // nothing selected yet: just the target
+    try testing.expectEqualSlices(Id, &.{3}, d.selection.items);
+    try d.selectRange(5); // upward, the target becomes the primary
+    try testing.expectEqualSlices(Id, &.{ 3, 4, 5 }, d.selection.items);
+    try d.select(4);
+    try d.selectRange(1); // downward from the new primary
+    try testing.expectEqualSlices(Id, &.{ 2, 3, 4, 1 }, d.selection.items);
+    try testing.expectEqual(@as(Id, 1), d.primarySelected().?.id);
+
+    // Selection is not a change: no undo step, no unsaved marker.
+    try testing.expectEqual(steps, d.undo_stack.items.len);
+    try testing.expectEqual(revision, d.revision);
+    try testing.expectError(error.UnknownShape, d.selectRange(99));
+}
+
+test "select all skips hidden and locked layers" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    for (0..4) |_| _ = try d.addShape(.rect, 0, 0, 1, 1);
+    (try d.edit(2)).visible = false;
+    (try d.edit(3)).locked = true;
+    try d.selectAll();
+    try testing.expectEqualSlices(Id, &.{ 1, 4 }, d.selection.items);
+}
+
+test "arranging inside an open edit joins it, and nested beginEdit adds no step" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    for (0..4) |_| _ = try d.addShape(.rect, 0, 0, 1, 1);
+    d.clearHistory();
+    try d.select(1);
+    try d.addToSelection(3);
+
+    try d.beginEdit();
+    try d.beginEdit(); // nested: ignored
+    // Each selected layer steps up one, without jumping over another
+    // selected one: 1 passes 2, 3 passes 4.
+    try d.arrangeSelection(.forward);
+    try testing.expectEqual([4]Id{ 2, 1, 4, 3 }, order(&d));
+    try testing.expect(d.editing); // the outer edit is still open
+    try d.moveSelectionBy(10, 0);
+    d.endEdit();
+    try testing.expectEqual(@as(usize, 1), d.undo_stack.items.len);
+
+    try testing.expect(try d.undo());
+    try testing.expectEqual([4]Id{ 1, 2, 3, 4 }, order(&d));
+    try testing.expectEqual(@as(f32, 0), d.find(1).?.x);
+    try testing.expect(try d.redo());
+    try testing.expectEqual([4]Id{ 2, 1, 4, 3 }, order(&d));
+    try testing.expectEqual(@as(f32, 10), d.find(3).?.x);
+}
+
+test "a layer dropped above or below another lands next to it, from either side" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    for (0..5) |_| _ = try d.addShape(.rect, 0, 0, 1, 1); // [1 2 3 4 5], 5 on top
+    d.clearHistory();
+    try d.moveLayer(1, 3, true); // up, just above 4
+    try testing.expectEqual([5]Id{ 2, 3, 4, 1, 5 }, firstIds(5, &d));
+    try d.moveLayer(5, 0, false); // down, just below 2
+    try testing.expectEqual([5]Id{ 5, 2, 3, 4, 1 }, firstIds(5, &d));
+    try d.moveLayer(3, 0, true); // down, just above 5
+    try testing.expectEqual([5]Id{ 5, 3, 2, 4, 1 }, firstIds(5, &d));
+    try d.moveLayer(4, 1, false); // down, just below 3
+    try testing.expectEqual([5]Id{ 5, 4, 3, 2, 1 }, firstIds(5, &d));
+    try testing.expectEqual(@as(usize, 4), d.undo_stack.items.len);
+
+    // Drops that leave it where it is, or miss the list, record nothing.
+    try d.moveLayer(2, 4, false); // 2 is already just below 1
+    try d.moveLayer(1, 9, true);
+    try testing.expectEqual([5]Id{ 5, 4, 3, 2, 1 }, firstIds(5, &d));
+    try testing.expectEqual(@as(usize, 4), d.undo_stack.items.len);
+    try testing.expectError(error.UnknownShape, d.moveLayer(99, 0, true));
+}
+
+test "a parent cycle from a damaged file does not hang moves" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    _ = try d.insert(.{ .id = 1, .kind = .rect, .name = "A", .x = 0, .y = 0, .w = 1, .h = 1, .parent = 2 });
+    _ = try d.insert(.{ .id = 2, .kind = .rect, .name = "B", .x = 0, .y = 0, .w = 1, .h = 1, .parent = 1 });
+    _ = try d.insert(.{ .id = 3, .kind = .rect, .name = "C", .x = 0, .y = 0, .w = 1, .h = 1 });
+    try testing.expect(!d.isDescendant(3, 1));
+    try d.moveBy(3, 5, 0);
+    try d.moveBy(1, 0, 7);
+    try expectAt(&d, 1, 0, 7);
+    try expectAt(&d, 2, 0, 7);
+    try expectAt(&d, 3, 5, 0);
+}
+
 test "duplicateSelection copies above originals and selects copies" {
     var d = Document.init(testing.allocator);
     defer d.deinit();
