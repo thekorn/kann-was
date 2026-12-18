@@ -40,6 +40,7 @@ pub fn build(b: *std.Build) void {
             .imports = imports,
         }),
         .filters = filters,
+        .test_runner = .{ .path = b.path("src/test_runner.zig"), .mode = .simple },
     });
     b.step("test", "Run the tests").dependOn(&b.addRunArtifact(tests).step);
 
