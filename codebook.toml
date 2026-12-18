@@ -7,6 +7,7 @@ words = [
     "artboard",
     "bgra",
     "bufs",
+    "cdylib",
     "cflags",
     "consolas",
     "dblclick",
@@ -49,6 +50,7 @@ words = [
     "nesw",
     "nvim",
     "nwse",
+    "oxalica",
     "pipefail",
     "pointercancel",
     "pointerdown",
@@ -69,6 +71,7 @@ words = [
     "ui's",
     "undoable",
     "vao",
+    "wasip",
     "webgl",
     "zeile",
     "zig's",
@@ -79,7 +82,13 @@ words = [
 ]
 
 # Generated files and this file's own regexes
-ignore_paths = ["devenv.lock", "flake.lock", "codebook.toml", "tree-sitter-kannwas/src/**"]
+ignore_paths = [
+    "devenv.lock",
+    "flake.lock",
+    "codebook.toml",
+    "tree-sitter-kannwas/src/**",
+    "editors/zed/Cargo.lock",
+]
 
 ignore_patterns = [
     # Package hashes in build.zig.zon

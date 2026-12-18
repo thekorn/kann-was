@@ -9,7 +9,9 @@
   # Codebook spell checks code and prose; `codebook-lsp serve` is its language
   # server for editors, and `codebook-lsp lint` checks files from the shell.
   # just runs the recipes in the justfile, and python3 serves the web editor.
-  packages = [ pkgs.codebook pkgs.just pkgs.python3 ];
+  # tree-sitter, with Node for grammar.js, generates and tests the grammar in
+  # tree-sitter-kannwas.
+  packages = [ pkgs.codebook pkgs.just pkgs.python3 pkgs.tree-sitter pkgs.nodejs ];
 
   # On Linux, NanoUI loads these with dlopen when the window opens, as in
   # nix/package.nix. `just run-app` puts them on LD_LIBRARY_PATH for the editor
@@ -18,9 +20,22 @@
     lib.makeLibraryPath [ pkgs.gtk4 pkgs.glib pkgs.libGL pkgs.libx11 ]
   );
 
+  # The Zed extension in editors/zed is Rust compiled to a WebAssembly
+  # component.
+  languages.rust = {
+    enable = true;
+    channel = "stable";
+    targets = [ "wasm32-wasip2" ];
+  };
+
+  # kannwas-lsp, the language server for .kannwas files, lands in zig-out/bin,
+  # so editors started from this shell find it after `zig build`.
+  enterShell = ''
+    export PATH="$DEVENV_ROOT/zig-out/bin:$PATH"
+  ''
   # Zig skips the macOS SDK lookup when these are set and then cannot find
   # libobjc or the system frameworks, so let it find the SDK itself.
-  enterShell = lib.optionalString pkgs.stdenv.isDarwin ''
+  + lib.optionalString pkgs.stdenv.isDarwin ''
     unset NIX_CFLAGS_COMPILE NIX_LDFLAGS
   '';
 
