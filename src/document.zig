@@ -351,7 +351,12 @@ pub const Document = struct {
         try to.ensureUnusedCapacity(d.gpa, 1);
         const current = try d.snapshot();
         to.appendAssumeCapacity(current);
+        // Undo and redo never hand out an id again: saved files and
+        // editing tools keep shapes by id, so an undone shape's id must
+        // not name a new one. (An abandoned edit may reuse its ids.)
+        const next_id = d.next_id;
         d.restore(from.pop().?);
+        d.next_id = @max(d.next_id, next_id);
         d.revision += 1;
         return true;
     }
@@ -950,7 +955,7 @@ test "duplicating a frame copies its contents as one group above it" {
     try d.addToSelection(2);
     try d.duplicateSelection();
     try testing.expectEqual(@as(usize, 7), d.shapes.items.len);
-    try testing.expectEqualSlices(Id, &.{ 5, 6 }, d.selection.items); // undo restored next_id
+    try testing.expectEqualSlices(Id, &.{ 8, 9 }, d.selection.items); // undo does not reuse ids
 
     try d.select(3); // a lone copied child stays in the same parent
     try d.duplicateSelection();

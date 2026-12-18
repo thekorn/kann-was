@@ -995,3 +995,87 @@ test "a save that fails part way leaves the design to save in full on retry" {
         try testing.expectEqualStrings(want, bytes);
     }
 }
+
+test "random edits with a save after each reopen as the design that was saved" {
+    const names = [_][]const u8{ "title", "page", "card", "second", "New \"frame\" ü", "artboard" };
+    const texts = [_][]const u8{ "", "Hello", "Zeile 1\nZeile 2", "\"quoted\" \\ and\ttab" };
+    var seed: u64 = 0;
+    while (seed < 40) : (seed += 1) {
+        var random: std.Random.DefaultPrng = .init(seed);
+        const rand = random.random();
+        var o = try openOk(rich);
+        defer o.deinit();
+        // The component's own layers change what every instance shows when
+        // reopened, so the edits leave them alone.
+        const component = [_]document.Id{ o.doc.shapes.items[0].id, o.doc.shapes.items[1].id, o.doc.shapes.items[2].id };
+
+        for (0..20) |step| {
+            errdefer std.debug.print("seed {d}, step {d}\n", .{ seed, step });
+            const len = o.doc.shapes.items.len;
+            const target = if (len == 0) null else o.doc.shapes.items[rand.uintLessThan(usize, len)];
+            const free = if (target) |t| std.mem.findScalar(document.Id, &component, t.id) == null else false;
+            switch (rand.uintLessThan(u8, 10)) {
+                0 => if (free and target.?.kind == .text) try o.doc.setText(target.?.id, texts[rand.uintLessThan(usize, texts.len)]),
+                1 => if (free) try o.doc.setName(target.?.id, names[rand.uintLessThan(usize, names.len)]),
+                2 => if (free) {
+                    const sh = try o.doc.edit(target.?.id);
+                    switch (rand.uintLessThan(u8, 8)) {
+                        0 => sh.fill = if (rand.boolean()) null else document.Color.hex(rand.int(u24)),
+                        1 => sh.stroke = .{ .r = rand.int(u8), .g = rand.int(u8), .b = rand.int(u8), .a = rand.int(u8) },
+                        2 => sh.stroke_width = @floatFromInt(rand.uintLessThan(u8, 8)),
+                        3 => sh.opacity = @as(f32, @floatFromInt(rand.uintAtMost(u8, 8))) / 8,
+                        4 => sh.w = @floatFromInt(rand.uintLessThan(u16, 500)),
+                        5 => if (sh.kind == .rect) {
+                            sh.corner_radius = @floatFromInt(rand.uintLessThan(u8, 20));
+                        } else if (sh.kind == .text) {
+                            sh.font_size = @floatFromInt(rand.intRangeAtMost(u8, 8, 40));
+                            sh.text_align = rand.enumValue(document.TextAlign);
+                        },
+                        6 => sh.visible = !sh.visible,
+                        else => sh.locked = !sh.locked,
+                    }
+                },
+                3 => if (free) try o.doc.moveBy(target.?.id, @floatFromInt(rand.intRangeAtMost(i8, -50, 50)), 0.5),
+                4 => if (free) try o.doc.remove(target.?.id),
+                5 => _ = try o.doc.addShape(rand.enumValue(document.Kind), 10, 10, 50, 30),
+                6 => if (free) {
+                    try o.doc.select(target.?.id);
+                    try o.doc.duplicateSelection();
+                },
+                7 => _ = try o.doc.undo(),
+                8 => _ = try o.doc.redo(),
+                else => if (free) try o.doc.moveToIndex(target.?.id, rand.uintAtMost(usize, len)),
+            }
+
+            const bytes = try saveToString(&o.doc, o.source);
+            defer testing.allocator.free(bytes);
+            var r = try openOk(bytes);
+            defer r.deinit();
+            errdefer std.debug.print("{s}\n", .{bytes});
+            try expectSameVisible(&o.doc, &r.doc);
+            // Saving what was reopened changes nothing.
+            const again = try saveToString(&r.doc, r.source);
+            defer testing.allocator.free(again);
+            try testing.expectEqualStrings(bytes, again);
+        }
+    }
+}
+
+test "a layer added after undoing a saved one is saved as itself" {
+    var o = try openOk(rich);
+    defer o.deinit();
+    _ = try o.doc.addShape(.ellipse, 10, 20, 30, 40);
+    const first = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(first);
+    _ = try o.doc.undo();
+    // The new layer reuses the undone layer's id.
+    const id = try o.doc.addShape(.text, 50, 60, 70, 80);
+    try o.doc.setText(id, "Hello");
+
+    const bytes = try saveToString(&o.doc, o.source);
+    defer testing.allocator.free(bytes);
+    var r = try openOk(bytes);
+    defer r.deinit();
+    try expectSameVisible(&o.doc, &r.doc);
+    try testing.expect(std.mem.find(u8, bytes, "ellipse") == null);
+}
