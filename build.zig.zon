@@ -8,6 +8,10 @@
             .url = "git+https://github.com/justrach/nanoui#3714b54401f99ae9180c23c365a0573c6942ec07",
             .hash = "nanoui-0.16.0-we0KMTJohQDf3miiiAGqXRa5ky4NV45L0X8wdaCJhrE_",
         },
+        .zlinter = .{
+            .url = "git+https://github.com/kurtwagner/zlinter?ref=0.17.x#13c9aa94ce82d060af66f72dc9b69cc3afc0ea3d",
+            .hash = "zlinter-0.0.1-OjQ08b1sFgBvVWCbfIWjwfgKw7zQ9FjKOWOeuZIj6X0z",
+        },
     },
     .paths = .{
         "build.zig",

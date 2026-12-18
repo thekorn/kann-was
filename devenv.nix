@@ -17,5 +17,6 @@
     zig version | grep -q '^0\.17\.'
     zig build
     zig build test
+    zig build lint
   '';
 }

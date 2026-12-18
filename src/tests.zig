@@ -8,7 +8,10 @@ test {
     _ = @import("theme.zig");
     _ = @import("document.zig");
     _ = @import("canvas.zig");
+    _ = @import("render.zig");
     _ = @import("storage.zig");
+    _ = @import("svg.zig");
+    _ = @import("panels.zig");
 }
 
 test "the editor shell renders its regions offscreen" {
