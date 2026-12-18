@@ -1,4 +1,5 @@
 const std = @import("std");
+const zlinter = @import("zlinter");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -41,4 +42,28 @@ pub fn build(b: *std.Build) void {
         .filters = filters,
     });
     b.step("test", "Run the tests").dependOn(&b.addRunArtifact(tests).step);
+
+    // Lint with zlinter. Only our own sources: not zig-pkg/ or .zig-cache/.
+    b.step("lint", "Lint the source code").dependOn(lint: {
+        var linter = zlinter.builder(b, .{});
+        linter.addPaths(.{
+            .include_dirs = &.{b.path("src")},
+            .include_files = &.{b.path("build.zig")},
+        });
+        // Short names such as x, w, and r are normal in drawing code.
+        linter.addRule(.{ .builtin = .field_naming }, .{
+            .error_field_min_len = .off,
+            .enum_field_min_len = .off,
+            .struct_field_min_len = .off,
+            .union_field_min_len = .off,
+        });
+        linter.addRule(.{ .builtin = .declaration_naming }, .{ .decl_name_min_len = .off });
+        linter.addRule(.{ .builtin = .function_naming }, .{});
+        linter.addRule(.{ .builtin = .file_naming }, .{});
+        linter.addRule(.{ .builtin = .switch_case_ordering }, .{});
+        linter.addRule(.{ .builtin = .no_unused }, .{});
+        linter.addRule(.{ .builtin = .no_deprecated }, .{});
+        linter.addRule(.{ .builtin = .no_orelse_unreachable }, .{});
+        break :lint linter.build();
+    });
 }
