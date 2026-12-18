@@ -1,0 +1,83 @@
+<!doctype html>
+<!--
+  The WebGL renderer on its own, without the editor: draws the sample poster
+  (examples/poster.kannwas) with the feedback the URL asks for, to check the
+  picture against the desktop editor's. Query parameters:
+    w, h                 canvas size in CSS pixels (default 944 × 830, the
+                         desktop editor's canvas at 1440 × 900)
+    zoom, panX, panY     the view (default: the artboard fitted, as native)
+    select=3             a selected shape, with its box and handles
+    hover=7              a hovered shape
+    marquee=x,y,w,h      a rubber-band box
+    edit=7               a text shape left out for editing
+    font=…               the font family (default svg.zig's)
+    bare=1               an artboard with no background
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Renderer test</title>
+<style>
+  html, body { margin: 0; background: #000; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script type="module">
+import { createRenderer } from "./renderer.js";
+
+const q = new URLSearchParams(location.search);
+const num = (k, d) => (q.has(k) ? Number(q.get(k)) : d);
+const rgba = (hex) => [0, 2, 4, 6].map((i) => parseInt(hex.slice(i, i + 2) || "ff", 16));
+
+const base = { stroke: null, strokeWidth: 0, opacity: 1, cornerRadius: 0, text: "", fontSize: 16, textAlign: "left", visible: true, locked: false };
+const shapes = [
+  { id: 1, kind: "rect", name: "Card", x: 80, y: 80, w: 1120, h: 640, fill: rgba("ffffff"), stroke: rgba("e4ded3ff"), strokeWidth: 1, cornerRadius: 32 },
+  { id: 2, kind: "ellipse", name: "Halo", x: 700, y: 120, w: 440, h: 440, fill: null, stroke: rgba("ff6b4aff"), strokeWidth: 2, opacity: 0.4 },
+  { id: 3, kind: "ellipse", name: "Sun", x: 760, y: 180, w: 320, h: 320, fill: rgba("ff6b4aff") },
+  { id: 4, kind: "rect", name: "Hill", x: 700, y: 420, w: 440, h: 220, fill: rgba("2d4a3eff"), cornerRadius: 24 },
+  { id: 5, kind: "ellipse", name: "Moon", x: 1060, y: 150, w: 56, h: 56, fill: rgba("f2c14eff") },
+  { id: 6, kind: "text", name: "Eyebrow", x: 160, y: 200, w: 480, h: 24, fill: rgba("ff6b4aff"), text: "KANN WAS · DESIGN STUDIO", fontSize: 16 },
+  { id: 7, kind: "text", name: "Title", x: 160, y: 240, w: 520, h: 84, fill: rgba("1f1b16ff"), text: "Design anything.", fontSize: 64 },
+  { id: 8, kind: "text", name: "Body", x: 160, y: 344, w: 500, h: 64, fill: rgba("6b645aff"), text: "Draw shapes, set type, then move,\nrestyle and reorder every layer.", fontSize: 20 },
+  { id: 9, kind: "rect", name: "Button", x: 160, y: 460, w: 220, h: 64, fill: rgba("1f1b16ff"), cornerRadius: 32 },
+  { id: 10, kind: "text", name: "Button label", x: 160, y: 480, w: 220, h: 24, fill: rgba("ffffff"), text: "Start editing", fontSize: 20, textAlign: "center" },
+  { id: 11, kind: "text", name: "Footnote", x: 160, y: 640, w: 400, h: 20, fill: rgba("a39b8fff"), text: "Made with Zig and NanoUI", fontSize: 14 },
+].map((s) => ({ ...base, ...s }));
+const doc = { width: 1280, height: 800, background: q.get("bare") ? null : rgba("f5f1eaff") };
+
+const w = num("w", 944), h = num("h", 830);
+const canvas = document.getElementById("c");
+canvas.style.width = `${w}px`;
+canvas.style.height = `${h}px`;
+
+// app.zig's fitArtboard: the whole artboard with a 48 margin, never past 100%.
+const fit = Math.min((w - 96) / doc.width, (h - 96) / doc.height, 1);
+const zoom = num("zoom", fit);
+const view = { zoom, panX: num("panX", (w - doc.width * zoom) / 2), panY: num("panY", (h - doc.height * zoom) / 2) };
+
+// canvas.zig's feedback for a selected shape: its box and 8 handles.
+const feedback = { hover: q.has("hover") ? num("hover") : null, selection: null, handles: [], showHandles: false, marquee: null, cursor: "default", editText: q.has("edit") ? num("edit") : null };
+if (q.has("select")) {
+  const s = shapes.find((x) => x.id === num("select"));
+  const r = { x: s.x * zoom + view.panX, y: s.y * zoom + view.panY, w: s.w * zoom, h: s.h * zoom };
+  feedback.selection = r;
+  feedback.showHandles = true;
+  const pts = [[0, 0], [0.5, 0], [1, 0], [1, 0.5], [1, 1], [0.5, 1], [0, 1], [0, 0.5]];
+  feedback.handles = pts.map(([fx, fy]) => ({ x: r.x + r.w * fx - 4, y: r.y + r.h * fy - 4, w: 8, h: 8 }));
+}
+if (q.has("marquee")) {
+  const [x, y, mw, mh] = q.get("marquee").split(",").map(Number);
+  feedback.marquee = { x, y, w: mw, h: mh };
+}
+
+const state = { doc, shapes, view, feedback, textStyle: q.has("font") ? { fontFamily: q.get("font"), lineHeight: 1.2 } : undefined };
+const r = createRenderer(canvas);
+r.render(state);
+window.renderer = r;
+window.state = state;
+document.body.dataset.ready = "1";
+</script>
+</body>
+</html>
