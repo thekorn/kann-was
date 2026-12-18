@@ -12,7 +12,7 @@ const std = @import("std");
 const Io = std.Io;
 const builtin = @import("builtin");
 
-const BORDER: *const [80]u8 = &@splat('=');
+const border: *const [80]u8 = &@splat('=');
 
 pub const std_options: std.Options = .{ .logFn = log };
 
@@ -34,7 +34,7 @@ pub fn main(init: std.process.Init) !void {
     for (builtin.test_functions) |t| {
         if (isSetup(t)) {
             runFn(init, t) catch |err| {
-                Printer.status(.fail, "\nsetup \"{s}\" failed: {t}\n", .{ t.name, err });
+                printStatus(.fail, "\nsetup \"{s}\" failed: {t}\n", .{ t.name, err });
                 return err;
             };
         }
@@ -53,7 +53,7 @@ pub fn main(init: std.process.Init) !void {
         if (outcome.result) |_| {
             if (outcome.log_errors > 0) {
                 status = .fail;
-                Printer.status(.fail, "\n{s}\n\"{s}\" - logged {d} error{s}\n{s}\n", .{ BORDER, name, outcome.log_errors, plural(outcome.log_errors), BORDER });
+                printStatus(.fail, "\n{s}\n\"{s}\" - logged {d} error{s}\n{s}\n", .{ border, name, outcome.log_errors, plural(outcome.log_errors), border });
             }
         } else |err| {
             status = if (err == error.SkipZigTest) .skip else .fail;
@@ -61,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
         if (outcome.leaks > 0) {
             leak += 1;
             status = .fail;
-            Printer.status(.fail, "\n{s}\n\"{s}\" - Memory Leak\n{s}\n", .{ BORDER, name, BORDER });
+            printStatus(.fail, "\n{s}\n\"{s}\" - Memory Leak\n{s}\n", .{ border, name, border });
         }
         switch (status) {
             .pass => pass += 1,
@@ -71,9 +71,9 @@ pub fn main(init: std.process.Init) !void {
 
         if (env.verbose) {
             const ms = @as(f64, @floatFromInt(outcome.ns)) / 1_000_000.0;
-            Printer.status(status, "{s} ({d:.2}ms)\n", .{ name, ms });
+            printStatus(status, "{s} ({d:.2}ms)\n", .{ name, ms });
         } else {
-            Printer.status(status, ".", .{});
+            printStatus(status, ".", .{});
         }
         if (status == .fail and env.fail_first) break;
     }
@@ -81,16 +81,16 @@ pub fn main(init: std.process.Init) !void {
     for (builtin.test_functions) |t| {
         if (isTeardown(t)) {
             runFn(init, t) catch |err| {
-                Printer.status(.fail, "\nteardown \"{s}\" failed: {t}\n", .{ t.name, err });
+                printStatus(.fail, "\nteardown \"{s}\" failed: {t}\n", .{ t.name, err });
                 return err;
             };
         }
     }
 
     const total = pass + fail;
-    Printer.status(if (fail == 0) .pass else .fail, "\n{d} of {d} test{s} passed\n", .{ pass, total, plural(total) });
-    if (skip > 0) Printer.status(.skip, "{d} test{s} skipped\n", .{ skip, plural(skip) });
-    if (leak > 0) Printer.status(.fail, "{d} test{s} leaked\n", .{ leak, plural(leak) });
+    printStatus(if (fail == 0) .pass else .fail, "\n{d} of {d} test{s} passed\n", .{ pass, total, plural(total) });
+    if (skip > 0) printStatus(.skip, "{d} test{s} skipped\n", .{ skip, plural(skip) });
+    if (leak > 0) printStatus(.fail, "{d} test{s} leaked\n", .{ leak, plural(leak) });
     std.debug.print("\n", .{});
     slowest.display();
     std.debug.print("\n", .{});
@@ -107,14 +107,14 @@ const Outcome = struct {
 /// Runs one test with a fresh std.testing allocator and Io, as the default
 /// runner does, and counts what it leaked and logged as errors. Prints a
 /// failure here, while its error return trace is still available.
-fn runTest(init: std.process.Init, name: []const u8, t: std.builtin.TestFn) Outcome {
+fn runTest(init: std.process.Init, name: []const u8, t: std.lang.TestFn) Outcome {
     setUpTesting(init);
     log_err_count = 0;
     const start = Io.Clock.awake.now(init.io);
     const result = t.func();
     const ns: u64 = @intCast(start.durationTo(Io.Clock.awake.now(init.io)).toNanoseconds());
     if (result) |_| {} else |err| if (err != error.SkipZigTest) {
-        Printer.status(.fail, "\n{s}\n\"{s}\" - {t}\n{s}\n", .{ BORDER, name, err, BORDER });
+        printStatus(.fail, "\n{s}\n\"{s}\" - {t}\n{s}\n", .{ border, name, err, border });
         if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
     }
     const log_errors = log_err_count;
@@ -127,7 +127,7 @@ fn runTest(init: std.process.Init, name: []const u8, t: std.builtin.TestFn) Outc
     };
 }
 
-fn runFn(init: std.process.Init, t: std.builtin.TestFn) anyerror!void {
+fn runFn(init: std.process.Init, t: std.lang.TestFn) anyerror!void {
     setUpTesting(init);
     defer {
         std.testing.io_instance.deinit();
@@ -179,16 +179,14 @@ fn log(
 
 const Status = enum { pass, fail, skip };
 
-const Printer = struct {
-    fn status(s: Status, comptime format: []const u8, args: anytype) void {
-        std.debug.print("{s}", .{switch (s) {
-            .pass => "\x1b[32m",
-            .fail => "\x1b[31m",
-            .skip => "\x1b[33m",
-        }});
-        std.debug.print(format ++ "\x1b[0m", args);
-    }
-};
+fn printStatus(s: Status, comptime format: []const u8, args: anytype) void {
+    std.debug.print("{s}", .{switch (s) {
+        .pass => "\x1b[32m",
+        .fail => "\x1b[31m",
+        .skip => "\x1b[33m",
+    }});
+    std.debug.print(format ++ "\x1b[0m", args);
+}
 
 const SlowTracker = struct {
     max: usize,
@@ -251,16 +249,16 @@ const Env = struct {
 pub const panic = std.debug.FullPanic(struct {
     fn panicFn(msg: []const u8, first_trace_addr: ?usize) noreturn {
         if (current_test) |name| {
-            std.debug.print("\x1b[31m{s}\npanic running \"{s}\"\n{s}\x1b[0m\n", .{ BORDER, name, BORDER });
+            std.debug.print("\x1b[31m{s}\npanic running \"{s}\"\n{s}\x1b[0m\n", .{ border, name, border });
         }
         std.debug.defaultPanic(msg, first_trace_addr);
     }
 }.panicFn);
 
-fn isSetup(t: std.builtin.TestFn) bool {
+fn isSetup(t: std.lang.TestFn) bool {
     return std.mem.endsWith(u8, t.name, "tests:beforeAll");
 }
 
-fn isTeardown(t: std.builtin.TestFn) bool {
+fn isTeardown(t: std.lang.TestFn) bool {
     return std.mem.endsWith(u8, t.name, "tests:afterAll");
 }
