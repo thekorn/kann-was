@@ -33,6 +33,9 @@ pub const Theme = struct {
 /// an unreadable smudge.
 const min_text_size = 1;
 
+/// Space between text lines as a multiple of font size, as in SVG export.
+const line_height = 1.2;
+
 /// Paints `doc` as `view` shows it, with the hover, selection, handles and
 /// marquee from `fb`. Fills its parent; wrap it in whatever takes the
 /// pointer. The text shape in `fb.edit_text` is left out, for the editor's
@@ -173,18 +176,34 @@ const Painter = struct {
         if (size < min_text_size or s.text.len == 0) return;
         const r = upright(p.view.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h }));
         p.cv = null;
-        const holder = ui.div(p.c).absolute().offset(p.snap(r.x), p.snap(r.y)).w(@max(r.w, size));
-        defer holder.end();
-        ui.text(p.c, s.text, .{
+        // As SVG export lays it out: no wrapping, a line per `\n`, lines
+        // `line_height` × size apart from the box's top, each anchored at
+        // the left, middle or right of the box.
+        const style: ui.TextStyle = .{
             .size = size,
             .color = if (s.fill) |f| color(f, s.opacity) else th.text.alpha(th.text.a * s.opacity),
-            .wrap = true,
-            .text_align = switch (s.text_align) {
-                .left => .start,
-                .center => .center,
-                .right => .end,
-            },
-        });
+            .line_height = size * line_height,
+        };
+        const anchor = switch (s.text_align) {
+            .left => r.x,
+            .center => r.x + r.w / 2,
+            .right => r.x + r.w,
+        };
+        var lines = std.mem.splitScalar(u8, s.text, '\n');
+        var y = r.y;
+        while (lines.next()) |raw| : (y += style.line_height) {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (line.len == 0) continue;
+            const w = ui.measureText(p.c, line, style, null).w;
+            const x = switch (s.text_align) {
+                .left => anchor,
+                .center => anchor - w / 2,
+                .right => anchor - w,
+            };
+            const holder = ui.div(p.c).absolute().offset(p.snap(x), p.snap(y));
+            defer holder.end();
+            ui.text(p.c, line, style);
+        }
     }
 
     fn overlay(p: *Painter, doc: *const document.Document, fb: canvas.Feedback, th: Theme) void {
@@ -315,4 +334,31 @@ test "shapes land on device pixels at a fractional zoom and pan, with handles in
     // The left handle's outer edge (121.5) is accent, its inside white.
     try testing.expect(near(pixel(shot, sc, 121.5, 40.5), 0x3B82F6));
     try testing.expect(near(pixel(shot, sc, 125, 40.5), 0xFFFFFF));
+}
+
+test "text keeps to one line per newline, anchored in its box, as SVG export lays it out" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    // Far wider than its 20-wide box: centered on x 30, not wrapped.
+    _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 20, .y = 10, .w = 20, .h = 24, .text = "Design anything.", .font_size = 20, .text_align = .center });
+    // Right aligned at x 200, the second line 1.2 × 10 below the first.
+    _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 100, .y = 60, .w = 100, .h = 30, .text = "first\r\nsecond", .font_size = 10, .text_align = .right });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 240, .height = 120 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    const title = t.findText("Design anything.").?;
+    try testing.expect(title.w > 100);
+    try testing.expect(title.h < 30);
+    try testing.expectApproxEqAbs(@as(f32, 30), title.x + title.w / 2, 1);
+
+    const first = t.findText("first").?;
+    const second = t.findText("second").?;
+    try testing.expectApproxEqAbs(@as(f32, 200), first.x + first.w, 1);
+    try testing.expectApproxEqAbs(@as(f32, 200), second.x + second.w, 1);
+    try testing.expectApproxEqAbs(@as(f32, 12), second.y - first.y, 0.6);
 }
