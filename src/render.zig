@@ -27,7 +27,12 @@ pub const Theme = struct {
     artboard_edge: ui.Color = theme.border,
     /// Text with no fill of its own.
     text: ui.Color = .hex(0x111111),
+    /// Distance guides and their labels.
+    measure: ui.Color = .hex(0xE5484D),
 };
+
+/// Distance labels keep this size on screen at every zoom.
+const label_size = 11;
 
 /// Text smaller than this on screen, in points, is left out: it would be
 /// an unreadable smudge.
@@ -225,6 +230,57 @@ const Painter = struct {
         if (fb.show_handles) for (fb.handles) |h| {
             quad(cv, p.snapRect(upright(h)), th.handle_fill, th.accent, hair, h.w / 2);
         };
+        p.measurement(cv, fb.measure, th);
+    }
+
+    /// The guides between the selection and the hovered shape: overlaps
+    /// shaded, alignments as faint lines, extensions dashed, and distances
+    /// as solid lines with end ticks and a label in document units.
+    fn measurement(p: *Painter, cv: *ui.Canvas, m: canvas.Measurement, th: Theme) void {
+        if (m.overlap) |o| quad(cv, p.snapRect(upright(o)), th.measure.alpha(0.14), th.measure, p.snapWidth(1), 0);
+        for (m.items()) |g| switch (g.kind) {
+            .alignment => p.guideLine(cv, g.a, g.b, th.measure.alpha(0.55)),
+            .extension => {
+                const len = @abs(g.b.x - g.a.x) + @abs(g.b.y - g.a.y);
+                const dir = g.b.sub(g.a).scale(1 / @max(len, 1e-6));
+                var t: f32 = 0;
+                while (t < len) : (t += 7) {
+                    p.guideLine(cv, g.a.add(dir.scale(t)), g.a.add(dir.scale(@min(t + 4, len))), th.measure);
+                }
+            },
+            .distance => {
+                p.guideLine(cv, g.a, g.b, th.measure);
+                // Ticks across both ends.
+                const across: canvas.Vec2 = if (@abs(g.b.x - g.a.x) >= @abs(g.b.y - g.a.y)) .{ .y = 4 } else .{ .x = 4 };
+                for ([_]canvas.Vec2{ g.a, g.b }) |end| p.guideLine(cv, end.sub(across), end.add(across), th.measure);
+            },
+        };
+        // Labels are text, so they go above the lines' canvas layer.
+        p.cv = null;
+        for (m.items()) |g| if (g.kind == .distance) {
+            var buf: [32]u8 = undefined;
+            const label = p.c.print("{s}", .{canvas.formatDistance(&buf, g.value)});
+            const style: ui.TextStyle = .{ .size = label_size, .weight = .medium, .color = .white };
+            const size = ui.measureText(p.c, label, style, null);
+            const pad_x = 4;
+            const pad_y = 2;
+            const mid = g.a.add(g.b).scale(0.5);
+            const pill = ui.div(p.c).absolute()
+                .offset(p.snap(mid.x - size.w / 2 - pad_x), p.snap(mid.y - size.h / 2 - pad_y))
+                .px(pad_x).py(pad_y).rounded(4).bg(th.measure);
+            defer pill.end();
+            ui.text(p.c, label, style);
+        };
+    }
+
+    /// An upright or level line from `a` to `b`, one device pixel wide.
+    fn guideLine(p: *const Painter, cv: *ui.Canvas, a: canvas.Vec2, b: canvas.Vec2, col: ui.Color) void {
+        const w = p.snapWidth(1);
+        const r: ui.Rect = if (@abs(b.x - a.x) >= @abs(b.y - a.y))
+            .{ .x = @min(a.x, b.x), .y = a.y - w / 2, .w = @abs(b.x - a.x), .h = w }
+        else
+            .{ .x = a.x - w / 2, .y = @min(a.y, b.y), .w = w, .h = @abs(b.y - a.y) };
+        quad(cv, p.snapRect(r), col, transparent, 0, 0);
     }
 };
 

@@ -299,7 +299,10 @@ pub const App = struct {
         }
         var fb = s.cv.feedback(&s.doc);
         if (fb.edit_text) |id| if (s.editing != id) s.startEdit(id);
-        if (it.hovered or s.pressing) c.cursor = cursorFor(fb.cursor) else fb.hover = null;
+        if (it.hovered or s.pressing) c.cursor = cursorFor(fb.cursor) else {
+            fb.hover = null;
+            fb.measure = .{};
+        }
 
         render.paint(c, &s.doc, &s.cv, fb, .{});
         const label = ui.div(c).absolute().offset(s.cv.pan.x, s.cv.pan.y - 21).w(s.doc.width * s.cv.zoom).clip();
@@ -308,7 +311,8 @@ pub const App = struct {
         if (s.editing) |id| s.textEditor(c, id);
         box.end();
 
-        if (s.pressing or s.editing != null or s.cv.space or s.cv.tool != .select) return;
+        // The bar would cover the guides measuring to a hovered shape.
+        if (s.pressing or s.editing != null or s.cv.space or s.cv.tool != .select or fb.measure.shown()) return;
         const selection = fb.selection orelse return;
         const width = 226;
         const left = s.workspace.x + 64;

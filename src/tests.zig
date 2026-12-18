@@ -745,3 +745,67 @@ test "a text layer removed while it is being edited closes the editor" {
     t.typeText("r");
     try std.testing.expectEqual(.rect, state.cv.tool);
 }
+
+test "hovering a shape with another selected shows the distance, and only until either ends" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const svg_path = try std.mem.print(&buf, ".zig-cache/tmp/{s}/poster.svg", .{tmp.sub_path});
+    const svg = @import("svg.zig");
+
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const before = try svg.allocPrint(gpa, &state.doc);
+    defer gpa.free(before);
+    const button = try named(&state, "Button");
+
+    // Title's bottom (324) to Button's top (460), in design units at any zoom.
+    try state.doc.select(try named(&state, "Title"));
+    const b = onScreen(&state, button);
+    t.move(b.x + b.w * 0.8, b.y + b.h * 0.15);
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("136"));
+    try std.testing.expect(findIcon(&t, "chevron.up") == null); // the selection bar makes way
+    _ = t.shortcut(.{ .key = '=', .cmd = true });
+    const z = onScreen(&state, button);
+    t.move(z.x + z.w * 0.8, z.y + z.h * 0.15);
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("136"));
+
+    // Measuring changes nothing in the design or what is exported.
+    try std.testing.expect(!state.dirty());
+    try std.testing.expect(!state.doc.canUndo());
+    state.exportSvg(svg_path);
+    const exported = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, svg_path, gpa, .limited(1 << 20));
+    defer gpa.free(exported);
+    try std.testing.expectEqualStrings(before, exported);
+
+    // Off the canvas, onto the bottom bar: gone, and the bar is back.
+    t.move(100, 780);
+    t.settle(0.1);
+    try std.testing.expect(!t.hasText("136"));
+    try std.testing.expect(findIcon(&t, "chevron.up") != null);
+
+    // Back over Button, then Escape ends the selection and the guides.
+    t.move(z.x + z.w * 0.8, z.y + z.h * 0.15);
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("136"));
+    t.key(.escape);
+    t.settle(0.1);
+    try std.testing.expect(!t.hasText("136"));
+
+    // With guides showing, a click still selects the hovered shape and a
+    // drag still moves it.
+    try state.doc.select(try named(&state, "Title"));
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("136"));
+    t.click(z.x + z.w * 0.8, z.y + z.h * 0.15);
+    try std.testing.expectEqual(button, state.doc.primarySelected().?.id);
+    const x = state.doc.find(button).?.x;
+    t.drag(z.x + z.w * 0.8, z.y + z.h * 0.15, z.x + z.w * 0.8 + 50, z.y + z.h * 0.15);
+    try std.testing.expectApproxEqAbs(x + 50 / state.cv.zoom, state.doc.find(button).?.x, 0.01);
+    try std.testing.expect(!t.hasText("136"));
+}
