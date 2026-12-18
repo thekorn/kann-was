@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kann-was</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="toolbar">
+  <div class="brand">
+    <div class="logo">k</div>
+    <span id="file-name">Untitled</span>
+    <span id="edited" hidden>Edited</span>
+  </div>
+  <button class="tool" data-tool="select" title="Select (V)"><svg viewBox="0 0 24 24"><path d="M5 3l14 8-6.5 1.5L10 19z"/></svg></button>
+  <button class="tool" data-tool="rect" title="Rectangle (R)"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/></svg></button>
+  <button class="tool" data-tool="ellipse" title="Ellipse (O)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg></button>
+  <button class="tool" data-tool="text" title="Text (T)"><svg viewBox="0 0 24 24"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg></button>
+  <div class="separator"></div>
+  <button class="icon" data-cmd="undo" title="Undo (⌘Z)"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
+  <button class="icon" data-cmd="redo" title="Redo (⇧⌘Z)"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
+  <div class="grow"></div>
+  <button class="icon" data-cmd="zoomOut" title="Zoom out (⌘−)"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+  <button class="zoom" data-cmd="fit" title="Zoom to fit (⌘1)" id="zoom">100%</button>
+  <button class="icon" data-cmd="zoomIn" title="Zoom in (⌘+)"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+  <div class="separator"></div>
+  <button class="text" data-cmd="new" title="New (⌘N)">New</button>
+  <button class="text" data-cmd="open" title="Open (⌘O)">Open…</button>
+  <button class="text" data-cmd="save" title="Save (⌘S)">Save</button>
+  <button class="text primary" data-cmd="exportSvg" title="Export SVG (⌘E)">Export SVG</button>
+</header>
+<div class="body">
+  <aside class="sidebar" id="layers-panel">
+    <div class="header"><span>Layers</span><span id="layer-count"></span></div>
+    <ul id="layers"></ul>
+    <div class="arrange">
+      <button class="icon" data-arrange="front" title="Bring to front"><svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+      <button class="icon" data-arrange="forward" title="Bring forward"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+      <button class="icon" data-arrange="backward" title="Send backward"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+      <button class="icon" data-arrange="back" title="Send to back"><svg viewBox="0 0 24 24"><path d="M12 5v14M19 12l-7 7-7-7"/></svg></button>
+      <div class="grow"></div>
+      <button class="icon" data-cmd="duplicate" title="Duplicate (⌘D)"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>
+      <button class="icon" data-cmd="delete" title="Delete (⌫)"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button>
+    </div>
+  </aside>
+  <main id="stage">
+    <canvas id="canvas"></canvas>
+    <textarea id="text-edit" spellcheck="false" hidden></textarea>
+    <div id="loading">Loading…</div>
+  </main>
+  <aside class="sidebar" id="inspector"></aside>
+</div>
+<footer class="statusbar">
+  <span id="status" class="grow"></span>
+  <span id="selected-count"></span>
+  <span id="layers-total"></span>
+  <span id="artboard-size"></span>
+</footer>
+<input type="file" id="open-file" accept=".kannwas" hidden>
+</body>
+</html>
