@@ -320,6 +320,111 @@ test "moving a component instance carries its label, in the editor and the saved
     try std.testing.expect(std.mem.find(u8, saved, "label {contents: copy.cancel, fill: colors.ink}") != null);
 }
 
+const Id = @import("document.zig").Id;
+
+fn named(state: *App, name: []const u8) !Id {
+    for (state.doc.shapes.items) |s| if (std.mem.eql(u8, s.name, name)) return s.id;
+    return error.TestNoSuchLayer;
+}
+
+/// A shape's bounds on screen.
+fn onScreen(state: *App, id: Id) ui.Rect {
+    const s = state.doc.find(id).?;
+    const r = state.cv.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h });
+    return .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+}
+
+/// Where the icon named `name` was drawn in the last frame, for buttons
+/// that show only an icon.
+fn findIcon(t: *ui.Tester, name: []const u8) ?ui.Rect {
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .icon => |i| if (std.mem.eql(u8, i.name, name)) return n.rect,
+        else => {},
+    };
+    return null;
+}
+
+test "⌘⇧Z and ⌘Y redo what ⌘Z took back, and ⌘Z waits for a drag to end" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const before = state.doc.shapes.items.len;
+
+    t.typeText("r");
+    t.drag(500, 300, 640, 420);
+    const id = state.doc.primarySelected().?.id;
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    try std.testing.expectEqual(before, state.doc.shapes.items.len);
+    _ = t.shortcut(.{ .key = 'z', .cmd = true, .shift = true });
+    try std.testing.expectEqual(before + 1, state.doc.shapes.items.len);
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    _ = t.shortcut(.{ .key = 'y', .cmd = true });
+    try std.testing.expect(state.doc.find(id) != null);
+    try std.testing.expect(!state.doc.canRedo());
+
+    // Undo in the middle of a move would pull the shape out from under the
+    // gesture, so it is ignored until the pointer comes up.
+    const x = state.doc.find(id).?.x;
+    t.down(570, 360);
+    t.move(600, 360);
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    _ = t.shortcut(.{ .key = 'z', .cmd = true, .shift = true });
+    t.up();
+    try std.testing.expectApproxEqAbs(x + 30 / state.cv.zoom, state.doc.find(id).?.x, 0.01);
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    try std.testing.expectEqual(x, state.doc.find(id).?.x);
+    try std.testing.expectEqual(before + 1, state.doc.shapes.items.len);
+}
+
+test "a pointer the system takes away puts a dragged shape back" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const sun = try named(&state, "Sun");
+    const start = state.doc.find(sun).?.x;
+    const steps = state.doc.undo_stack.items.len;
+
+    const r = onScreen(&state, sun);
+    t.down(r.x + r.w / 2, r.y + r.h / 2);
+    t.move(r.x + r.w / 2 + 40, r.y + r.h / 2);
+    try std.testing.expect(state.doc.find(sun).?.x > start);
+    t.ctx.input.pointer_cancelled = true;
+    t.frame();
+    try std.testing.expectEqual(start, state.doc.find(sun).?.x);
+    try std.testing.expectEqual(steps, state.doc.undo_stack.items.len);
+    try std.testing.expect(!state.pressing);
+}
+
+test "zoom shortcuts keep the middle of the workspace in place; ⌘1 fits again" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const fit = state.cv.zoom;
+    const mid: @TypeOf(state.cv.pan) = .{ .x = state.workspace.x + state.workspace.w / 2, .y = state.workspace.h / 2 };
+    const anchor = state.cv.toDoc(mid);
+
+    _ = t.shortcut(.{ .key = '=', .cmd = true });
+    t.settle(0.1); // and is not fitted back on the next frame
+    try std.testing.expectApproxEqAbs(fit * 1.25, state.cv.zoom, 1e-4);
+    try std.testing.expectApproxEqAbs(anchor.x, state.cv.toDoc(mid).x, 0.01);
+    try std.testing.expectApproxEqAbs(anchor.y, state.cv.toDoc(mid).y, 0.01);
+    _ = t.shortcut(.{ .key = '-', .cmd = true });
+    try std.testing.expectApproxEqAbs(fit, state.cv.zoom, 1e-4);
+    _ = t.shortcut(.{ .key = '0', .cmd = true });
+    try std.testing.expectApproxEqAbs(1, state.cv.zoom, 1e-4);
+    try std.testing.expectApproxEqAbs(anchor.x, state.cv.toDoc(mid).x, 0.01);
+    _ = t.shortcut(.{ .key = '1', .cmd = true });
+    t.settle(0.1);
+    try std.testing.expectApproxEqAbs(fit, state.cv.zoom, 1e-4);
+    try std.testing.expect(!state.dirty());
+}
+
 test "the wheel pans the canvas and a pinch zooms about the fingers" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();
@@ -341,5 +446,135 @@ test "the wheel pans the canvas and a pinch zooms about the fingers" {
     try std.testing.expectApproxEqAbs(zoom * 1.5, state.cv.zoom, 1e-4);
     try std.testing.expectApproxEqAbs(under.x, state.cv.toDoc(.{ .x = 300, .y = 500 }).x, 0.01);
     try std.testing.expectApproxEqAbs(under.y, state.cv.toDoc(.{ .x = 300, .y = 500 }).y, 0.01);
+    try std.testing.expect(!state.dirty());
+}
+
+test "a bar under the selection brings it forward, and hides while drawing" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const sun = try named(&state, "Sun");
+    try std.testing.expect(findIcon(&t, "chevron.up") == null);
+
+    try state.doc.select(sun);
+    t.settle(0.1);
+    const forward = findIcon(&t, "chevron.up") orelse return error.TestNoSelectionBar;
+    const shape = onScreen(&state, sun);
+    try std.testing.expect(forward.y > shape.y + shape.h); // just below the shape
+    const at = state.doc.indexOf(sun).?;
+    t.click(forward.x + forward.w / 2, forward.y + forward.h / 2);
+    try std.testing.expectEqual(at + 1, state.doc.indexOf(sun).?);
+    try std.testing.expect(state.dirty());
+
+    t.typeText("r"); // a drawing tool hides it, so it can't block the canvas
+    t.settle(0.1);
+    try std.testing.expect(findIcon(&t, "chevron.up") == null);
+}
+
+test "Enter edits a selected text layer, Escape keeps the text, and emptied text is removed" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const title = try named(&state, "Title");
+    const count = state.doc.shapes.items.len;
+
+    try state.doc.select(title);
+    t.key(.enter);
+    t.settle(0.1);
+    try std.testing.expectEqual(title, state.editing.?);
+    t.typeText("Hello"); // replaces the text, which opens selected
+    t.key(.escape);
+    try std.testing.expectEqual(null, state.editing);
+    try std.testing.expectEqualStrings("Hello", state.doc.find(title).?.text);
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    try std.testing.expectEqualStrings("Design anything.", state.doc.find(title).?.text);
+
+    const r = onScreen(&state, title);
+    t.doubleClick(r.x + r.w / 2, r.y + r.h / 2);
+    t.settle(0.1);
+    try std.testing.expectEqual(title, state.editing.?);
+    t.key(.backspace);
+    t.key(.enter);
+    try std.testing.expectEqual(null, state.editing);
+    try std.testing.expect(state.doc.find(title) == null);
+    try std.testing.expectEqual(count - 1, state.doc.shapes.items.len);
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    try std.testing.expectEqualStrings("Design anything.", state.doc.find(title).?.text);
+}
+
+test "⌘A selects the layers that can be grabbed and ⌘D copies them in one step" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const card = try named(&state, "Card");
+    (try state.doc.edit(card)).locked = true;
+    const n = state.doc.shapes.items.len;
+
+    _ = t.shortcut(.{ .key = 'a', .cmd = true });
+    t.settle(0.1);
+    try std.testing.expectEqual(n - 1, state.doc.selection.items.len);
+    try std.testing.expect(!state.doc.isSelected(card));
+    var buf: [32]u8 = undefined;
+    try std.testing.expect(t.hasText(try std.mem.print(&buf, "{d} selected", .{n - 1})));
+
+    const steps = state.doc.undo_stack.items.len;
+    _ = t.shortcut(.{ .key = 'd', .cmd = true });
+    try std.testing.expectEqual(2 * n - 1, state.doc.shapes.items.len);
+    for (state.doc.selection.items) |id| try std.testing.expect(id > n); // the copies
+    try std.testing.expectEqual(steps + 1, state.doc.undo_stack.items.len);
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    try std.testing.expectEqual(n, state.doc.shapes.items.len);
+}
+
+test "in a narrow window opening one side panel closes the other" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    t.resize(800, 700);
+    t.settle(0.2);
+
+    _ = t.shortcut(.{ .key = 's', .shift = true });
+    t.settle(0.2);
+    try std.testing.expect(state.layers_open);
+    _ = t.shortcut(.{ .key = 'e', .shift = true });
+    t.settle(0.4);
+    try std.testing.expect(state.inspector_open and !state.layers_open);
+    _ = t.shortcut(.{ .key = 's', .shift = true });
+    t.settle(0.4);
+    try std.testing.expect(state.layers_open and !state.inspector_open);
+    try std.testing.expect(t.hasText("Find a layer…") or t.hasText("Sun"));
+}
+
+test "shift-click in the layer list selects a range; the add key toggles one" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    _ = t.shortcut(.{ .key = 's', .shift = true });
+    t.settle(0.2);
+    const sun = try named(&state, "Sun");
+    const hill = try named(&state, "Hill");
+    const moon = try named(&state, "Moon");
+
+    try t.clickText("Sun");
+    t.setMods(.{ .shift = true });
+    try t.clickText("Moon"); // Sun, Hill and Moon are adjacent in paint order
+    t.setMods(.{});
+    try std.testing.expectEqualSlices(Id, &.{ sun, hill, moon }, state.doc.selection.items);
+
+    const mac = @import("builtin").os.tag == .macos;
+    t.setMods(.{ .cmd = mac, .ctrl = !mac });
+    try t.clickText("Hill");
+    t.setMods(.{});
+    try std.testing.expectEqualSlices(Id, &.{ sun, moon }, state.doc.selection.items);
     try std.testing.expect(!state.dirty());
 }
