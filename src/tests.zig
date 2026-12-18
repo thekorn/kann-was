@@ -249,6 +249,63 @@ test "new designs save as version 2, and other versions are refused" {
     try std.testing.expectEqualStrings("Opened new.kannwas", state.status_buf[0..state.status_len]);
 }
 
+test "a Figma file imports unsaved, saves only as a design and reopens edited" {
+    const io = std.testing.io;
+    const figma = @embedFile("testdata/fig/structure.fig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Website.fig", .data = figma });
+    var buf: [256]u8 = undefined;
+    const fig_path = try std.mem.print(&buf, ".zig-cache/tmp/{s}/Website.fig", .{tmp.sub_path});
+    var design_buf: [256]u8 = undefined;
+    const design = try std.mem.print(&design_buf, ".zig-cache/tmp/{s}/Website.kannwas", .{tmp.sub_path});
+
+    var state = try App.init(gpa, io);
+    defer state.deinit();
+    state.openPath(fig_path);
+    try std.testing.expectEqualStrings("Imported Website.fig. 5 kinds of things couldn't be kept; the notes are at the top of the design.", state.status_buf[0..state.status_len]);
+    // The import has no file yet: it counts as unsaved and Save asks where.
+    try std.testing.expect(state.path == null);
+    try std.testing.expect(state.dirty());
+    try std.testing.expectEqualStrings("Website.fig", state.import_name.?);
+
+    state.saveTo(fig_path);
+    try std.testing.expect(state.dirty());
+    try std.testing.expect(std.mem.startsWith(u8, state.status_buf[0..state.status_len], "Choose a name ending in .kannwas"));
+
+    const third = try named(&state, "Component 3");
+    try state.doc.moveBy(third, 0, 30);
+    const y = state.doc.find(third).?.y;
+    const count = state.doc.shapes.items.len;
+    state.saveTo(design);
+    try std.testing.expect(!state.dirty());
+    try std.testing.expectEqualStrings("Website.kannwas", std.Io.Dir.path.basename(state.path.?));
+
+    state.openPath(design);
+    try std.testing.expectEqualStrings("Opened Website.kannwas", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqual(count, state.doc.shapes.items.len);
+    try std.testing.expectEqual(y, state.doc.find(try named(&state, "Component 3")).?.y);
+
+    const after = try tmp.dir.readFileAlloc(io, "Website.fig", gpa, .limited(1 << 20));
+    defer gpa.free(after);
+    try std.testing.expectEqualSlices(u8, figma, after);
+}
+
+test "a damaged Figma file keeps the current design" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "broken.fig", .data = "not a figma file" });
+    var buf: [256]u8 = undefined;
+    const path = try std.mem.print(&buf, ".zig-cache/tmp/{s}/broken.fig", .{tmp.sub_path});
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    const count = state.doc.shapes.items.len;
+    state.openPath(path);
+    try std.testing.expect(std.mem.startsWith(u8, state.status_buf[0..state.status_len], "Couldn't import broken.fig: "));
+    try std.testing.expectEqual(count, state.doc.shapes.items.len);
+    try std.testing.expect(state.import_name == null);
+}
+
 test "opening a file that isn't a design keeps the current one" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();

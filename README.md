@@ -65,6 +65,16 @@ The editor still works on a flat list of layers, so saving merges your edits bac
 
 The editor refuses any file it couldn't save without losing something, and names the line and the reason. That includes unknown or circular references, values of the wrong type, and Elyx constructs it can't keep yet, such as `import`, `@variants` or `padding`. It also refuses a file whose first line names another format version, and keeps the open design. New, blank and example designs save in the same format.
 
+## Importing Figma files
+
+The desktop editor imports Figma's `.fig` files, the ones **File → Save local copy…** writes in Figma. Choose Open… and pick the file, or start the editor with it: `kann-was Website.fig`. The import is a new, unsaved design: Save asks where to put the `.kannwas` file, and the editor never writes to the `.fig`. Opening a file over unsaved changes asks first, as for any design.
+
+The import keeps what the editor can show. Frames, groups, sections and rectangles become frames, ellipses stay ellipses and text stays text, nested as in Figma, with their position, size, fill, stroke, opacity, corner radius, visibility and locks. Text keeps its contents, size, color and alignment. Components become top-level components and their instances refer to them, with overrides and component properties as override blocks, so editing a component still changes its instances. Solid color styles become `colors` tokens.
+
+Every page sits on the one artboard, left to right in Figma's order. Components that instances use but that sit inside a frame or come from a library are placed in a column to the right of the pages. A nested component's original place then shows an instance of it.
+
+What the editor can't keep yet is listed in the comments at the top of the design, and Open… shows the same list after importing. That includes vector shapes, which become empty frames of the same size, as well as image fills, which turn gray, and gradients, which keep their first color. Fonts, effects, auto layout, rotation, masks, blend modes and swapped nested instances aren't kept either. The web editor doesn't import `.fig` files yet.
+
 ## Editing designs in Zed
 
 `editors/zed` is a [Zed](https://zed.dev) extension for version 2 `.kannwas` files. It highlights them with the Tree-sitter grammar in `tree-sitter-kannwas`, lists token groups and nested layers in the outline (⌘⇧O or Ctrl-Shift-O), matches and indents braces, and toggles `//` comments. With the language server `kannwas-lsp` it also shows a swatch next to every color, including token references such as `colors.accent`, previews colors in hovers and completions, completes properties, tokens, components and override blocks as you type, finds definitions and references, and reports the same errors the editor would refuse a file for.

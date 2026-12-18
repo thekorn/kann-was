@@ -11,6 +11,7 @@ const storage = @import("storage.zig");
 const svg = @import("svg.zig");
 const render = @import("render.zig");
 const panels_mod = @import("panels.zig");
+const fig_import = @import("fig_import.zig");
 
 const Document = document.Document;
 const Id = document.Id;
@@ -35,6 +36,9 @@ pub const App = struct {
     path: ?[]u8 = null,
     /// `doc.revision` when it was last opened or saved.
     saved_revision: u64 = 0,
+    /// The Figma file an unsaved import came from (owned), for the title
+    /// and the name Save suggests. The import never writes to it.
+    import_name: ?[]u8 = null,
 
     /// Keep the artboard between the panels until the user pans or zooms.
     fitted: bool = true,
@@ -72,6 +76,7 @@ pub const App = struct {
         s.panels.deinit();
         s.text_buf.deinit();
         if (s.path) |p| s.gpa.free(p);
+        if (s.import_name) |n| s.gpa.free(n);
         for (s.folders.items) |f| s.gpa.free(f);
         s.folders.deinit(s.gpa);
     }
@@ -109,8 +114,8 @@ pub const App = struct {
     }
 
     fn fileName(s: *const App) []const u8 {
-        const p = s.path orelse return "Untitled";
-        return std.Io.Dir.path.basename(p);
+        if (s.path) |p| return std.Io.Dir.path.basename(p);
+        return s.import_name orelse "Untitled";
     }
 
     // ---- view -------------------------------------------------------------
@@ -522,14 +527,19 @@ pub const App = struct {
                 if (!s.confirmDiscard()) return;
                 const paths = nanoui.dialog.open(s.gpa, .{
                     .title = "Open Design",
-                    .filters = &.{.{ .name = "kann-was design", .extensions = &.{storage.extension[1..]} }},
+                    .filters = &.{
+                        .{ .name = "Designs", .extensions = &.{ storage.extension[1..], fig_import.extension[1..] } },
+                        .{ .name = "kann-was design", .extensions = &.{storage.extension[1..]} },
+                        .{ .name = "Figma file", .extensions = &.{fig_import.extension[1..]} },
+                    },
                 }) catch |e| return s.setStatus("Couldn't show the open dialog: {t}", .{e});
                 const list = paths orelse return;
                 defer {
                     for (list) |p| s.gpa.free(p);
                     s.gpa.free(list);
                 }
-                if (list.len > 0) s.openPath(list[0]);
+                if (list.len == 0) return;
+                if (fig_import.isFigPath(list[0])) s.importFig(list[0], true) else s.openPath(list[0]);
             },
             .save => if (s.path) |p| s.saveTo(p) else s.perform(.save_as),
             .save_as => {
@@ -579,6 +589,8 @@ pub const App = struct {
         s.cv = .{};
         s.saved_revision = s.doc.revision;
         s.setPath(path);
+        if (s.import_name) |n| s.gpa.free(n);
+        s.import_name = null;
         s.fitted = true;
     }
 
@@ -588,7 +600,9 @@ pub const App = struct {
         s.path = copy;
     }
 
+    /// Opens a design, or imports a Figma file (see `importFig`).
     pub fn openPath(s: *App, path: []const u8) void {
+        if (fig_import.isFigPath(path)) return s.importFig(path, false);
         var diag: storage.Diagnostics = .{};
         const opened = storage.openFile(s.io, s.gpa, path, &diag) catch |e| {
             const name = std.Io.Dir.path.basename(path);
@@ -603,7 +617,45 @@ pub const App = struct {
         s.setStatus("Opened {s}", .{std.Io.Dir.path.basename(path)});
     }
 
+    /// Imports the Figma file at `path` as a new, unsaved design, which
+    /// saving writes to a `.kannwas` file the user chooses; the `.fig`
+    /// stays as it was. What couldn't be kept goes to the status bar and
+    /// the comments at the top of the design, and with `show_notes` also
+    /// to a dialog.
+    pub fn importFig(s: *App, path: []const u8, show_notes: bool) void {
+        const name = std.Io.Dir.path.basename(path);
+        var im = fig_import.importFile(s.io, s.gpa, path) catch |e| {
+            var buf: [120]u8 = undefined;
+            var why: std.Io.Writer = .fixed(&buf);
+            fig_import.printReason(&why, e) catch {};
+            return s.setStatus("Couldn't import {s}: {s}", .{ name, why.buffered() });
+        };
+        defer im.arena.deinit();
+        s.replaceDocument(im.opened, null);
+        // Unsaved until saved: no revision of the import is the saved one.
+        s.saved_revision = std.math.maxInt(u64);
+        s.import_name = s.gpa.dupe(u8, name) catch null;
+        const losses = im.report.lossCount();
+        if (losses == 0)
+            s.setStatus("Imported {s}. Save it as a kann-was design.", .{name})
+        else
+            s.setStatus("Imported {s}. {d} kinds of things couldn't be kept; the notes are at the top of the design.", .{ name, losses });
+        if (!show_notes) return;
+        var detail: std.Io.Writer.Allocating = .init(s.gpa);
+        defer detail.deinit();
+        im.report.writeSummary(&detail.writer) catch return;
+        detail.writer.writeAll(" Save it as a kann-was design; the Figma file stays unchanged.\n\n") catch return;
+        im.report.writeNotes(&detail.writer) catch return;
+        var title_buf: [160]u8 = undefined;
+        _ = nanoui.dialog.message(.{
+            .title = std.mem.print(&title_buf, "Imported {s}", .{name}) catch "Imported a Figma file",
+            .detail = std.mem.trimEnd(u8, detail.written(), "\n"),
+        });
+    }
+
     pub fn saveTo(s: *App, path: []const u8) void {
+        // Saving never replaces a Figma file, such as the one imported.
+        if (fig_import.isFigPath(path)) return s.setStatus("Choose a name ending in {s}: kann-was doesn't write Figma files", .{storage.extension});
         s.trySave(path) catch |e|
             return s.setStatus("Couldn't save {s}: {t}", .{ std.Io.Dir.path.basename(path), e });
         s.setStatus("Saved {s}", .{std.Io.Dir.path.basename(path)});
