@@ -152,7 +152,7 @@ pub const Key = enum {
     }
 
     /// The fields a layer of `kind` has, in the order they are written.
-    fn fields(kind: Kind) []const Key {
+    pub fn fields(kind: Kind) []const Key {
         return switch (kind) {
             .rect => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .corner_radius, .visible, .locked },
             .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
@@ -1475,6 +1475,241 @@ fn printBody(w: *Io.Writer, n: *Node, o: ?*Out, indent: usize, header: []const u
     try printComments(w, n.trailing, indent + 2);
     try w.splatByteAll(' ', indent);
     try w.writeAll("}\n");
+}
+
+// ---- inspection --------------------------------------------------------
+//
+// Read-only views of the authored structure, for tools that explain a
+// design, such as the MCP server. They change nothing. They describe the
+// source as of the last open or save, so a layer added since has no
+// `LayerInfo` until the next save.
+
+/// What a document layer is in the source.
+pub const LayerInfo = struct {
+    /// Its identifier among its siblings, such as "label".
+    name: []const u8,
+    kind: Kind,
+    /// The component this layer is an instance of, for `name = frame : base`.
+    component: ?[]const u8 = null,
+    /// Copied from a component into an instance rather than written here.
+    part: bool = false,
+    exported: bool = false,
+    top_level: bool = false,
+};
+
+/// Where a layer's value for a key comes from.
+pub const Origin = enum {
+    /// Written on the layer itself.
+    own,
+    /// Written in an override block of an instance it is part of.
+    override,
+    /// Inherited from a component.
+    component,
+    /// Written nowhere; the default applies.
+    default,
+};
+
+pub const PropInfo = struct {
+    origin: Origin,
+    /// The component the value comes from, for `.component`.
+    component: []const u8 = "",
+    /// The token the value refers to, as written, such as "colors.accent".
+    token_group: []const u8 = "",
+    token_name: []const u8 = "",
+};
+
+pub fn layerInfo(src: *Source, id: Id) ?LayerInfo {
+    const e = src.entries.get(id) orelse return null;
+    // A part's head is an override block; its declaration follows it.
+    const decl = for (e.chain) |n| {
+        if (n.kind != null) break n;
+    } else e.head;
+    const head = e.head;
+    return .{
+        .name = head.name,
+        .kind = e.kind,
+        .component = decl.base,
+        .part = head.kind == null,
+        .exported = decl.exported and decl.top_level,
+        .top_level = head.top_level,
+    };
+}
+
+/// Where `id`'s value for `key` comes from, or null for a layer the source
+/// does not know yet.
+pub fn propInfo(src: *Source, id: Id, key: Key) ?PropInfo {
+    const e = src.entries.get(id) orelse return null;
+    for (e.chain) |n| {
+        const p = n.prop(key) orelse {
+            // Names and positions do not pass from a component to
+            // instances; a name defaults to the identifier.
+            if (n.kind != null and isLocal(key)) {
+                return if (key == .name) originAt(e, n) else .{ .origin = .default };
+            }
+            continue;
+        };
+        var info = originAt(e, n);
+        if (p.value == .ref) {
+            info.token_group = p.value.ref.group;
+            info.token_name = p.value.ref.name;
+        }
+        return info;
+    }
+    return .{ .origin = .default };
+}
+
+/// The origin of a value written on `n`, one of the nodes of `e`. Anything
+/// written past the head, even an override inside a component, comes with
+/// that component.
+fn originAt(e: *Entry, n: *Node) PropInfo {
+    if (n == e.head) return .{ .origin = if (n.kind == null) .override else .own };
+    return .{ .origin = .component, .component = if (n.entry) |ne| ne.top.name else "" };
+}
+
+/// A token's value: a number, a color (null is `none`) or a string.
+pub const TokenValue = union(enum) {
+    number: f32,
+    color: ?Color,
+    string: []const u8,
+};
+
+pub const TokenInfo = struct {
+    group: []const u8,
+    name: []const u8,
+    /// What it resolves to, through any aliases.
+    value: TokenValue,
+    /// The token it aliases, as written: "coral" or "colors.coral".
+    alias_group: []const u8 = "",
+    alias_name: []const u8 = "",
+    comments: []const []const u8,
+};
+
+pub const GroupInfo = struct {
+    name: []const u8,
+    exported: bool,
+    comments: []const []const u8,
+    tokens: []const TokenInfo,
+};
+
+/// Every token group in file order. Allocates the slices from `a`.
+pub fn tokenGroups(src: *Source, a: Allocator) Allocator.Error![]GroupInfo {
+    var out: std.ArrayList(GroupInfo) = .empty;
+    for (src.items.items) |it| if (it == .group) {
+        const g = it.group;
+        const list = try a.alloc(TokenInfo, g.entries.items.len);
+        for (g.entries.items, list) |e, *t| {
+            const v = if (e.state == .resolved) e.resolved else e.value;
+            t.* = .{
+                .group = g.name,
+                .name = e.name,
+                .value = switch (v) {
+                    .number => |x| .{ .number = x },
+                    .color => |c| .{ .color = c },
+                    .string => |s| .{ .string = s },
+                    else => unreachable, // checked when read
+                },
+                .comments = e.comments,
+            };
+            if (e.value == .ref) {
+                t.alias_group = e.value.ref.group;
+                t.alias_name = e.value.ref.name;
+            }
+        }
+        try out.append(a, .{ .name = g.name, .exported = g.exported, .comments = g.comments, .tokens = list });
+    };
+    return out.toOwnedSlice(a);
+}
+
+/// A top-level layer, which instances may build on.
+pub const ComponentInfo = struct {
+    name: []const u8,
+    kind: Kind,
+    exported: bool,
+    /// The component this one is itself an instance of.
+    component: ?[]const u8,
+    /// The document layer that draws it, unless it was never drawn.
+    id: ?Id,
+    comments: []const []const u8,
+};
+
+/// Every top-level layer in file order. Allocates the slice from `a`.
+pub fn components(src: *Source, a: Allocator) Allocator.Error![]ComponentInfo {
+    var out: std.ArrayList(ComponentInfo) = .empty;
+    for (src.items.items) |it| if (it == .layer) {
+        const n = it.layer;
+        try out.append(a, .{
+            .name = n.name,
+            .kind = n.kind.?,
+            .exported = n.exported,
+            .component = n.base,
+            .id = if (n.entry) |e| (if (e.id != 0) e.id else null) else null,
+            .comments = n.comments,
+        });
+    };
+    return out.toOwnedSlice(a);
+}
+
+/// Writes what saving `doc` now would, without changing `src`: a save
+/// rewrites the source and moves the baseline it compares later saves
+/// against, so a preview merges into a copy instead.
+pub fn preview(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error || Io.Writer.Error)!void {
+    const copy = try Source.create(src.arena_state.child_allocator);
+    defer copy.destroy();
+    // Strings and token groups stay shared: `write` replaces values and
+    // adds nodes but never changes a string or a group in place, and the
+    // copy is gone before `src` changes.
+    var c: Cloner = .{ .a = copy.arena() };
+    copy.trailing = src.trailing;
+    for (src.items.items) |it| try copy.items.append(c.a, switch (it) {
+        .group => it,
+        .artboard => |n| .{ .artboard = try c.node(n) },
+        .layer => |n| .{ .layer = try c.node(n) },
+    });
+    var entries = src.entries.iterator();
+    while (entries.next()) |kv| try copy.entries.put(c.a, kv.key_ptr.*, try c.entry(kv.value_ptr.*));
+    try write(copy, doc, w);
+}
+
+/// Deep copies of the nodes and entries `write` changes, each made once.
+const Cloner = struct {
+    a: Allocator,
+    nodes: std.AutoHashMapUnmanaged(*Node, *Node) = .empty,
+    entries: std.AutoHashMapUnmanaged(*Entry, *Entry) = .empty,
+
+    fn node(c: *Cloner, n: *Node) Allocator.Error!*Node {
+        if (c.nodes.get(n)) |x| return x;
+        const x = try c.a.create(Node);
+        try c.nodes.put(c.a, n, x);
+        x.* = n.*;
+        x.props = .empty;
+        try x.props.appendSlice(c.a, n.props.items);
+        x.children = .empty;
+        for (n.children.items) |child| try x.children.append(c.a, try c.node(child));
+        x.entry = if (n.entry) |e| try c.entry(e) else null;
+        return x;
+    }
+
+    fn entry(c: *Cloner, e: *Entry) Allocator.Error!*Entry {
+        if (c.entries.get(e)) |x| return x;
+        const x = try c.a.create(Entry);
+        try c.entries.put(c.a, e, x);
+        x.* = e.*;
+        x.head = try c.node(e.head);
+        x.top = try c.node(e.top);
+        const chain = try c.a.alloc(*Node, e.chain.len);
+        for (e.chain, chain) |n, *slot| slot.* = try c.node(n);
+        x.chain = chain;
+        const children = try c.a.alloc(*Entry, e.children.len);
+        for (e.children, children) |child, *slot| slot.* = try c.entry(child);
+        x.children = children;
+        return x;
+    }
+};
+
+/// The comments written above a layer, or above its override block.
+pub fn layerComments(src: *Source, id: Id) []const []const u8 {
+    const e = src.entries.get(id) orelse return &.{};
+    return e.head.comments;
 }
 
 // ---- tests -------------------------------------------------------------

@@ -10,7 +10,7 @@
 //! Identifiers shared by every tool:
 //! - a layer is its document `Id`, the JSON number `id`; tools that take a
 //!   layer also accept its v2 `path`, such as "ok/label" (see
-//!   `mcp_read.layerArg`);
+//!   `mcp_read.resolveLayer`);
 //! - a token is "group.name", as v2 references write it;
 //! - a component is the v2 name of its top-level layer.
 //! Ids are stable while a design is open and start afresh when another
