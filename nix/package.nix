@@ -30,6 +30,7 @@ stdenv.mkDerivation (finalAttrs: {
       ../build.zig
       ../build.zig.zon
       ../src
+      ../web
     ];
   };
 
