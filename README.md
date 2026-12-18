@@ -21,12 +21,14 @@ The Nix code lives in `nix/`: `nix/zig.nix` pins Zig for both the flake and deve
 
 The editor also runs in the browser. The document and canvas logic are the same Zig code as the desktop app, compiled to WebAssembly (`src/wasm.zig`, with its JavaScript API in `web/bridge.js`). WebGL draws the canvas (`web/renderer.js`), and the toolbar, layers, inspector and status bar are HTML and JavaScript (`web/app.js`). The web editor opens the same example poster and has the same tools, shortcuts, layers, inspector and undo. It opens, saves and exports the same `.kannwas` and SVG files.
 
-`zig build` builds it into `zig-out/web/` along with the desktop app, and `zig build web` builds only the web editor. Serve that directory with any static file server and open it in a browser that supports WebGL 2:
+`zig build` builds it into `zig-out/web/` along with the desktop app, and `zig build web` builds only the web editor. `just run-web` builds it and serves that directory, and you open it in a browser that supports WebGL 2:
 
 ```sh
-zig build web
-python3 -m http.server 8000 -d zig-out/web   # then open http://localhost:8000
+just run-web        # then open http://localhost:8000
+just run-web 8080   # serve on another port
 ```
+
+Any static file server works for `zig-out/web/`; `just run-web` uses `python3 -m http.server`.
 
 Opening `index.html` straight from disk doesn't work, because browsers load WebAssembly and JavaScript modules only over HTTP. Save and Export SVG download the file. Open… picks a `.kannwas` file, and you can also drop one on the window. Shortcuts use ⌘ on macOS and Ctrl elsewhere. `web/renderer-test.html` draws the poster without the WebAssembly core, for checking the renderer alone.
 
@@ -61,18 +63,21 @@ The editor refuses any file it couldn't save without losing something, and names
 
 The toolchain comes from [devenv](https://devenv.sh), so everyone gets the same Zig (0.17) and zls, pinned in `devenv.lock`. Install [Nix](https://nixos.org/download) and [devenv](https://devenv.sh/getting-started/), then work from the repository root.
 
-`devenv shell` opens a shell with `zig`, `zls` and `codebook-lsp` on the `PATH`. Run Zig commands there:
+`devenv shell` opens a shell with `zig`, `zls`, `codebook-lsp`, `just` and `python3` on the `PATH`. The `justfile` holds the everyday commands; `just` alone lists them:
 
 ```sh
 devenv shell
-zig build        # build into zig-out/
-zig build run    # start the editor
-zig build test   # run the tests
+just test                                # run every check, as devenv test does
+just run-app                             # start the desktop editor
+just run-app examples/components.kannwas # start it on a design
+just run-web                             # build and serve the web editor
 ```
 
-To run a single command without entering the shell, put it after `--`, such as `devenv shell -- zig build run`.
+The Zig build steps work there too: `zig build` builds into `zig-out/`, `zig build run` starts the editor, and `zig build test` runs the tests. On Linux, `just run-app` also gives the editor the GTK 4, OpenGL and X11 libraries from the devenv shell, which `zig build run` alone finds only when they are installed on the system.
 
-`devenv test` checks the whole project in one step: it confirms Zig is 0.17, builds the app, runs the tests, runs the linter, and spell checks the project. It exits non-zero when any of these fail, so run it before you push.
+To run a single command without entering the shell, put it after `--`, such as `devenv shell -- just run-app`.
+
+`just test` checks the whole project in one step: it confirms Zig is 0.17, builds the app, runs the tests, runs the linter, and spell checks the project. It stops at the first check that fails and exits non-zero. `devenv test` runs `just test`, so run either before you push, and add new checks to the `test` recipe in the `justfile`.
 
 With [direnv](https://direnv.net), the included `.envrc` loads the environment when you enter the directory; run `direnv allow` once.
 
