@@ -184,6 +184,16 @@ pub const Canvas = struct {
         c.pan = size.scale(0.5).sub(bounds.center().scale(c.zoom));
     }
 
+    /// Fits the whole artboard in a viewport of `size` pixels with a margin,
+    /// never zooming in past 100%, and centers it.
+    pub fn fitArtboard(c: *Canvas, doc: *const Document, size: Vec2) void {
+        const margin: f32 = 48;
+        const zx = (size.x - 2 * margin) / @max(doc.width, 1);
+        const zy = (size.y - 2 * margin) / @max(doc.height, 1);
+        c.zoom = std.math.clamp(@min(zx, zy, 1), min_zoom, max_zoom);
+        c.pan = .{ .x = (size.x - doc.width * c.zoom) / 2, .y = (size.y - doc.height * c.zoom) / 2 };
+    }
+
     // Pointer input -------------------------------------------------------
 
     pub fn pointerDown(c: *Canvas, doc: *Document, pos: Vec2, button: Button, mods: Mods) !void {

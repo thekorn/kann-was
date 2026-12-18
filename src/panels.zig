@@ -136,7 +136,7 @@ pub const Panels = struct {
             p.bufs.getPtr(.rename).focus();
             p.bufs.getPtr(.rename).want_selection = .{ 0, s.name.len };
         } else if (it.clicked) {
-            selectFromList(c, doc, id, i);
+            selectFromList(c, doc, id);
         }
     }
 
@@ -412,18 +412,11 @@ pub const Panels = struct {
 
 // ---- layer list helpers --------------------------------------------------
 
-fn selectFromList(c: *ui.Context, doc: *Document, id: Id, index: usize) void {
+fn selectFromList(c: *ui.Context, doc: *Document, id: Id) void {
     if (c.input.adding()) {
         doc.toggleSelected(id) catch |e| report(e);
-    } else if (c.input.shift and doc.primarySelected() != null) {
-        // A range in list order, from the primary to the clicked layer; the
-        // clicked one becomes the primary.
-        const from = doc.indexOf(doc.primarySelected().?.id).?;
-        const lo = @min(from, index);
-        const hi = @max(from, index);
-        doc.clearSelection();
-        for (doc.shapes.items[lo .. hi + 1]) |s| if (s.id != id) doc.addToSelection(s.id) catch |e| report(e);
-        doc.addToSelection(id) catch |e| report(e);
+    } else if (c.input.shift) {
+        doc.selectRange(id) catch |e| report(e);
     } else {
         doc.select(id) catch |e| report(e);
     }
@@ -456,35 +449,8 @@ fn arrangeBar(c: *ui.Context, doc: *Document) void {
     if (iconButton(c, "trash", "Delete", any)) doc.deleteSelection() catch |e| report(e);
 }
 
-/// Moves every selected layer one step (or all the way) up or down as one
-/// undo step, keeping their order among themselves: a selected layer stops
-/// below another selected one instead of jumping over it.
 fn arrangeSelection(doc: *Document, how: document.Arrange) void {
-    const items = doc.shapes.items;
-    const len = items.len;
-    if (len == 0 or doc.selection.items.len == 0) return;
-    var ids: std.ArrayList(Id) = .empty;
-    defer ids.deinit(doc.gpa);
-    for (items) |s| if (doc.isSelected(s.id)) ids.append(doc.gpa, s.id) catch |e| return report(e);
-    const owns = !doc.editing;
-    if (owns) doc.beginEdit() catch |e| return report(e);
-    defer if (owns) doc.endEdit();
-    const up = how == .forward or how == .front;
-    var bound: usize = if (up) len else 0; // the first index the next layer may not pass
-    var k: usize = 0;
-    while (k < ids.items.len) : (k += 1) {
-        const id = ids.items[if (up) ids.items.len - 1 - k else k];
-        const i = doc.indexOf(id).?;
-        const to: usize = switch (how) {
-            .forward => @min(i + 1, bound - 1),
-            .front => bound - 1,
-            .backward => @max(i -| 1, bound),
-            .back => bound,
-        };
-        const dest = if (up) @max(to, i) else @min(to, i);
-        if (dest != i) doc.moveToIndex(id, dest) catch |e| return report(e);
-        bound = if (up) dest else dest + 1;
-    }
+    doc.arrangeSelection(how) catch |e| report(e);
 }
 
 // ---- small widgets -------------------------------------------------------

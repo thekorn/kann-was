@@ -197,7 +197,7 @@ pub const App = struct {
             s.canvas_rect = r;
             if (s.fit_pending and r.w > 0 and r.h > 0) {
                 s.fit_pending = false;
-                fitArtboard(&s.cv, &s.doc, .{ .x = r.w, .y = r.h });
+                s.cv.fitArtboard(&s.doc, .{ .x = r.w, .y = r.h });
                 c.changed = true;
             }
             if (s.input_frame != c.frame) {
@@ -384,7 +384,7 @@ pub const App = struct {
 
     /// Fits the whole artboard in view with a margin, never past 100%.
     fn fit(s: *App) void {
-        fitArtboard(&s.cv, &s.doc, s.viewport());
+        s.cv.fitArtboard(&s.doc, s.viewport());
     }
 
     // ---- files ------------------------------------------------------------
@@ -547,14 +547,6 @@ fn namedCode(k: anytype) ?u21 {
         .escape => Key.escape,
         else => null,
     };
-}
-
-fn fitArtboard(cv: *canvas.Canvas, doc: *const Document, size: Vec2) void {
-    const margin: f32 = 48;
-    const zx = (size.x - 2 * margin) / @max(doc.width, 1);
-    const zy = (size.y - 2 * margin) / @max(doc.height, 1);
-    cv.zoom = std.math.clamp(@min(zx, zy, 1), canvas.min_zoom, canvas.max_zoom);
-    cv.pan = .{ .x = (size.x - doc.width * cv.zoom) / 2, .y = (size.y - doc.height * cv.zoom) / 2 };
 }
 
 fn stem(name: []const u8) []const u8 {

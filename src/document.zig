@@ -441,6 +441,53 @@ pub const Document = struct {
         d.shapes.insertAssumeCapacity(to, s);
     }
 
+    /// Moves every selected layer one step (or all the way) up or down as one
+    /// undo step, keeping their order among themselves: a selected layer
+    /// stops below another selected one instead of jumping over it.
+    pub fn arrangeSelection(d: *Document, how: Arrange) Allocator.Error!void {
+        const len = d.shapes.items.len;
+        if (len == 0 or d.selection.items.len == 0) return;
+        var ids: std.ArrayList(Id) = .empty;
+        defer ids.deinit(d.gpa);
+        for (d.shapes.items) |s| if (d.isSelected(s.id)) try ids.append(d.gpa, s.id);
+        const owns = !d.editing;
+        if (owns) try d.beginEdit();
+        defer if (owns) d.endEdit();
+        const up = how == .forward or how == .front;
+        var bound: usize = if (up) len else 0; // the first index the next layer may not pass
+        var k: usize = 0;
+        while (k < ids.items.len) : (k += 1) {
+            const id = ids.items[if (up) ids.items.len - 1 - k else k];
+            const i = d.indexOf(id).?;
+            const to: usize = switch (how) {
+                .forward => @min(i + 1, bound - 1),
+                .front => bound - 1,
+                .backward => @max(i -| 1, bound),
+                .back => bound,
+            };
+            const dest = if (up) @max(to, i) else @min(to, i);
+            if (dest != i) d.moveToIndex(id, dest) catch |e| switch (e) {
+                error.UnknownShape => unreachable,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            bound = if (up) dest else dest + 1;
+        }
+    }
+
+    /// Selects the layers from the primary selection to `id` in paint order,
+    /// with `id` as the new primary: a shift-click in a layer list. Without a
+    /// selection it selects just `id`.
+    pub fn selectRange(d: *Document, id: Id) Error!void {
+        const to = d.indexOf(id) orelse return error.UnknownShape;
+        const primary = d.primarySelected() orelse return d.select(id);
+        const from = d.indexOf(primary.id).?;
+        const lo = @min(from, to);
+        const hi = @max(from, to);
+        d.clearSelection();
+        for (d.shapes.items[lo .. hi + 1]) |s| if (s.id != id) try d.addToSelection(s.id);
+        try d.addToSelection(id);
+    }
+
     pub fn arrange(d: *Document, id: Id, how: Arrange) Error!void {
         const i = d.indexOf(id) orelse return error.UnknownShape;
         const last = d.shapes.items.len - 1;
