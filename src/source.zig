@@ -48,7 +48,9 @@ const Shape = document.Shape;
 const Color = document.Color;
 const Kind = document.Kind;
 const TextAlign = document.TextAlign;
+const ImageFit = document.ImageFit;
 const Id = document.Id;
+const path_data = @import("path.zig");
 
 pub const version: u32 = 2;
 
@@ -103,24 +105,46 @@ pub const Key = enum {
     fill,
     stroke,
     stroke_width,
+    stroke_dash,
+    stroke_gap,
     opacity,
     corner_radius,
+    clip,
+    image,
+    image_fit,
+    path,
     contents,
+    font_family,
     font_size,
+    font_weight,
+    letter_spacing,
     @"align",
+    shadow,
+    shadow_x,
+    shadow_y,
+    shadow_blur,
     visible,
     locked,
     background,
 
-    pub const Type = enum { number, color, string, text_align, boolean };
+    pub const Type = enum { number, color, string, text_align, image_fit, boolean };
 
+    /// The key as written: `stroke_width` is `stroke-width`.
     pub fn text(k: Key) []const u8 {
         return switch (k) {
-            .stroke_width => "stroke-width",
-            .corner_radius => "corner-radius",
-            .font_size => "font-size",
-            else => @tagName(k),
+            inline else => |t| comptime dashed(@tagName(t)),
         };
+    }
+
+    fn dashed(comptime s: []const u8) []const u8 {
+        comptime {
+            var buf: [s.len]u8 = s[0..s.len].*;
+            for (&buf) |*c| if (c.* == '_') {
+                c.* = '-';
+            };
+            const out = buf;
+            return &out;
+        }
     }
 
     pub fn parse(s: []const u8) ?Key {
@@ -132,10 +156,11 @@ pub const Key = enum {
 
     pub fn valueType(k: Key) Type {
         return switch (k) {
-            .name, .contents => .string,
-            .fill, .stroke, .background => .color,
+            .name, .contents, .font_family, .path, .image => .string,
+            .fill, .stroke, .background, .shadow => .color,
             .@"align" => .text_align,
-            .visible, .locked => .boolean,
+            .image_fit => .image_fit,
+            .visible, .locked, .clip => .boolean,
             else => .number,
         };
     }
@@ -143,20 +168,17 @@ pub const Key = enum {
     /// Whether a layer of `kind` may set this key; null is the artboard.
     pub fn allowed(k: Key, kind: ?Kind) bool {
         const layer = kind orelse return k == .width or k == .height or k == .background;
-        return switch (k) {
-            .background => false,
-            .corner_radius => layer == .rect,
-            .contents, .font_size, .@"align" => layer == .text,
-            else => true,
-        };
+        for (fields(layer)) |f| if (f == k) return true;
+        return false;
     }
 
     /// The fields a layer of `kind` has, in the order they are written.
     pub fn fields(kind: Kind) []const Key {
         return switch (kind) {
-            .rect => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .corner_radius, .visible, .locked },
-            .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
-            .text => &.{ .name, .left, .top, .width, .height, .contents, .font_size, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
+            .rect => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
+            .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
+            .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .letter_spacing, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
+            .vector => &.{ .name, .left, .top, .width, .height, .path, .fill, .stroke, .stroke_width, .stroke_dash, .stroke_gap, .opacity, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
         };
     }
 };
@@ -173,6 +195,7 @@ const Value = union(enum) {
     color: ?Color,
     string: []const u8,
     text_align: TextAlign,
+    image_fit: ImageFit,
     boolean: bool,
     ref: Ref,
 
@@ -182,6 +205,7 @@ const Value = union(enum) {
             .color => .color,
             .string => .string,
             .text_align => .text_align,
+            .image_fit => .image_fit,
             .boolean => .boolean,
             .ref => null,
         };
@@ -197,6 +221,7 @@ const Value = union(enum) {
             .color => |x| std.meta.eql(x, b.color),
             .string => |x| std.mem.eql(u8, x, b.string),
             .text_align => |x| x == b.text_align,
+            .image_fit => |x| x == b.image_fit,
             .boolean => |x| x == b.boolean,
             .ref => unreachable,
         };
@@ -584,8 +609,9 @@ const Parser = struct {
             .string => return .{ .string = try p.unescape(t) },
             .color => return .{ .color = parseColor(t.text) orelse return p.fail(error.Malformed, t.line, t.text) },
             .enum_literal => {
-                const v = std.meta.stringToEnum(TextAlign, t.text[1..]) orelse return p.fail(error.Unsupported, t.line, t.text);
-                return .{ .text_align = v };
+                if (std.meta.stringToEnum(TextAlign, t.text[1..])) |v| return .{ .text_align = v };
+                if (std.meta.stringToEnum(ImageFit, t.text[1..])) |v| return .{ .image_fit = v };
+                return p.fail(error.Unsupported, t.line, t.text);
             },
             .ident => {
                 if (std.mem.eql(u8, t.text, "none")) return .{ .color = null };
@@ -640,6 +666,7 @@ pub fn parseKind(s: []const u8) ?Kind {
     if (std.mem.eql(u8, s, "frame")) return .rect;
     if (std.mem.eql(u8, s, "ellipse")) return .ellipse;
     if (std.mem.eql(u8, s, "text")) return .text;
+    if (std.mem.eql(u8, s, "vector")) return .vector;
     return null;
 }
 
@@ -648,6 +675,7 @@ fn kindText(k: Kind) []const u8 {
         .rect => "frame",
         .ellipse => "ellipse",
         .text => "text",
+        .vector => "vector",
     };
 }
 
@@ -836,6 +864,7 @@ fn defaultValue(key: Key) Value {
         .visible => .{ .boolean = s.visible },
         .locked => .{ .boolean = s.locked },
         .name, .background => unreachable,
+        inline else => |k| shapeValue(s, k, 0, 0),
     };
 }
 
@@ -861,6 +890,19 @@ fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
         .@"align" => .{ .text_align = s.text_align },
         .visible => .{ .boolean = s.visible },
         .locked => .{ .boolean = s.locked },
+        .font_family => .{ .string = s.font_family },
+        .font_weight => .{ .number = s.font_weight },
+        .letter_spacing => .{ .number = s.letter_spacing },
+        .path => .{ .string = s.path },
+        .stroke_dash => .{ .number = s.stroke_dash },
+        .stroke_gap => .{ .number = s.stroke_gap },
+        .image => .{ .string = s.image },
+        .image_fit => .{ .image_fit = s.image_fit },
+        .clip => .{ .boolean = s.clip },
+        .shadow => .{ .color = s.shadow },
+        .shadow_x => .{ .number = s.shadow_x },
+        .shadow_y => .{ .number = s.shadow_y },
+        .shadow_blur => .{ .number = s.shadow_blur },
         .background => unreachable,
     };
 }
@@ -883,6 +925,19 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
         .text = if (e.kind == .text) resolved(src, c, .contents).string else "",
         .font_size = if (e.kind == .text) resolved(src, c, .font_size).number else 16,
         .text_align = if (e.kind == .text) resolved(src, c, .@"align").text_align else .left,
+        .font_family = if (e.kind == .text) resolved(src, c, .font_family).string else "",
+        .font_weight = if (e.kind == .text) resolved(src, c, .font_weight).number else 400,
+        .letter_spacing = if (e.kind == .text) resolved(src, c, .letter_spacing).number else 0,
+        .path = if (e.kind == .vector) resolved(src, c, .path).string else "",
+        .stroke_dash = if (e.kind == .vector) resolved(src, c, .stroke_dash).number else 0,
+        .stroke_gap = if (e.kind == .vector) resolved(src, c, .stroke_gap).number else 0,
+        .image = if (Key.image.allowed(e.kind)) resolved(src, c, .image).string else "",
+        .image_fit = if (Key.image_fit.allowed(e.kind)) resolved(src, c, .image_fit).image_fit else .cover,
+        .clip = if (e.kind == .rect) resolved(src, c, .clip).boolean else false,
+        .shadow = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow).color else null,
+        .shadow_x = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_x).number else 0,
+        .shadow_y = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_y).number else 4,
+        .shadow_blur = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_blur).number else 12,
         .visible = resolved(src, c, .visible).boolean,
         .locked = resolved(src, c, .locked).boolean,
     };
@@ -890,8 +945,19 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
 
 fn checkShape(r: *Resolver, e: *Entry, s: Shape) Error!void {
     const line = e.head.line;
-    if (s.w < 0 or s.h < 0 or s.stroke_width < 0 or s.corner_radius < 0 or s.opacity < 0 or s.opacity > 1 or s.font_size <= 0)
+    if (s.w < 0 or s.h < 0 or s.stroke_width < 0 or s.corner_radius < 0 or s.opacity < 0 or s.opacity > 1 or s.font_size <= 0 or
+        s.font_weight < 1 or s.font_weight > 1000 or s.stroke_dash < 0 or s.stroke_gap < 0 or s.shadow_blur < 0)
         return r.fail(error.Malformed, line, e.head.name);
+    if (!path_data.valid(s.path)) return r.fail(error.Malformed, line, "path");
+    if (s.image.len > 0 and !isImageUrl(s.image)) return r.fail(error.Malformed, line, "image");
+}
+
+/// Whether `s` is a `data:` URL of a PNG or JPEG picture, in base64.
+pub fn isImageUrl(s: []const u8) bool {
+    for ([_][]const u8{ "data:image/png;base64,", "data:image/jpeg;base64," }) |prefix| {
+        if (std.mem.startsWith(u8, s, prefix)) return true;
+    }
+    return false;
 }
 
 fn addShapes(r: *Resolver, doc: *Document, e: *Entry, parent: ?Id, px: f32, py: f32) (Error || Allocator.Error)!void {
@@ -906,10 +972,20 @@ fn addShapes(r: *Resolver, doc: *Document, e: *Entry, parent: ?Id, px: f32, py: 
     for (e.children) |c| try addShapes(r, doc, c, e.id, s.x, s.y);
 }
 
+/// `s`, its strings copied to `a`; its image is the source's own already.
 fn cloneShape(a: Allocator, s: Shape) Allocator.Error!Shape {
+    var c = try keepStrings(a, .{ .id = 0, .kind = s.kind, .name = "", .x = 0, .y = 0, .w = 0, .h = 0, .image = s.image }, s);
+    c.image = s.image;
+    return c;
+}
+
+/// `s` with its strings in `a`, reusing those of `old` that are the same.
+fn keepStrings(a: Allocator, old: ?Shape, s: Shape) Allocator.Error!Shape {
     var c = s;
-    c.name = try a.dupe(u8, s.name);
-    c.text = try a.dupe(u8, s.text);
+    inline for (Shape.strings ++ .{"image"}) |f| {
+        const same = if (old) |o| std.mem.eql(u8, @field(o, f), @field(s, f)) else false;
+        @field(c, f) = if (same) @field(old.?, f) else try a.dupe(u8, @field(s, f));
+    }
     return c;
 }
 
@@ -1030,11 +1106,7 @@ const Merge = struct {
             };
             if (changed) try m.apply(e, key, shapeValue(s, key, px, py));
         }
-        const a = m.src.arena();
-        const old = e.base;
-        e.base = s;
-        e.base.name = if (std.mem.eql(u8, old.name, s.name)) old.name else try a.dupe(u8, s.name);
-        e.base.text = if (std.mem.eql(u8, old.text, s.text)) old.text else try a.dupe(u8, s.text);
+        e.base = try keepStrings(m.src.arena(), e.base, s);
     }
 
     fn markNeeded(m: *Merge, e: *Entry, keep: bool) Allocator.Error!bool {
@@ -1161,8 +1233,7 @@ const Merge = struct {
             };
             if (!skip) try n.props.append(a, .{ .key = key, .value = try m.persist(v) });
         }
-        e.base.name = try a.dupe(u8, s.name);
-        e.base.text = try a.dupe(u8, s.text);
+        e.base = try keepStrings(a, null, s);
         if (parent) |pe| {
             try pe.head.children.append(a, n);
             const kids = try a.alloc(*Entry, pe.children.len + 1);
@@ -1385,6 +1456,7 @@ fn printValue(w: *Io.Writer, v: Value) Io.Writer.Error!void {
             try w.writeByte('"');
         },
         .text_align => |a| try w.print(".{t}", .{a}),
+        .image_fit => |a| try w.print(".{t}", .{a}),
         .boolean => |b| try w.print("{}", .{b}),
         .ref => |r| if (r.group.len > 0) try w.print("{s}.{s}", .{ r.group, r.name }) else try w.writeAll(r.name),
     }

@@ -30,9 +30,15 @@ pub const Color = struct {
     }
 };
 
-pub const Kind = enum { rect, ellipse, text };
+/// `vector` is a path (`Shape.path`): icons, curves, lines.
+pub const Kind = enum { rect, ellipse, text, vector };
 
 pub const TextAlign = enum { left, center, right };
+
+/// How an image fills its shape's bounds: all of them, cut to fit
+/// (`cover`); whole, with room left on two sides (`contain`); or stretched
+/// to them (`stretch`).
+pub const ImageFit = enum { cover, contain, stretch };
 
 pub const Shape = struct {
     id: Id,
@@ -57,6 +63,37 @@ pub const Shape = struct {
     text: []const u8 = "",
     font_size: f32 = 16,
     text_align: TextAlign = .left,
+    /// Text only: the font's family, owned by the document; "" is the
+    /// editor's own font.
+    font_family: []const u8 = "",
+    /// Text only: on CSS's scale of 1 to 1000, 400 regular and 700 bold.
+    font_weight: f32 = 400,
+    /// Text only: space added after each character.
+    letter_spacing: f32 = 0,
+    /// Vector only: SVG path data (`path.zig`), owned by the document, in
+    /// the shape's unit box: 0,0 is its top left and 1,1 its bottom right,
+    /// so the path scales with the bounds. Filled with `fill` and outlined
+    /// with `stroke`.
+    path: []const u8 = "",
+    /// Vector only: a dashed stroke, dashes and the gaps between them this
+    /// long; solid when either is 0.
+    stroke_dash: f32 = 0,
+    stroke_gap: f32 = 0,
+    /// Rect and ellipse: a PNG or JPEG picture as a `data:` URL, drawn over
+    /// the fill as `image_fit` says; "" for none. Kept once in
+    /// `Document.images` and shared by every copy and undo step.
+    image: []const u8 = "",
+    image_fit: ImageFit = .cover,
+    /// Rect only: the shape's descendants show only inside its bounds,
+    /// with its corners rounded.
+    clip: bool = false,
+    /// A drop shadow under the shape in this color, offset by `shadow_x`,
+    /// `shadow_y` and blurred `shadow_blur` wide; null for none. Text has
+    /// none.
+    shadow: ?Color = null,
+    shadow_x: f32 = 0,
+    shadow_y: f32 = 4,
+    shadow_blur: f32 = 12,
     /// Hidden shapes are neither drawn nor hit.
     visible: bool = true,
     /// Locked shapes are drawn but not hit, so the canvas cannot grab them.
@@ -78,17 +115,22 @@ pub const Shape = struct {
         return dx * dx + dy * dy <= 1;
     }
 
+    /// The strings a shape owns. `image` is shared (`Document.images`).
+    pub const strings = [_][]const u8{ "name", "text", "font_family", "path" };
+
     fn clone(s: Shape, gpa: Allocator) Allocator.Error!Shape {
         var c = s;
-        c.name = try gpa.dupe(u8, s.name);
-        errdefer gpa.free(c.name);
-        c.text = try gpa.dupe(u8, s.text);
+        var done: usize = 0;
+        errdefer inline for (strings, 0..) |f, i| if (i < done) gpa.free(@field(c, f));
+        inline for (strings) |f| {
+            @field(c, f) = try gpa.dupe(u8, @field(s, f));
+            done += 1;
+        }
         return c;
     }
 
     fn deinit(s: Shape, gpa: Allocator) void {
-        gpa.free(s.name);
-        gpa.free(s.text);
+        inline for (strings) |f| gpa.free(@field(s, f));
     }
 };
 
@@ -131,6 +173,9 @@ pub const Document = struct {
     /// Grows on every change, undo and redo; compare with the value at the
     /// last save to show unsaved changes. Selection changes do not count.
     revision: u64 = 0,
+    /// Every image any shape has had (`Shape.image`), each kept once until
+    /// the document goes, so shapes, copies and undo steps share them.
+    images: std.StringHashMapUnmanaged(void) = .empty,
 
     pub const max_history = 100;
     pub const Error = Allocator.Error || error{UnknownShape};
@@ -146,7 +191,23 @@ pub const Document = struct {
         d.undo_stack.deinit(d.gpa);
         clearStack(d.gpa, &d.redo_stack);
         d.redo_stack.deinit(d.gpa);
+        var it = d.images.keyIterator();
+        while (it.next()) |k| d.gpa.free(k.*);
+        d.images.deinit(d.gpa);
         d.* = undefined;
+    }
+
+    /// The document's copy of the image `data`, made on first use.
+    fn internImage(d: *Document, data: []const u8) Allocator.Error![]const u8 {
+        if (data.len == 0) return "";
+        const gop = try d.images.getOrPut(d.gpa, data);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = d.gpa.dupe(u8, data) catch |e| {
+                d.images.removeByPtr(gop.key_ptr);
+                return e;
+            };
+        }
+        return gop.key_ptr.*;
     }
 
     // ---- lookup ----------------------------------------------------------
@@ -172,6 +233,66 @@ pub const Document = struct {
             if (s.visible and !s.locked and s.contains(x, y)) return s.id;
         }
         return null;
+    }
+
+    /// Where a shape shows when frames above it clip (`Shape.clip`): their
+    /// bounds intersected, rounded with the corner radius of the frame that
+    /// gives the whole area, if one does.
+    pub const Clip = struct {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32 = 0,
+    };
+
+    /// Each shape's clip, in paint order; null for shapes no frame clips.
+    /// The caller owns the slice.
+    pub fn clips(d: *const Document, a: Allocator) Allocator.Error![]?Clip {
+        const n = d.shapes.items.len;
+        var at: std.AutoHashMapUnmanaged(Id, u32) = .empty;
+        defer at.deinit(a);
+        try at.ensureTotalCapacity(a, @intCast(n));
+        for (d.shapes.items, 0..) |s, i| at.putAssumeCapacity(s.id, @intCast(i));
+        const out = try a.alloc(?Clip, n);
+        errdefer a.free(out);
+        const done = try a.alloc(bool, n);
+        defer a.free(done);
+        @memset(done, false);
+        for (0..n) |i| _ = d.clipAt(&at, out, done, i);
+        return out;
+    }
+
+    fn clipAt(d: *const Document, at: *const std.AutoHashMapUnmanaged(Id, u32), out: []?Clip, done: []bool, i: usize) ?Clip {
+        if (done[i]) return out[i];
+        // Set first, so a cycle of parents ends here.
+        done[i] = true;
+        out[i] = null;
+        const pi = at.get(d.shapes.items[i].parent orelse return null) orelse return null;
+        const p = d.shapes.items[pi];
+        var c = d.clipAt(at, out, done, pi);
+        if (p.kind == .rect and p.clip) {
+            const own: Clip = .{ .x = p.x, .y = p.y, .w = p.w, .h = p.h, .radius = std.math.clamp(p.corner_radius, 0, @min(p.w, p.h) / 2) };
+            c = if (c) |outer| intersect(outer, own) else own;
+        }
+        out[i] = c;
+        return c;
+    }
+
+    fn intersect(a: Clip, b: Clip) Clip {
+        const x0 = @max(a.x, b.x);
+        const y0 = @max(a.y, b.y);
+        const x1 = @max(x0, @min(a.x + a.w, b.x + b.w));
+        const y1 = @max(y0, @min(a.y + a.h, b.y + b.h));
+        const r: Clip = .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+        const same = struct {
+            fn f(p: Clip, q: Clip) bool {
+                return p.x == q.x and p.y == q.y and p.w == q.w and p.h == q.h;
+            }
+        }.f;
+        var out = r;
+        out.radius = if (same(r, b)) b.radius else if (same(r, a)) a.radius else 0;
+        return out;
     }
 
     // ---- selection (not recorded in undo) --------------------------------
@@ -385,6 +506,11 @@ pub const Document = struct {
                 shape.text = "Text";
                 shape.font_size = 24;
             },
+            // A diamond.
+            .vector => {
+                shape.fill = Color.hex(0x2D4A3E);
+                shape.path = "M0.5 0L1 0.5L0.5 1L0 0.5Z";
+            },
         }
         const id = try d.insert(shape);
         try d.select(id);
@@ -403,6 +529,7 @@ pub const Document = struct {
         d.next_id = @max(d.next_id, shape.id + 1);
         var name_buf: [32]u8 = undefined;
         if (shape.name.len == 0) shape.name = defaultName(&name_buf, shape.kind, shape.id);
+        shape.image = try d.internImage(shape.image);
         shape = try shape.clone(d.gpa);
         errdefer shape.deinit(d.gpa);
         try d.shapes.append(d.gpa, shape);
@@ -414,6 +541,7 @@ pub const Document = struct {
             .rect => "Rectangle",
             .ellipse => "Ellipse",
             .text => "Text",
+            .vector => "Vector",
         };
         return std.mem.print(buf, "{s} {d}", .{ label, id }) catch label;
     }
@@ -435,7 +563,22 @@ pub const Document = struct {
         try d.setString(id, text, .text);
     }
 
-    fn setString(d: *Document, id: Id, value: []const u8, comptime field: enum { name, text }) Error!void {
+    pub fn setFontFamily(d: *Document, id: Id, family: []const u8) Error!void {
+        try d.setString(id, family, .font_family);
+    }
+
+    pub fn setPath(d: *Document, id: Id, path_data: []const u8) Error!void {
+        try d.setString(id, path_data, .path);
+    }
+
+    pub fn setImage(d: *Document, id: Id, data: []const u8) Error!void {
+        if (d.indexOf(id) == null) return error.UnknownShape;
+        const kept = try d.internImage(data);
+        try d.record();
+        d.find(id).?.image = kept;
+    }
+
+    fn setString(d: *Document, id: Id, value: []const u8, comptime field: enum { name, text, font_family, path }) Error!void {
         if (d.indexOf(id) == null) return error.UnknownShape;
         const copy = try d.gpa.dupe(u8, value);
         errdefer d.gpa.free(copy);

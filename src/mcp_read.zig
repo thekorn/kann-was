@@ -323,6 +323,7 @@ fn kindName(k: Kind) []const u8 {
         .rect => "frame",
         .ellipse => "ellipse",
         .text => "text",
+        .vector => "vector",
     };
 }
 
@@ -375,6 +376,23 @@ fn writeField(c: *Ctx, s: Shape, key: Key, px: f32, py: f32) Ctx.Error!void {
         .@"align" => try c.jw.write(@tagName(s.text_align)),
         .visible => try c.jw.write(s.visible),
         .locked => try c.jw.write(s.locked),
+        .font_family => try c.jw.write(s.font_family),
+        .font_weight => try writeNumber(c, s.font_weight),
+        .letter_spacing => try writeNumber(c, s.letter_spacing),
+        .path => try c.jw.write(s.path),
+        .stroke_dash => try writeNumber(c, s.stroke_dash),
+        .stroke_gap => try writeNumber(c, s.stroke_gap),
+        // The picture's type and size: its data would flood the reply.
+        .image => if (s.image.len == 0) try writeNull(c) else {
+            const head = s.image[0 .. std.mem.findScalar(u8, s.image, ',') orelse s.image.len];
+            try c.jw.print("\"{s},… ({d} characters)\"", .{ head, s.image.len });
+        },
+        .image_fit => try c.jw.write(@tagName(s.image_fit)),
+        .clip => try c.jw.write(s.clip),
+        .shadow => try writeColor(c, s.shadow),
+        .shadow_x => try writeNumber(c, s.shadow_x),
+        .shadow_y => try writeNumber(c, s.shadow_y),
+        .shadow_blur => try writeNumber(c, s.shadow_blur),
         .background => unreachable,
     }
 }

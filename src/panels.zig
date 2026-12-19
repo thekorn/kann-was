@@ -556,6 +556,7 @@ fn kindIcon(kind: document.Kind) []const u8 {
         .rect => "square",
         .ellipse => "circle",
         .text => "textformat",
+        .vector => "pencil",
     };
 }
 
@@ -564,6 +565,7 @@ fn kindLabel(kind: document.Kind) []const u8 {
         .rect => "Rectangle",
         .ellipse => "Ellipse",
         .text => "Text",
+        .vector => "Vector",
     };
 }
 

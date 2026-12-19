@@ -74,6 +74,8 @@ cancel = frame : button {
 }
 ```
 
+Layers are `frame`, `ellipse`, `text` and `vector`. A vector draws an SVG `path` whose coordinates run from 0 to 1 across its box, so it stretches with the layer: `tick = vector {width: 24, height: 24, path: "M0 0.5L0.4 0.9L1 0.1", stroke: colors.ink, stroke-width: 2, stroke-dash: 4, stroke-gap: 2}`. Frames and ellipses can show a picture with `image`, a PNG or JPEG `data:` URL usually kept in a token group, and `image-fit: .cover`, `.contain` or `.stretch`. A frame with `clip: true` cuts its children to its box. Frames, ellipses and vectors cast a drop shadow with `shadow` (a color), `shadow-x`, `shadow-y` and `shadow-blur`. Text takes `font-family`, `font-weight` (1 to 1000, as in CSS) and `letter-spacing` besides its size.
+
 The editor still works on a flat list of layers, so saving merges your edits back into that structure. A field you change is written where it belongs: on the instance when you edit an instance, or on the component, which every instance that doesn't override the field follows on reopen. Fields you don't touch keep their token references. A deleted layer that instances still need is kept hidden instead of removed. A deleted frame passes its children up, and a deleted instance turns its remaining parts into plain layers. New layers go inside their frame, or at the top level.
 
 The editor refuses any file it couldn't save without losing something, and names the line and the reason. That includes unknown or circular references, values of the wrong type, and Elyx constructs it can't keep yet, such as `import`, `@variants` or `padding`. It also refuses a file whose first line names another format version, and keeps the open design. New, blank and example designs save in the same format.

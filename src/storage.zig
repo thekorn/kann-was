@@ -846,15 +846,13 @@ fn expectSameVisible(a: *const Document, b: *const Document) !void {
     try testing.expectEqual(lists[0].items.len, lists[1].items.len);
     for (lists[0].items, lists[1].items) |x, y| {
         errdefer std.debug.print("layer \"{s}\" differs\n", .{x.name});
-        try testing.expectEqualStrings(x.name, y.name);
-        try testing.expectEqualStrings(x.text, y.text);
+        inline for (document.Shape.strings ++ .{"image"}) |f| try testing.expectEqualStrings(@field(x, f), @field(y, f));
         try testing.expectApproxEqAbs(x.x, y.x, 1e-2);
         try testing.expectApproxEqAbs(x.y, y.y, 1e-2);
         var xs = x;
         var ys = y;
         inline for (.{ &xs, &ys }) |sh| {
-            sh.name = "";
-            sh.text = "";
+            inline for (document.Shape.strings ++ .{"image"}) |f| @field(sh, f) = "";
             sh.id = 0;
             sh.parent = null;
             sh.x = 0;

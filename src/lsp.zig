@@ -125,7 +125,8 @@ const Literal = union(enum) {
     number: f32,
     /// The string as written, with its quotes.
     string: []const u8,
-    text_align: []const u8,
+    /// As written, with its dot: `.center`, `.cover`.
+    enum_literal: []const u8,
     boolean: bool,
 
     fn valueType(l: Literal) Key.Type {
@@ -133,7 +134,7 @@ const Literal = union(enum) {
             .color => .color,
             .number => .number,
             .string => .string,
-            .text_align => .text_align,
+            .enum_literal => |s| if (std.meta.stringToEnum(document.ImageFit, s[@min(1, s.len)..]) != null) .image_fit else .text_align,
             .boolean => .boolean,
         };
     }
@@ -322,7 +323,7 @@ pub const Analysis = struct {
                     return .{ .number = std.fmt.parseFloat(f32, digits) catch return null };
                 },
                 .string => return .{ .string = s },
-                .enum_literal => return .{ .text_align = s },
+                .enum_literal => return .{ .enum_literal = s },
                 .ident => {
                     if (std.mem.eql(u8, s, "none")) return .{ .color = null };
                     if (std.mem.eql(u8, s, "true")) return .{ .boolean = true };
@@ -751,6 +752,7 @@ fn kindText(k: Kind) []const u8 {
         .rect => "frame",
         .ellipse => "ellipse",
         .text => "text",
+        .vector => "vector",
     };
 }
 
@@ -770,7 +772,7 @@ fn printLiteral(w: *Io.Writer, l: Literal) Io.Writer.Error!void {
             try w.writeAll(hex(&buf, cc));
         } else try w.writeAll("none"),
         .number => |n| try w.print("{d}", .{n}),
-        .string, .text_align => |s| try w.writeAll(s),
+        .string, .enum_literal => |s| try w.writeAll(s),
         .boolean => |b| try w.print("{}", .{b}),
     }
 }
@@ -781,6 +783,7 @@ fn typeText(t: Key.Type) []const u8 {
         .color => "color",
         .string => "string",
         .text_align => "alignment",
+        .image_fit => "image fit",
         .boolean => "true or false",
     };
 }
@@ -796,10 +799,23 @@ fn keyDoc(k: Key) []const u8 {
         .fill => "Fill color; for text, the text color. `none` for no fill.",
         .stroke => "Outline color, or `none`.",
         .stroke_width => "Outline width.",
+        .stroke_dash => "Length of the dashes of a vector's dashed outline; with `stroke-gap`. 0 for a solid line.",
+        .stroke_gap => "Length of the gaps between the dashes of a vector's outline; with `stroke-dash`.",
         .opacity => "Opacity of the whole layer, from 0 to 1.",
         .corner_radius => "Corner radius of a frame.",
+        .clip => "Whether a frame shows its children only inside its bounds and rounded corners.",
+        .image => "A PNG or JPEG picture as a `data:` URL, drawn over the fill of a frame or ellipse. Keep it in a token group: `images.photo`.",
+        .image_fit => "How the picture fills the layer: `.cover` all of it, cut to fit; `.contain` whole, with room left over; `.stretch` stretched to it.",
+        .path => "SVG path data of a vector, such as `\"M0 0L1 0.5L0 1Z\"`, in the layer's unit box: 0 0 is its top left and 1 1 its bottom right, so the path scales with the layer.",
         .contents => "The text a text layer shows.",
+        .font_family => "The font of a text layer by family name, such as `\"Inter\"`. The editor's own font when not set or not installed.",
         .font_size => "Font size of a text layer.",
+        .font_weight => "Font weight of a text layer, from 1 to 1000: 400 regular, 500 medium, 600 semibold, 700 bold.",
+        .letter_spacing => "Space added after each character of a text layer.",
+        .shadow => "Color of a drop shadow under the layer, or `none`.",
+        .shadow_x => "How far right the shadow falls.",
+        .shadow_y => "How far down the shadow falls.",
+        .shadow_blur => "How far the shadow's edge blurs.",
         .@"align" => "Horizontal alignment of a text layer: `.left`, `.center` or `.right`.",
         .visible => "Whether the layer is drawn.",
         .locked => "Whether the layer is locked against selection on the canvas.",
@@ -811,7 +827,8 @@ fn keywordDoc(s: []const u8) ?[]const u8 {
     const docs = [_][2][]const u8{
         .{ "frame", "A rectangle that holds child layers. Children sit relative to it and draw above it." },
         .{ "ellipse", "An ellipse that fills its bounds." },
-        .{ "text", "A text layer: `contents`, `font-size` and `align`." },
+        .{ "text", "A text layer: `contents`, `font-family`, `font-size`, `font-weight` and `align`." },
+        .{ "vector", "A shape drawn by a `path`: an icon, a curve or a line." },
         .{ "tokens", "A token group: named colors, numbers and strings that properties refer to as `group.token`. A token may alias another token of the group by its bare name." },
         .{ "artboard", "The page: `width`, `height` and `background`." },
         .{ "export", "Marks a component or token group as public." },
@@ -821,6 +838,9 @@ fn keywordDoc(s: []const u8) ?[]const u8 {
         .{ ".left", "Align text to the left edge." },
         .{ ".center", "Center text horizontally." },
         .{ ".right", "Align text to the right edge." },
+        .{ ".cover", "Fill the whole layer with the picture, cutting off what doesn't fit." },
+        .{ ".contain", "Show the whole picture, leaving room on two sides." },
+        .{ ".stretch", "Stretch the picture to the layer." },
     };
     for (docs) |d| if (std.mem.eql(u8, d[0], s)) return d[1];
     return null;
@@ -1367,6 +1387,8 @@ const Completer = struct {
             .boolean => for ([_][]const u8{ "true", "false" }) |w| try c.word(w, item_kind.keyword, null, null),
             .text_align => for ([_][]const u8{ ".left", ".center", ".right" }) |w|
                 try c.word(w, item_kind.enum_member, "alignment", keywordDoc(w)),
+            .image_fit => for ([_][]const u8{ ".cover", ".contain", ".stretch" }) |w|
+                try c.word(w, item_kind.enum_member, "image fit", keywordDoc(w)),
             .number, .string => {},
         };
         // Literals sort after the tokens.
@@ -2146,7 +2168,7 @@ test "hovers explain token groups and keywords" {
     try testing.expectEqualStrings("No color.", (try hoverOn(a, words, "none", 0)).?);
     try testing.expectEqualStrings("Center text horizontally.", (try hoverOn(a, words, ".center", 3)).?);
     try testing.expectEqualStrings("Boolean false.", (try hoverOn(a, words, "false", 0)).?);
-    try testing.expectEqualStrings("A text layer: `contents`, `font-size` and `align`.", (try hoverOn(a, words, "text {", 0)).?);
+    try testing.expectEqualStrings("A text layer: `contents`, `font-family`, `font-size`, `font-weight` and `align`.", (try hoverOn(a, words, "text {", 0)).?);
     // A kind that is not a layer kind, and blank space, have no hover.
     try testing.expect(try hoverOn(a, words, "rectangle", 0) == null);
     try testing.expect(try hoverOn(a, words, "\nt =", 0) == null);

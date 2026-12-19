@@ -24,6 +24,7 @@ test {
     _ = @import("mcp_desktop.zig");
     _ = @import("fig.zig");
     _ = @import("git.zig");
+    _ = @import("path.zig");
 }
 
 const gpa = std.testing.allocator;

@@ -11,12 +11,15 @@
 //! NanoUI's `ui.canvas` draws shapes but not text, so the picture is a
 //! stack of layers in document order: shapes go into a canvas layer, each
 //! text shape is an absolutely placed `ui.text`, and a shape after a text
-//! shape starts a new canvas layer above it.
+//! shape starts a new canvas layer above it. Vectors are SVG documents
+//! drawn by `ui.svg` and images `ui.image`s, placed the same way. Shapes
+//! inside frames that clip go in a clipping box of that frame's bounds.
 const std = @import("std");
 const ui = @import("nanoui").ui;
 const document = @import("document.zig");
 const canvas = @import("canvas.zig");
 const theme = @import("theme.zig");
+const path = @import("path.zig");
 
 pub const Theme = struct {
     backdrop: ui.Color = theme.canvas_bg,
@@ -48,17 +51,24 @@ const line_height = 1.2;
 pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.Canvas, fb: canvas.Feedback, th: Theme) void {
     const root = ui.div(c).sizeFull().clip().bg(th.backdrop).gradient(theme.canvas_bottom);
     defer root.end();
-    var p: Painter = .{ .c = c, .view = view, .px = 1 / c.scale };
+    // Vectors and pictures up to the window's size, several at once.
+    ui.imageLimits(c, .{ .picture_side = 4096, .atlas_side = 8192, .decoded_bytes = 64 << 20 });
+    var p: Painter = .{ .c = c, .view = view, .px = 1 / c.scale, .visible = .{ .w = c.size.w, .h = c.size.h } };
 
     p.artboard(doc, th);
-    for (doc.shapes.items) |*s| {
+    // Out of memory: nothing is clipped this frame.
+    const clips = doc.clips(c.alloc()) catch &.{};
+    for (doc.shapes.items, 0..) |*s, i| {
         if (!s.visible) continue;
+        p.clipTo(if (i < clips.len) clips[i] else null);
         switch (s.kind) {
             .rect => p.rectShape(s),
             .ellipse => p.ellipseShape(s),
+            .vector => p.vectorShape(s),
             .text => if (fb.edit_text != s.id) p.textShape(s, th),
         }
     }
+    p.clipTo(null);
     p.overlay(doc, fb, th);
 }
 
@@ -78,6 +88,41 @@ const Painter = struct {
     /// The layer shapes go into. Null after a text shape, so the next shape
     /// starts a layer above that text.
     cv: ?*ui.Canvas = null,
+    /// The clip of the box shapes go into now, and that box.
+    clip: ?document.Document.Clip = null,
+    clip_box: ?ui.Div = null,
+    /// The box's top left on screen: what goes in it is placed from there.
+    origin: ui.Point = .{},
+    /// What can show on screen, in points from the canvas's top left.
+    visible: ui.Rect = .{},
+
+    /// Puts the shapes that follow in a box cut to `clip`, or in none.
+    fn clipTo(p: *Painter, clip: ?document.Document.Clip) void {
+        if (std.meta.eql(p.clip, clip)) return;
+        if (p.clip_box) |b| b.end();
+        p.clip_box = null;
+        p.clip = clip;
+        p.cv = null;
+        p.origin = .{};
+        p.visible = .{ .w = p.c.size.w, .h = p.c.size.h };
+        const cl = clip orelse return;
+        const r = p.snapRect(upright(p.view.rectToScreen(.{ .x = cl.x, .y = cl.y, .w = cl.w, .h = cl.h })));
+        p.clip_box = ui.div(p.c).absolute().offset(r.x, r.y).w(r.w).h(r.h).clip().rounded(cl.radius * p.view.zoom);
+        p.origin = .{ .x = r.x, .y = r.y };
+        p.visible = intersect(p.visible, r);
+    }
+
+    /// A screen rect as placed in the current box.
+    fn local(p: *const Painter, r: ui.Rect) ui.Rect {
+        return .{ .x = r.x - p.origin.x, .y = r.y - p.origin.y, .w = r.w, .h = r.h };
+    }
+
+    /// An absolutely placed box at screen point `x`, `y`, for a leaf such as
+    /// text or a picture above the shapes so far.
+    fn place(p: *Painter, x: f32, y: f32) ui.Div {
+        p.cv = null;
+        return ui.div(p.c).absolute().offset(x - p.origin.x, y - p.origin.y);
+    }
 
     fn layer(p: *Painter) *ui.Canvas {
         if (p.cv) |cv| return cv;
@@ -110,8 +155,13 @@ const Painter = struct {
         return .{ .x = @min(r.x, r.x + r.w), .y = @min(r.y, r.y + r.h), .w = @abs(r.w), .h = @abs(r.h) };
     }
 
-    /// A shape's box on screen, snapped to device pixels.
+    /// A shape's box on screen, snapped to device pixels, as placed in the
+    /// current box.
     fn box(p: *const Painter, s: *const document.Shape) ui.Rect {
+        return p.local(p.screenBox(s));
+    }
+
+    fn screenBox(p: *const Painter, s: *const document.Shape) ui.Rect {
         return p.snapRect(upright(p.view.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h })));
     }
 
@@ -138,8 +188,14 @@ const Painter = struct {
         const r = p.box(s);
         const fill = color(s.fill, s.opacity);
         const bw = p.strokeWidth(s, r);
-        if (fill.a == 0 and bw == 0) return;
         const radius = @min(s.corner_radius * p.view.zoom, @min(r.w, r.h) / 2);
+        p.shadow(s, r, radius);
+        if (s.image.len > 0 and p.image(s, r, radius)) {
+            // The stroke goes above the picture, in a layer of its own.
+            quad(p.layer(), r, transparent, color(s.stroke, s.opacity), bw, radius);
+            return;
+        }
+        if (fill.a == 0 and bw == 0) return;
         quad(p.layer(), r, fill, color(s.stroke, s.opacity), bw, radius);
     }
 
@@ -147,8 +203,106 @@ const Painter = struct {
         const r = p.box(s);
         const fill = color(s.fill, s.opacity);
         const bw = p.strokeWidth(s, r);
+        p.shadow(s, r, @min(r.w, r.h) / 2);
+        if (s.image.len > 0 and p.image(s, r, @min(r.w, r.h) / 2)) {
+            p.ellipse(r, transparent, color(s.stroke, s.opacity), bw);
+            return;
+        }
         if (fill.a == 0 and bw == 0) return;
         p.ellipse(r, fill, color(s.stroke, s.opacity), bw);
+    }
+
+    /// The shape's shadow under the box `r`, its corners `radius` round.
+    fn shadow(p: *Painter, s: *const document.Shape, r: ui.Rect, radius: f32) void {
+        const sc = color(s.shadow, s.opacity);
+        if (sc.a == 0) return;
+        const z = p.view.zoom;
+        add(p.layer(), .{
+            .rect = .{ r.x + s.shadow_x * z, r.y + s.shadow_y * z, r.w, r.h },
+            .color = rgba(sc),
+            .radius = -radius,
+            // NanoUI blurs by a standard deviation: half the blur's width.
+            .border_width = s.shadow_blur * z / 2,
+            .kind = shadow_kind,
+        });
+    }
+
+    /// The shape's fill, then its picture over it, cut to `radius`; false
+    /// when the picture can't be read, for the caller to draw the fill as
+    /// if it had none.
+    fn image(p: *Painter, s: *const document.Shape, r: ui.Rect, radius: f32) bool {
+        const screen: ui.Rect = .{ .x = r.x + p.origin.x, .y = r.y + p.origin.y, .w = r.w, .h = r.h };
+        if (intersect(screen, p.visible).w <= 0 or r.w < 1 or r.h < 1) return true;
+        const bytes = decodeDataUrl(p.c.alloc(), s.image) orelse return false;
+        const key = p.c.print("kann-was-image-{x}", .{std.hash.Wyhash.hash(0, s.image)});
+        const size = ui.imageSize(p.c, key, bytes) orelse return false;
+        const fill = color(s.fill, s.opacity);
+        if (fill.a > 0) quad(p.layer(), r, fill, transparent, 0, radius);
+        const ia = size.w / @max(size.h, 1);
+        const ba = r.w / @max(r.h, 1e-3);
+        var b = r;
+        var part: [4]f32 = .{ 0, 0, 1, 1 };
+        switch (s.image_fit) {
+            .stretch => {},
+            .cover => if (ia > ba) {
+                const f = ba / ia;
+                part = .{ (1 - f) / 2, 0, (1 + f) / 2, 1 };
+            } else {
+                const f = ia / ba;
+                part = .{ 0, (1 - f) / 2, 1, (1 + f) / 2 };
+            },
+            .contain => if (ia > ba) {
+                b.h = r.w / ia;
+                b.y += (r.h - b.h) / 2;
+            } else {
+                b.w = r.h * ia;
+                b.x += (r.w - b.w) / 2;
+            },
+        }
+        const holder = p.place(b.x + p.origin.x, b.y + p.origin.y);
+        defer holder.end();
+        return ui.image(p.c, .{
+            .key = key,
+            .bytes = bytes,
+            .box = .{ .w = b.w, .h = b.h },
+            .radius = if (s.image_fit == .contain) 0 else radius,
+            .opacity = std.math.clamp(s.opacity, 0, 1),
+            .part = part,
+        });
+    }
+
+    /// A vector drawn as an SVG document of only the part that shows, so
+    /// it stays sharp and small at any zoom. Its bounds map to its box on
+    /// device pixels, as a rectangle's do, so edges they share line up.
+    fn vectorShape(p: *Painter, s: *const document.Shape) void {
+        const fill = s.fill != null and s.fill.?.a > 0;
+        const stroke = s.stroke != null and s.stroke.?.a > 0 and s.stroke_width > 0;
+        const shadowed = s.shadow != null and s.shadow.?.a > 0;
+        if (!fill and !stroke or s.path.len == 0) return;
+
+        const z = p.view.zoom;
+        const sb = p.screenBox(s);
+        // Room for a centered stroke and the shadow, in points.
+        const half = if (stroke) s.stroke_width * z / 2 else 0;
+        const spread = if (shadowed) s.shadow_blur * z + half else 0;
+        const sx = s.shadow_x * z;
+        const sy = s.shadow_y * z;
+        const x0 = @min(-half, if (shadowed) sx - spread else 0) - 1;
+        const y0 = @min(-half, if (shadowed) sy - spread else 0) - 1;
+        const x1 = @max(sb.w + half, if (shadowed) sb.w + sx + spread else 0) + 1;
+        const y1 = @max(sb.h + half, if (shadowed) sb.h + sy + spread else 0) + 1;
+        const whole: ui.Rect = .{ .x = sb.x + x0, .y = sb.y + y0, .w = x1 - x0, .h = y1 - y0 };
+        const in_view = intersect(whole, p.visible);
+        if (in_view.w <= 0 or in_view.h <= 0) return;
+        const shown = p.snapRect(in_view);
+
+        var out: std.Io.Writer.Allocating = .init(p.c.alloc());
+        writeVectorSvg(&out.writer, s, .box(0, 0, sb.w, sb.h), z, .{ shown.x - sb.x, shown.y - sb.y, shown.w, shown.h }, fill, stroke, shadowed) catch return;
+        const svg_text = out.written();
+        const key = p.c.print("kann-was-vector-{x}", .{std.hash.Wyhash.hash(0, svg_text)});
+        const holder = p.place(shown.x, shown.y);
+        defer holder.end();
+        _ = ui.svg(p.c, .{ .key = key, .bytes = svg_text, .width = shown.w, .height = shown.h, .opacity = std.math.clamp(s.opacity, 0, 1) });
     }
 
     /// An ellipse filling `r`, its stroke inside it as a rectangle's is.
@@ -188,6 +342,11 @@ const Painter = struct {
             .size = size,
             .color = if (s.fill) |f| color(f, s.opacity) else th.text.alpha(th.text.a * s.opacity),
             .line_height = size * line_height,
+            .family = if (s.font_family.len > 0) s.font_family else null,
+            .css_weight = @intFromFloat(std.math.clamp(@round(s.font_weight), 1, 1000)),
+            .tracking = s.letter_spacing * p.view.zoom,
+            // As CSS does once letters are spaced.
+            .ligatures = s.letter_spacing == 0,
         };
         const anchor = switch (s.text_align) {
             .left => r.x,
@@ -205,7 +364,7 @@ const Painter = struct {
                 .center => anchor - w / 2,
                 .right => anchor - w,
             };
-            const holder = ui.div(p.c).absolute().offset(p.snap(x), p.snap(y));
+            const holder = p.place(p.snap(x), p.snap(y));
             defer holder.end();
             ui.text(p.c, line, style);
         }
@@ -222,7 +381,7 @@ const Painter = struct {
             switch (s.kind) {
                 .ellipse => p.ellipse(r, transparent, th.accent, w),
                 .rect => quad(cv, r, transparent, th.accent, w, @min(s.corner_radius * p.view.zoom, @min(r.w, r.h) / 2)),
-                .text => quad(cv, r, transparent, th.accent, w, 0),
+                .text, .vector => quad(cv, r, transparent, th.accent, w, 0),
             }
         };
         if (fb.marquee) |m| quad(cv, p.snapRect(upright(m)), th.accent.alpha(0.12), th.accent, hair, 0);
@@ -283,6 +442,93 @@ const Painter = struct {
         quad(cv, p.snapRect(r), col, transparent, 0, 0);
     }
 };
+
+/// The SVG document of vector `s` showing `view` (x, y, width, height):
+/// its shadow, then its fill and stroke, its path's unit box mapped by
+/// `xf` and its lengths scaled by `scale`.
+fn writeVectorSvg(w: *std.Io.Writer, s: *const document.Shape, xf: path.Affine, scale: f32, view: [4]f32, fill: bool, stroke: bool, shadowed: bool) !void {
+    try w.writeAll("<svg xmlns=\"http://www.w3.org/2000/svg\" preserveAspectRatio=\"none\" viewBox=\"");
+    for (view, 0..) |v, i| {
+        if (i > 0) try w.writeByte(' ');
+        try path.writeNumber(w, v, 3);
+    }
+    try w.writeAll("\">");
+    if (shadowed) {
+        // A blur, roughly: the shape grown by ever larger steps up to the
+        // blur's width, each faint, so the shadow fades out past its edge.
+        const sc = s.shadow.?;
+        const layers = 6;
+        const alpha = 0.6 * @as(f32, @floatFromInt(sc.a)) / 255 / layers;
+        try w.writeAll("<g transform=\"translate(");
+        try path.writeNumber(w, s.shadow_x * scale, 3);
+        try w.writeByte(' ');
+        try path.writeNumber(w, s.shadow_y * scale, 3);
+        try w.writeAll(")\" stroke-linejoin=\"round\">");
+        const base = if (stroke) s.stroke_width * scale else 0;
+        for (0..layers) |k| {
+            try w.writeAll("<g opacity=\"");
+            try path.writeNumber(w, alpha, 4);
+            try w.writeAll("\"><path d=\"");
+            try path.write(w, s.path, xf, 3);
+            try w.writeAll("\"");
+            try writeSvgPaint(w, "fill", if (fill) document.Color{ .r = sc.r, .g = sc.g, .b = sc.b } else null);
+            try writeSvgPaint(w, "stroke", .{ .r = sc.r, .g = sc.g, .b = sc.b });
+            try w.writeAll(" stroke-width=\"");
+            try path.writeNumber(w, base + 2 * s.shadow_blur * scale * @as(f32, @floatFromInt(k)) / layers, 3);
+            try w.writeAll("\"/></g>");
+        }
+        try w.writeAll("</g>");
+    }
+    try w.writeAll("<path d=\"");
+    try path.write(w, s.path, xf, 3);
+    try w.writeAll("\"");
+    try writeSvgPaint(w, "fill", if (fill) s.fill else null);
+    if (stroke) {
+        try writeSvgPaint(w, "stroke", s.stroke);
+        try w.writeAll(" stroke-width=\"");
+        try path.writeNumber(w, s.stroke_width * scale, 3);
+        try w.writeAll("\"");
+        if (s.stroke_dash > 0 and s.stroke_gap > 0) {
+            try w.writeAll(" stroke-dasharray=\"");
+            try path.writeNumber(w, s.stroke_dash * scale, 3);
+            try w.writeByte(' ');
+            try path.writeNumber(w, s.stroke_gap * scale, 3);
+            try w.writeAll("\"");
+        }
+    }
+    try w.writeAll("/></svg>");
+}
+
+fn writeSvgPaint(w: *std.Io.Writer, comptime name: []const u8, c: ?document.Color) !void {
+    const v = c orelse return w.writeAll(" " ++ name ++ "=\"none\"");
+    try w.print(" " ++ name ++ "=\"#{x:0>2}{x:0>2}{x:0>2}\"", .{ v.r, v.g, v.b });
+    if (v.a < 255) {
+        try w.writeAll(" " ++ name ++ "-opacity=\"");
+        try path.writeNumber(w, @as(f32, @floatFromInt(v.a)) / 255, 4);
+        try w.writeAll("\"");
+    }
+}
+
+/// The bytes of a base64 `data:` URL, or null when it isn't one.
+fn decodeDataUrl(a: std.mem.Allocator, url: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, url, "data:")) return null;
+    const comma = std.mem.findScalar(u8, url, ',') orelse return null;
+    if (!std.mem.endsWith(u8, url[0..comma], ";base64")) return null;
+    const data = url[comma + 1 ..];
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(data) catch return null;
+    const out = a.alloc(u8, n) catch return null;
+    dec.decode(out, data) catch return null;
+    return out;
+}
+
+fn intersect(a: ui.Rect, b: ui.Rect) ui.Rect {
+    const x0 = @max(a.x, b.x);
+    const y0 = @max(a.y, b.y);
+    const x1 = @min(a.x + a.w, b.x + b.w);
+    const y1 = @min(a.y + a.h, b.y + b.h);
+    return .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) };
+}
 
 /// `count + 1` points round an ellipse into `pts`, the last the first again.
 fn outline(pts: []ui.Point, center: ui.Point, rx: f32, ry: f32) void {

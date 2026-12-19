@@ -10,20 +10,30 @@
 //! - Text hangs from the top of its bounds (dominant-baseline
 //!   text-before-edge), is anchored at the left, center or right of `w`,
 //!   keeps repeated spaces, and starts a new line at 1.2 × font size for
-//!   every '\n'.
+//!   every '\n'. Its font family comes first in `font-family`, ahead of
+//!   the editor's fallbacks.
+//! - Vectors become `path`s at absolute coordinates, images `image`s
+//!   embedding their `data:` URL, cut to rounded corners by a `clipPath`.
+//! - Frames that clip wrap their descendants in a group with a
+//!   `clipPath`, shadows are `feDropShadow` filters.
 
 const std = @import("std");
 const document = @import("document.zig");
+const path = @import("path.zig");
 const Document = document.Document;
 const Shape = document.Shape;
 const Color = document.Color;
+const Clip = Document.Clip;
 const Writer = std.Io.Writer;
+const Allocator = std.mem.Allocator;
 
 pub const font_family = "Inter, Helvetica, Arial, sans-serif";
 pub const line_height = 1.2;
 
 /// Writes `doc` as a standalone SVG document.
-pub fn write(w: *Writer, doc: *const Document) Writer.Error!void {
+pub fn write(gpa: Allocator, w: *Writer, doc: *const Document) (Writer.Error || Allocator.Error)!void {
+    const clips = try doc.clips(gpa);
+    defer gpa.free(clips);
     try w.writeAll("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"");
     try writeNum(w, doc.width);
     try w.writeAll("\" height=\"");
@@ -38,9 +48,24 @@ pub fn write(w: *Writer, doc: *const Document) Writer.Error!void {
         try writePaint(w, "fill", bg);
         try w.writeAll("/>\n");
     }
-    for (doc.shapes.items) |s| {
-        if (s.visible) try writeShape(w, s);
+    var defs: usize = 0;
+    // The clip of the open group, if one is open.
+    var open: ?Clip = null;
+    for (doc.shapes.items, clips) |s, clip| {
+        if (!s.visible) continue;
+        if (!std.meta.eql(open, clip)) {
+            if (open != null) try w.writeAll("</g>\n");
+            open = clip;
+            if (clip) |c| {
+                defs += 1;
+                try w.print("<clipPath id=\"clip-{d}\">", .{defs});
+                try writeRect(w, c.x, c.y, c.w, c.h, c.radius);
+                try w.print("/></clipPath>\n<g clip-path=\"url(#clip-{d})\">\n", .{defs});
+            }
+        }
+        try writeShape(w, s, &defs);
     }
+    if (open != null) try w.writeAll("</g>\n");
     try w.writeAll("</svg>\n");
 }
 
@@ -48,27 +73,79 @@ pub fn write(w: *Writer, doc: *const Document) Writer.Error!void {
 pub fn allocPrint(gpa: std.mem.Allocator, doc: *const Document) std.mem.Allocator.Error![]u8 {
     var out: Writer.Allocating = .init(gpa);
     defer out.deinit();
-    write(&out.writer, doc) catch return error.OutOfMemory;
+    write(gpa, &out.writer, doc) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-fn writeShape(w: *Writer, s: Shape) Writer.Error!void {
+fn writeRect(w: *Writer, x: f32, y: f32, width: f32, height: f32, radius: f32) Writer.Error!void {
+    try w.writeAll("<rect");
+    try writeAttr(w, "x", x);
+    try writeAttr(w, "y", y);
+    try writeAttr(w, "width", width);
+    try writeAttr(w, "height", height);
+    const r = std.math.clamp(radius, 0, @min(width, height) / 2);
+    if (r > 0) try writeAttr(w, "rx", r);
+}
+
+/// The element of a rect, ellipse or vector, before its style.
+fn writeOutline(w: *Writer, s: Shape) Writer.Error!void {
     switch (s.kind) {
-        .rect => {
-            try w.writeAll("<rect");
-            try writeAttr(w, "x", s.x);
-            try writeAttr(w, "y", s.y);
-            try writeAttr(w, "width", s.w);
-            try writeAttr(w, "height", s.h);
-            const r = std.math.clamp(s.corner_radius, 0, @min(s.w, s.h) / 2);
-            if (r > 0) try writeAttr(w, "rx", r);
-        },
+        .rect => try writeRect(w, s.x, s.y, s.w, s.h, s.corner_radius),
         .ellipse => {
             try w.writeAll("<ellipse");
             try writeAttr(w, "cx", s.x + s.w / 2);
             try writeAttr(w, "cy", s.y + s.h / 2);
             try writeAttr(w, "rx", s.w / 2);
             try writeAttr(w, "ry", s.h / 2);
+        },
+        .vector => {
+            try w.writeAll("<path d=\"");
+            // Loading checks the path; one that fails draws nothing.
+            path.write(w, s.path, .box(s.x, s.y, s.w, s.h), 3) catch |e| switch (e) {
+                error.InvalidPath => {},
+                else => |we| return we,
+            };
+            try w.writeAll("\"");
+            if (s.stroke_dash > 0 and s.stroke_gap > 0 and s.stroke != null and s.stroke_width > 0) {
+                try w.writeAll(" stroke-dasharray=\"");
+                try writeNum(w, s.stroke_dash);
+                try w.writeAll(" ");
+                try writeNum(w, s.stroke_gap);
+                try w.writeAll("\"");
+            }
+        },
+        .text => unreachable,
+    }
+}
+
+fn writeShape(w: *Writer, s: Shape, defs: *usize) Writer.Error!void {
+    switch (s.kind) {
+        .rect, .ellipse, .vector => {
+            const shadow = s.shadow != null and s.shadow.?.a > 0;
+            if (shadow) {
+                defs.* += 1;
+                try writeShadow(w, s, defs.*);
+            }
+            try writeOutline(w, s);
+            if (shadow) try w.print(" filter=\"url(#shadow-{d})\"", .{defs.*});
+            if (s.image.len == 0) {
+                try writeStyle(w, s);
+                return w.writeAll("/>\n");
+            }
+            // Fill, picture, then the stroke above them both.
+            var fill_only = s;
+            fill_only.stroke = null;
+            try writeStyle(w, fill_only);
+            try w.writeAll("/>\n");
+            try writeImage(w, s, defs);
+            if (s.stroke != null and s.stroke_width > 0) {
+                var line = s;
+                line.fill = null;
+                try writeOutline(w, line);
+                try writeStyle(w, line);
+                try w.writeAll("/>\n");
+            }
+            return;
         },
         .text => {
             const anchor_x, const anchor = switch (s.text_align) {
@@ -80,12 +157,18 @@ fn writeShape(w: *Writer, s: Shape) Writer.Error!void {
             try writeAttr(w, "x", anchor_x);
             try writeAttr(w, "y", s.y);
             try writeAttr(w, "font-size", s.font_size);
-            try w.print(" font-family=\"{s}\" text-anchor=\"{s}\" dominant-baseline=\"text-before-edge\"", .{ font_family, anchor });
+            try w.writeAll(" font-family=\"");
+            if (s.font_family.len > 0) {
+                try writeEscaped(w, s.font_family);
+                try w.writeAll(", ");
+            }
+            try w.print("{s}\"", .{font_family});
+            if (s.font_weight != 400) try writeAttr(w, "font-weight", s.font_weight);
+            if (s.letter_spacing != 0) try writeAttr(w, "letter-spacing", s.letter_spacing);
+            try w.print(" text-anchor=\"{s}\" dominant-baseline=\"text-before-edge\"", .{anchor});
         },
     }
     try writeStyle(w, s);
-    if (s.kind != .text) return w.writeAll("/>\n");
-
     try w.writeAll(">");
     if (std.mem.findScalar(u8, s.text, '\n') == null) {
         try writeEscaped(w, s.text);
@@ -108,6 +191,54 @@ fn writeShape(w: *Writer, s: Shape) Writer.Error!void {
         }
     }
     try w.writeAll("</text>\n");
+}
+
+/// A filter casting the shape's shadow, sized to hold all of it.
+fn writeShadow(w: *Writer, s: Shape, id: usize) Writer.Error!void {
+    const c = s.shadow.?;
+    const pad = 2 * s.shadow_blur + s.stroke_width;
+    try w.print("<filter id=\"shadow-{d}\" filterUnits=\"userSpaceOnUse\"", .{id});
+    try writeAttr(w, "x", s.x + @min(0, s.shadow_x) - pad);
+    try writeAttr(w, "y", s.y + @min(0, s.shadow_y) - pad);
+    try writeAttr(w, "width", s.w + @abs(s.shadow_x) + 2 * pad);
+    try writeAttr(w, "height", s.h + @abs(s.shadow_y) + 2 * pad);
+    try w.writeAll("><feDropShadow");
+    try writeAttr(w, "dx", s.shadow_x);
+    try writeAttr(w, "dy", s.shadow_y);
+    // A blur's width is twice the Gaussian's standard deviation, as in CSS.
+    try writeAttr(w, "stdDeviation", s.shadow_blur / 2);
+    try w.print(" flood-color=\"#{x:0>2}{x:0>2}{x:0>2}\"", .{ c.r, c.g, c.b });
+    if (c.a < 255) try writeAttr(w, "flood-opacity", @as(f32, @floatFromInt(c.a)) / 255);
+    try w.writeAll("/></filter>\n");
+}
+
+/// The shape's picture over its bounds, cut to its corners or ellipse.
+fn writeImage(w: *Writer, s: Shape, defs: *usize) Writer.Error!void {
+    const round = s.kind == .ellipse or s.corner_radius > 0;
+    if (round) {
+        defs.* += 1;
+        try w.print("<clipPath id=\"image-{d}\">", .{defs.*});
+        var outline = s;
+        outline.image = "";
+        try writeOutline(w, outline);
+        try w.writeAll("/></clipPath>\n");
+    }
+    try w.writeAll("<image");
+    try writeAttr(w, "x", s.x);
+    try writeAttr(w, "y", s.y);
+    try writeAttr(w, "width", s.w);
+    try writeAttr(w, "height", s.h);
+    try w.print(" preserveAspectRatio=\"{s}\"", .{switch (s.image_fit) {
+        .cover => "xMidYMid slice",
+        .contain => "xMidYMid meet",
+        .stretch => "none",
+    }});
+    if (round) try w.print(" clip-path=\"url(#image-{d})\"", .{defs.*});
+    const opacity = std.math.clamp(s.opacity, 0, 1);
+    if (opacity < 1) try writeAttr(w, "opacity", opacity);
+    try w.writeAll(" href=\"");
+    try writeEscaped(w, s.image);
+    try w.writeAll("\"/>\n");
 }
 
 fn writeStyle(w: *Writer, s: Shape) Writer.Error!void {
@@ -362,6 +493,48 @@ test "a design file exports nested layers at absolute positions and skips only h
         \\<rect x="170" y="200" width="100" height="40" rx="8" fill="#1f1b16" opacity="0.5"/>
         \\<text xml:space="preserve" x="220" y="210" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="#ffffff"><tspan x="220" dy="0">Say &quot;hi&quot;</tspan><tspan x="220" dy="19.2">
     ++ "\tbye</tspan></text>\n</svg>\n", svg);
+}
+
+test "clipping frames, vectors, shadows, pictures and fonts export as SVG draws them" {
+    const storage = @import("storage.zig");
+    var o = try storage.open(testing.allocator,
+        \\kannwas 2
+        \\
+        \\images = tokens {dot: "data:image/png;base64,iVBORw0KGgo="}
+        \\
+        \\artboard {width: 400, height: 300, background: none}
+        \\
+        \\card = frame {
+        \\  left: 10, top: 20, width: 100, height: 50, corner-radius: 6, clip: true
+        \\  tick = vector {
+        \\    left: 80, top: 30, width: 40, height: 40, path: "M0 0L1 0.5L0 1Z",
+        \\    fill: #112233, shadow: #00000040, shadow-y: 2, shadow-blur: 8
+        \\  }
+        \\  photo = ellipse {width: 20, height: 20, image: images.dot, image-fit: .contain, stroke: #FFFFFF, stroke-width: 1}
+        \\  title = text {left: 30, width: 60, height: 20, contents: "Hi", font-family: "Roboto", font-weight: 600, letter-spacing: -0.5, fill: #000000}
+        \\}
+        \\
+        \\tear = vector {left: 0, top: 100, width: 300, height: 1, path: "M0 0.5L1 0.5", stroke: #B3B3B3, stroke-width: 1, stroke-dash: 6, stroke-gap: 5}
+        \\
+    , null);
+    defer o.deinit();
+    const svg = try render(&o.doc);
+    defer testing.allocator.free(svg);
+    try testing.expectEqualStrings(
+        \\<rect x="10" y="20" width="100" height="50" rx="6" fill="none"/>
+        \\<clipPath id="clip-1"><rect x="10" y="20" width="100" height="50" rx="6"/></clipPath>
+        \\<g clip-path="url(#clip-1)">
+        \\<filter id="shadow-2" filterUnits="userSpaceOnUse" x="74" y="34" width="72" height="74"><feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.251"/></filter>
+        \\<path d="M90 50L130 70L90 90Z" filter="url(#shadow-2)" fill="#112233"/>
+        \\<ellipse cx="20" cy="30" rx="10" ry="10" fill="none"/>
+        \\<clipPath id="image-3"><ellipse cx="20" cy="30" rx="10" ry="10"/></clipPath>
+        \\<image x="10" y="20" width="20" height="20" preserveAspectRatio="xMidYMid meet" clip-path="url(#image-3)" href="data:image/png;base64,iVBORw0KGgo="/>
+        \\<ellipse cx="20" cy="30" rx="10" ry="10" fill="none" stroke="#ffffff" stroke-width="1"/>
+        \\<text xml:space="preserve" x="40" y="20" font-size="16" font-family="Roboto, Inter, Helvetica, Arial, sans-serif" font-weight="600" letter-spacing="-0.5" text-anchor="start" dominant-baseline="text-before-edge" fill="#000000">Hi</text>
+        \\</g>
+        \\<path d="M0 100.5L300 100.5" stroke-dasharray="6 5" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+        \\
+    , body(svg));
 }
 
 test "example document exports one element per visible shape" {

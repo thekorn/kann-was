@@ -436,7 +436,10 @@ pub const Editor = struct {
 
     pub fn exportSvg(e: *Editor, w: *std.Io.Writer) std.Io.Writer.Error!void {
         e.settle();
-        try svg.write(w, &e.doc);
+        svg.write(e.gpa, w, &e.doc) catch |err| switch (err) {
+            error.OutOfMemory => return error.WriteFailed,
+            else => |we| return we,
+        };
     }
 
     // ---- state ---------------------------------------------------------------

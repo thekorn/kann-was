@@ -478,6 +478,7 @@ fn kindName(k: Kind) []const u8 {
         .rect => "frame",
         .ellipse => "ellipse",
         .text => "text",
+        .vector => "vector",
     };
 }
 
