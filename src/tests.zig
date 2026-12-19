@@ -23,6 +23,7 @@ test {
     _ = @import("mcp_socket.zig");
     _ = @import("mcp_desktop.zig");
     _ = @import("fig.zig");
+    _ = @import("git.zig");
 }
 
 const gpa = std.testing.allocator;
