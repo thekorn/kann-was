@@ -810,3 +810,86 @@ test "hovering a shape with another selected shows the distance, and only until 
     try std.testing.expectApproxEqAbs(x + 50 / state.cv.zoom, state.doc.find(button).?.x, 0.01);
     try std.testing.expect(!t.hasText("136"));
 }
+
+/// Runs git in `root` and returns its output (owned), failing unless it
+/// exits with 0.
+fn gitOut(root: []const u8, args: []const []const u8) ![]u8 {
+    var argv: [12][]const u8 = undefined;
+    argv[0..3].* = .{ "git", "-C", root };
+    @memcpy(argv[3..][0..args.len], args);
+    const r = try std.process.run(gpa, std.testing.io, .{ .argv = argv[0 .. 3 + args.len] });
+    defer gpa.free(r.stderr);
+    errdefer gpa.free(r.stdout);
+    if (r.term != .exited or r.term.exited != 0) return error.GitFailed;
+    return r.stdout;
+}
+
+test "saved edits accumulate in Changes until the user commits only the design" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var buf: [512]u8 = undefined;
+    const design = try std.mem.print(&buf, "{s}/poster.kannwas", .{root});
+
+    var state = try App.init(gpa, io);
+    defer state.deinit();
+    state.saveTo(design);
+    if (state.changes.status.?.state == .no_git) return error.SkipZigTest;
+
+    // A repository with another file staged, which must stay staged and
+    // out of the design's commit.
+    for ([_][]const []const u8{
+        &.{ "init", "-q" },
+        &.{ "config", "user.name", "Test" },
+        &.{ "config", "user.email", "test@example.com" },
+        &.{ "config", "commit.gpgsign", "false" },
+    }) |args| gpa.free(try gitOut(root, args));
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "draft\n" });
+    gpa.free(try gitOut(root, &.{ "add", "notes.txt" }));
+
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    _ = t.shortcut(.{ .key = 'g', .shift = true });
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Saved, not committed"));
+    try std.testing.expect(t.containsText("Never committed"));
+
+    // Unsaved edits are told apart and keep Commit from taking anything.
+    _ = try state.doc.addShape(.rect, 10, 20, 30, 40);
+    t.typeText("First poster");
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Unsaved edits"));
+    try std.testing.expect(t.hasText("Save first to commit."));
+    state.commitDesign();
+    try std.testing.expectError(error.GitFailed, gitOut(root, &.{ "rev-parse", "-q", "--verify", "HEAD" }));
+
+    // Saves accumulate, also across reopening, until the commit.
+    state.saveTo(design);
+    _ = try state.doc.addShape(.ellipse, 50, 60, 70, 80);
+    state.saveTo(design);
+    state.openPath(design);
+    t.settle(0.1);
+    try std.testing.expect(!t.hasText("Unsaved edits"));
+    try std.testing.expect(state.changes.pending());
+    state.commitDesign();
+    try std.testing.expect(std.mem.startsWith(u8, state.status_buf[0..state.status_len], "Committed poster.kannwas as "));
+    try std.testing.expect(!state.changes.pending());
+    try std.testing.expectEqualStrings("", state.changes.message.text());
+
+    const committed = try gitOut(root, &.{ "show", "--name-only", "--format=%s", "HEAD" });
+    defer gpa.free(committed);
+    try std.testing.expectEqualStrings("First poster\n\nposter.kannwas\n", committed);
+    const staged = try gitOut(root, &.{ "diff", "--cached", "--name-only" });
+    defer gpa.free(staged);
+    try std.testing.expectEqualStrings("notes.txt\n", staged);
+
+    // The next saved edit is pending again, against the commit.
+    try state.doc.moveBy(state.doc.shapes.items[0].id, 5, 0);
+    state.saveTo(design);
+    t.settle(0.1);
+    try std.testing.expectEqual(.changed, state.changes.status.?.state);
+    try std.testing.expect(t.containsText("lines since the last commit"));
+}

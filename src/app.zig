@@ -12,13 +12,16 @@ const svg = @import("svg.zig");
 const render = @import("render.zig");
 const panels_mod = @import("panels.zig");
 const fig_import = @import("fig_import.zig");
+const git = @import("git.zig");
+const changes_mod = @import("changes.zig");
 
 const Document = document.Document;
 const Id = document.Id;
 const Vec2 = canvas.Vec2;
 
-/// A file action that opens a system dialog, so it runs between frames.
-pub const Action = enum { new, open, save, save_as, export_svg };
+/// A file action that opens a system dialog or runs git, so it runs
+/// between frames.
+pub const Action = enum { new, open, save, save_as, export_svg, commit, start_tracking };
 
 pub const App = struct {
     gpa: std.mem.Allocator,
@@ -32,6 +35,9 @@ pub const App = struct {
     panels: panels_mod.Panels = .{},
     layers_open: bool = false,
     inspector_open: bool = false,
+    /// The saved design's changes since its last git commit.
+    changes: changes_mod.Changes = .{},
+    changes_open: bool = false,
     /// Where the document was opened from or last saved to (owned).
     path: ?[]u8 = null,
     /// `doc.revision` when it was last opened or saved.
@@ -75,6 +81,7 @@ pub const App = struct {
         s.source.destroy();
         s.panels.deinit();
         s.text_buf.deinit();
+        s.changes.deinit(s.gpa);
         if (s.path) |p| s.gpa.free(p);
         if (s.import_name) |n| s.gpa.free(n);
         for (s.folders.items) |f| s.gpa.free(f);
@@ -150,6 +157,17 @@ pub const App = struct {
             s.panels.inspector(c, &s.doc);
             panel.end();
         }
+        if (s.changes_open) {
+            const top = theme.toolbar_height + 2 * theme.margin;
+            const panel = island(c, "changes-panel", c.size.w - theme.margin - changes_mod.width, top).column().w(changes_mod.width).p(14).gap(10).layer(45);
+            const req = s.changes.panel(c, s.dirty());
+            panel.end();
+            if (req) |r| s.request(switch (r) {
+                .save => .save,
+                .commit => .commit,
+                .start_tracking => .start_tracking,
+            });
+        }
     }
 
     fn updateTitle(s: *App) void {
@@ -184,7 +202,8 @@ pub const App = struct {
         name.end();
         tab.end();
 
-        const actions = bar(c, "actions", c.size.w - theme.margin - 228, theme.margin).w(228).layer(40);
+        const actions = bar(c, "actions", c.size.w - theme.margin - 264, theme.margin).w(264).layer(40);
+        s.changesButton(c);
         if (textButton(c, "Save", false)) s.request(.save);
         if (textButton(c, "Export SVG", true)) s.request(.export_svg);
         ui.spacer(c);
@@ -221,6 +240,34 @@ pub const App = struct {
         s.layers_open = !s.layers_open;
         if (s.layers_open and c.size.w < 900 and s.inspector_open) s.toggleInspector(c);
         if (!s.layers_open) s.panels.closeLayers(c);
+    }
+
+    /// Opens Changes with a dot while saved changes wait for a commit.
+    fn changesButton(s: *App, c: *ui.Context) void {
+        const pending = s.changes.pending();
+        const tip = if (s.changes.status) |st| switch (st.state) {
+            .changed => c.print("Changes (Shift+G): +{d} −{d} lines saved since the last commit", .{ st.added, st.removed }),
+            .untracked => c.print("Changes (Shift+G): saved, never committed", .{}),
+            else => "Changes (Shift+G)",
+        } else "Changes (Shift+G)";
+        const b = ui.div(c).size(32, 32);
+        if (iconButton(c, "changes", icons.branch, tip, if (s.changes_open) .active else .normal)) s.toggleChanges();
+        if (pending) ui.div(c).absolute().offset(21, 5).size(8, 8).rounded(4).bg(theme.accent).border(theme.panel_bg).borderW(1.5).end();
+        b.end();
+    }
+
+    fn toggleChanges(s: *App) void {
+        s.commitEdit();
+        s.changes_open = !s.changes_open;
+        if (s.changes_open) {
+            s.refreshChanges();
+            s.changes.message.focus();
+        }
+    }
+
+    /// Reads the saved design's git status again.
+    pub fn refreshChanges(s: *App) void {
+        s.changes.refresh(s.io, s.gpa, s.path);
     }
 
     fn toggleInspector(s: *App, c: *ui.Context) void {
@@ -460,6 +507,7 @@ pub const App = struct {
         if (c.shortcut(.{ .key = 'd', .cmd = true })) s.doc.duplicateSelection() catch {};
         if (plainKey(c, 's', true)) s.toggleLayers(c);
         if (plainKey(c, 'e', true)) s.toggleInspector(c);
+        if (plainKey(c, 'g', true)) s.toggleChanges();
         if (plainKey(c, 'v', false)) s.chooseTool(.select);
         if (plainKey(c, 'r', false)) s.chooseTool(.rect);
         if (plainKey(c, 'o', false) or plainKey(c, 'e', false)) s.chooseTool(.ellipse);
@@ -470,6 +518,8 @@ pub const App = struct {
             if (s.pressing) {
                 s.pressing = false;
                 s.cv.cancel(&s.doc);
+            } else if (s.changes_open) {
+                s.changes_open = false;
             } else {
                 s.doc.clearSelection();
                 s.chooseTool(.select);
@@ -568,7 +618,42 @@ pub const App = struct {
                 defer s.gpa.free(path);
                 s.exportSvg(path);
             },
+            .commit => s.commitDesign(),
+            .start_tracking => {
+                const path = s.path orelse return;
+                const folder = std.Io.Dir.path.dirname(path) orelse ".";
+                var detail_buf: [400]u8 = undefined;
+                const r = nanoui.dialog.message(.{
+                    .title = "Start tracking this folder with git?",
+                    .detail = std.mem.print(&detail_buf, "kann-was creates a git repository in {s}. Nothing is added or committed until you commit.", .{folder}) catch "kann-was creates a git repository in the design's folder.",
+                    .buttons = &.{ "Cancel", "Start Tracking" },
+                });
+                if (r.button != 1) return;
+                var diag: git.Diagnostics = .{};
+                git.startTracking(s.io, s.gpa, path, &diag) catch |e| {
+                    s.refreshChanges();
+                    return s.changes.fail("Couldn't start tracking", e, &diag);
+                };
+                s.refreshChanges();
+                s.setStatus("Tracking {s} with git", .{std.Io.Dir.path.basename(folder)});
+            },
         }
+    }
+
+    /// Commits the saved design, and only it, with the panel's message.
+    /// Unsaved edits stay out of it: the panel asks to save first.
+    pub fn commitDesign(s: *App) void {
+        const path = s.path orelse return;
+        if (s.dirty()) return s.changes.note(true, "Save first: a commit takes the saved design.", .{});
+        var diag: git.Diagnostics = .{};
+        const done = git.commit(s.io, s.gpa, path, s.changes.messageText(), &diag) catch |e| {
+            s.refreshChanges();
+            return s.changes.fail("Couldn't commit", e, &diag);
+        };
+        s.changes.message.clear();
+        s.refreshChanges();
+        s.changes.note(false, "Committed {s}", .{done.short()});
+        s.setStatus("Committed {s} as {s}", .{ std.Io.Dir.path.basename(path), done.short() });
     }
 
     fn confirmDiscard(s: *App) bool {
@@ -596,6 +681,7 @@ pub const App = struct {
         if (s.import_name) |n| s.gpa.free(n);
         s.import_name = null;
         s.fitted = true;
+        s.refreshChanges();
     }
 
     fn setPath(s: *App, path: ?[]const u8) void {
@@ -672,6 +758,7 @@ pub const App = struct {
         s.saved_revision = s.doc.revision;
         if (s.path == null or !std.mem.eql(u8, s.path.?, path)) s.setPath(path);
         s.authorize(path);
+        s.refreshChanges();
     }
 
     pub fn exportSvg(s: *App, path: []const u8) void {
@@ -800,6 +887,7 @@ const icons = struct {
     const redo = head ++ "<path d='M15 14l5-5-5-5'/><path d='M20 9H9.5a5.5 5.5 0 0 0 0 11H13'/></svg>";
     const plus = head ++ "<path d='M12 5v14M5 12h14'/></svg>";
     const minus = head ++ "<path d='M5 12h14'/></svg>";
+    const branch = head ++ "<circle cx='6' cy='5' r='2'/><circle cx='6' cy='19' r='2'/><circle cx='18' cy='7' r='2'/><path d='M6 7v10M18 9a7 7 0 0 1-7 7H6.5'/></svg>";
 };
 
 fn writeSvg(io: std.Io, gpa: std.mem.Allocator, doc: *const Document, path: []const u8) !void {
