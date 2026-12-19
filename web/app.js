@@ -1,9 +1,10 @@
-// The web editor's shell: toolbar, layers, inspector, status bar, text
-// editing in place and file actions. The document and canvas logic run in
-// WebAssembly (bridge.js) and the canvas is drawn with WebGL (renderer.js).
-// Every change goes through the editor, which reports it with onChange; one
-// animation frame then redraws the canvas and updates the panels from
-// editor.state().
+// The web editor's shell, laid out as the desktop editor (src/app.zig): a
+// full-window canvas with floating bars, a tool strip, the layers panel, the
+// inspector that slides in from the right, a bar under the selection, and
+// text editing in place. The document and canvas logic run in WebAssembly
+// (bridge.js) and the canvas is drawn with WebGL (renderer.js). Every change
+// goes through the editor, which reports it with onChange; one animation
+// frame then redraws the canvas and updates the panels from editor.state().
 import { loadEditor } from "./bridge.js";
 import { createRenderer } from "./renderer.js";
 
@@ -13,14 +14,22 @@ const canvasEl = $("#canvas");
 const textEdit = $("#text-edit");
 const layersEl = $("#layers");
 const inspectorEl = $("#inspector");
+const searchEl = $("#layer-search");
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+
+// The desktop's measures (src/theme.zig) that layout depends on.
+const margin = 10;
+const toolbarHeight = 44;
+const layersWidth = 252;
+const inspectorWidth = 300;
 
 const fillPresets = ["#1F1B16", "#FFFFFF", "#D9D4CC", "#FF6B4A", "#F5B83D", "#3FB27F", "#3B82F6", "#8B5CF6"];
 
 const kindIcons = {
-  rect: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/></svg>',
-  ellipse: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>',
-  text: '<svg viewBox="0 0 24 24"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg>',
+  rect: '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>',
+  ellipse: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/></svg>',
+  // A line-drawn "Aa", as the desktop's textformat icon.
+  text: '<svg viewBox="0 0 24 24"><path d="M2 19L8 5l6 14M4.4 14h7.2"/><circle cx="18.6" cy="16.3" r="2.6"/><path d="M21.2 13v6"/></svg>',
 };
 const lockIcon = (locked) => locked
   ? '<svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
@@ -28,9 +37,25 @@ const lockIcon = (locked) => locked
 const eyeIcon = (visible) => visible
   ? '<svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>'
   : '<svg viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3 3.9M6.6 6.6A17 17 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>';
+const plusIcon = '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>';
+const minusIcon = '<svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>';
 
-// canvas.Cursor tag names as CSS cursors; CSS names pass through.
+// The arrange row of the layers panel and the selection bar, as panels.zig's
+// arrangeBar.
+const arrangeButtons = [
+  ["front", "Bring to front", '<path d="M12 19V5M5 12l7-7 7 7"/>'],
+  ["forward", "Bring forward", '<path d="M6 15l6-6 6 6"/>'],
+  ["backward", "Send backward", '<path d="M6 9l6 6 6-6"/>'],
+  ["back", "Send to back", '<path d="M12 5v14M19 12l-7 7-7-7"/>'],
+  null,
+  ["duplicate", "Duplicate (⌘D)", '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>'],
+  ["delete", "Delete (⌫)", '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>'],
+];
+
+// canvas.Cursor tag names as CSS cursors; CSS names pass through. Moving
+// shows an open hand, as on the desktop.
 const cursors = {
+  move: "grab",
   resize_nwse: "nwse-resize",
   resize_nesw: "nesw-resize",
   resize_ns: "ns-resize",
@@ -41,17 +66,20 @@ let editor;
 let renderer;
 let state;
 let fileName = "Untitled.kannwas";
-let fitted = false;
 let frameQueued = false;
 let statusText = "";
+let layersOpen = false;
+let inspectorOpen = false;
+// Keep the artboard fitted between the panels until the user pans or zooms.
+let fitted = true;
+let fittedFor = "";
+// The Pan tool: left drags pan until another tool is chosen.
+let panTool = false;
+let pressing = false;
 
 function setStatus(text) {
   statusText = text;
-  $("#status").textContent = text;
-}
-
-function viewSize() {
-  return [stage.clientWidth, stage.clientHeight];
+  schedule();
 }
 
 function schedule() {
@@ -60,59 +88,199 @@ function schedule() {
   requestAnimationFrame(frame);
 }
 
+// Below this width, as on a phone, the panels float over the canvas instead
+// of narrowing it. The desktop window never gets this narrow.
+const overlayWidth = 600;
+
+// The canvas area between the open panels, in window pixels.
+function workspace() {
+  const overlay = window.innerWidth < overlayWidth;
+  const left = layersOpen && !overlay ? layersWidth + margin : 0;
+  const right = window.innerWidth - (inspectorOpen && !overlay ? inspectorWidth : 0);
+  return { x: left, w: Math.max(0, right - left), h: window.innerHeight };
+}
+
+// The view size centered on the workspace, for the bridge's zoom calls,
+// which zoom about the center of the view they are given.
+function zoomView() {
+  const ws = workspace();
+  return [2 * ws.x + ws.w, ws.h];
+}
+
+// Fits the artboard in the workspace, clear of the tool strip, artboard label
+// and bottom bar, as the desktop does.
+function fitArtboard() {
+  const ws = workspace();
+  const area = { x: ws.x + 20, y: 40, w: ws.w - 40, h: ws.h - 80 };
+  if (area.w <= 0 || area.h <= 0) return;
+  editor.zoomToFit(area.w, area.h);
+  // A wheel without modifiers only pans: it moves the fit into the area.
+  editor.wheel(0, 0, -area.x, -area.y, {});
+}
+
 function frame() {
   frameQueued = false;
-  const [w, h] = viewSize();
-  if (!fitted && w > 0 && h > 0) {
-    fitted = true;
-    editor.zoomToFit(w, h); // fires onChange, which queues the next frame
+  if (fitted) {
+    const key = `${window.innerWidth}x${window.innerHeight}:${layersOpen}:${inspectorOpen}:${editor.state().doc.width}x${editor.state().doc.height}`;
+    if (key !== fittedFor) {
+      fittedFor = key;
+      fitArtboard(); // fires onChange, which queues the next frame
+    }
   }
   state = editor.state();
   renderer.render(state);
-  canvasEl.style.cursor = cursors[state.feedback.cursor] ?? state.feedback.cursor ?? "default";
-  updateToolbar();
+  canvasEl.style.cursor = panTool && !pressing ? "grab" : cursors[state.feedback.cursor] ?? state.feedback.cursor ?? "default";
+  updateBars();
   updateLayers();
   updateInspector();
+  updateSelectionBar();
+  updateGuides();
   updateTextEdit();
-  updateStatus();
 }
 
-// ---- toolbar ---------------------------------------------------------------
+function unfit() {
+  fitted = false;
+  fittedFor = "";
+}
 
-function updateToolbar() {
-  for (const b of document.querySelectorAll("[data-tool]")) b.classList.toggle("on", b.dataset.tool === state.tool);
+function refit() {
+  fitted = true;
+  fittedFor = "";
+  schedule();
+}
+
+// ---- bars ------------------------------------------------------------------
+
+function updateBars() {
+  for (const b of document.querySelectorAll("[data-tool]")) b.classList.toggle("on", !panTool && b.dataset.tool === state.tool);
+  $('[data-cmd="pan"]').classList.toggle("on", panTool);
+  $('[data-cmd="layers"]').classList.toggle("on", layersOpen);
+  for (const b of document.querySelectorAll('[data-cmd="inspector"]')) b.classList.toggle("on", inspectorOpen);
   $('[data-cmd="undo"]').disabled = !state.canUndo;
   $('[data-cmd="redo"]').disabled = !state.canRedo;
   $("#zoom").textContent = `${Math.round(state.view.zoom * 100)}%`;
   const any = state.selection.length > 0;
-  for (const b of document.querySelectorAll("[data-arrange], [data-cmd=duplicate], [data-cmd=delete]")) b.disabled = !any;
-  $("#file-name").textContent = displayName();
-  $("#edited").hidden = !state.dirty;
-  document.title = `${state.dirty ? "• " : ""}${displayName()} — kann-was`;
+  for (const b of document.querySelectorAll(".arrange button")) b.disabled = !any;
+  const name = `${state.dirty ? "• " : ""}${displayName()}`;
+  $("#file-name").textContent = name;
+  document.title = `${name} — kann-was`;
+
+  // Artboard label: the file name just above the top left of the artboard.
+  const label = $("#artboard-label");
+  label.textContent = displayName();
+  label.style.left = `${state.view.panX}px`;
+  label.style.top = `${state.view.panY - 21}px`;
+  label.style.width = `${state.doc.width * state.view.zoom}px`;
+
+  // Bottom: the summary, the find pill (or the last status) and the zoom.
+  const n = state.selection.length;
+  $("#count").textContent = n > 0 ? `${n} selected` : `${state.shapes.length} layers`;
+  $("#artboard-size").textContent = `${Math.round(state.doc.width)} × ${Math.round(state.doc.height)}`;
+  const right = workspace().x + workspace().w;
+  const bottom = $("#bottom");
+  bottom.classList.toggle("narrow", right < 680);
+  bottom.classList.toggle("tiny", right - 172 < 40);
+  $("#status").textContent = statusText || "Find a layer…";
+  $("#find").title = statusText;
+  $("#find-hint").hidden = statusText !== "" || $("#find").clientWidth < 200;
 }
 
 function displayName() {
   return fileName.replace(/\.kannwas$/, "");
 }
 
+function chooseTool(tool) {
+  commitText();
+  setPanTool(false);
+  editor.setTool(tool);
+}
+
+function setPanTool(on) {
+  if (panTool === on) return;
+  panTool = on;
+  editor.setSpace(on);
+  schedule();
+}
+
+function toggleLayers() {
+  layersOpen = !layersOpen;
+  if (layersOpen && window.innerWidth < 900 && inspectorOpen) toggleInspector();
+  if (!layersOpen) {
+    searchEl.value = "";
+    layersKey = "";
+    if (document.activeElement && $("#layers-panel").contains(document.activeElement)) document.activeElement.blur();
+  }
+  $("#layers-panel").hidden = !layersOpen;
+  document.body.classList.toggle("layers-open", layersOpen);
+  schedule();
+}
+
+function toggleInspector() {
+  inspectorOpen = !inspectorOpen;
+  if (inspectorOpen && window.innerWidth < 900 && layersOpen) toggleLayers();
+  if (!inspectorOpen) {
+    if (document.activeElement && inspectorEl.contains(document.activeElement)) document.activeElement.blur();
+    endSession();
+  }
+  document.body.classList.toggle("inspector-open", inspectorOpen);
+  inspectorEl.setAttribute("aria-hidden", String(!inspectorOpen));
+  schedule();
+}
+
+function findLayer() {
+  commitText();
+  statusText = "";
+  if (!layersOpen) toggleLayers();
+  searchEl.focus();
+  searchEl.select();
+}
+
+function zoomBy(factor) {
+  unfit();
+  editor.zoomBy(factor, ...zoomView());
+}
+
 const commands = {
-  undo: () => editor.undo(),
-  redo: () => editor.redo(),
-  zoomIn: () => editor.zoomBy(1.25, ...viewSize()),
-  zoomOut: () => editor.zoomBy(1 / 1.25, ...viewSize()),
-  fit: () => editor.zoomToFit(...viewSize()),
-  duplicate: () => editor.duplicateSelection(),
-  delete: () => editor.deleteSelection(),
+  fit: refit,
   new: () => runAction("new"),
   open: () => runAction("open"),
   save: () => runAction("save"),
   exportSvg: () => runAction("exportSvg"),
+  layers: toggleLayers,
+  inspector: toggleInspector,
+  undo: () => { commitText(); editor.undo(); },
+  redo: () => { commitText(); editor.redo(); },
+  pan: () => { commitText(); editor.setTool("select"); setPanTool(!panTool); },
+  zoomIn: () => zoomBy(1.25),
+  zoomOut: () => zoomBy(1 / 1.25),
+  duplicate: () => editor.duplicateSelection(),
+  delete: () => editor.deleteSelection(),
 };
 
-function wireToolbar() {
-  for (const b of document.querySelectorAll("[data-tool]")) b.addEventListener("click", () => editor.setTool(b.dataset.tool));
+function arrangeRow(container) {
+  for (const b of arrangeButtons) {
+    if (!b) {
+      container.append(el("div", "spacer"));
+      continue;
+    }
+    const [what, title, path] = b;
+    const button = el("button");
+    button.title = title;
+    button.innerHTML = `<svg viewBox="0 0 24 24">${path}</svg>`;
+    button.addEventListener("click", () => {
+      if (what in commands) commands[what]();
+      else editor.arrange(null, what);
+    });
+    container.append(button);
+  }
+}
+
+function wireBars() {
+  arrangeRow($("#layers-arrange"));
+  arrangeRow($("#selection-arrange"));
+  for (const b of document.querySelectorAll("[data-tool]")) b.addEventListener("click", () => chooseTool(b.dataset.tool));
   for (const b of document.querySelectorAll("[data-cmd]")) b.addEventListener("click", () => commands[b.dataset.cmd]());
-  for (const b of document.querySelectorAll("[data-arrange]")) b.addEventListener("click", () => editor.arrange(null, b.dataset.arrange));
+  $("#find").addEventListener("click", findLayer);
   // Buttons never keep the keyboard, so shortcuts keep working after a click.
   for (const b of document.querySelectorAll("button")) b.addEventListener("mousedown", (e) => e.preventDefault());
 }
@@ -133,12 +301,13 @@ function discardOk() {
 }
 
 function runAction(action) {
+  commitText();
   switch (action) {
     case "new":
       if (!discardOk()) return;
       editor.newDocument();
       fileName = "Untitled.kannwas";
-      editor.zoomToFit(...viewSize());
+      refit();
       setStatus("New design");
       break;
     case "open":
@@ -171,13 +340,12 @@ async function openFile(file) {
     editor.load(text, file.name);
   } catch (e) {
     setStatus(e.message);
-    schedule();
     return;
   }
   fileName = file.name;
-  editor.zoomToFit(...viewSize());
+  layersKey = "";
+  refit();
   setStatus(`Opened ${file.name}`);
-  schedule();
 }
 
 function wireFiles() {
@@ -205,7 +373,7 @@ function wireFiles() {
 let spaceDown = false;
 
 function mods(e) {
-  return { shift: e.shiftKey, alt: e.altKey, ctrl: e.ctrlKey || e.metaKey, meta: e.metaKey, space: spaceDown };
+  return { shift: e.shiftKey, alt: e.altKey, ctrl: e.ctrlKey || e.metaKey, meta: e.metaKey, space: spaceDown || panTool };
 }
 
 function local(e) {
@@ -218,17 +386,33 @@ function wireCanvas() {
     e.preventDefault();
     // A click on the canvas ends typing in a panel field or the text field.
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    statusText = "";
     canvasEl.setPointerCapture(e.pointerId);
+    pressing = true;
     // DOM buttons are 0 left, 1 middle, 2 right; the core takes 1 right, 2 middle.
-    editor.pointerDown(...local(e), [0, 2, 1][e.button] ?? e.button, mods(e));
+    const button = [0, 2, 1][e.button] ?? e.button;
+    const m = mods(e);
+    if (button === 2 || m.space) unfit();
+    editor.pointerDown(...local(e), button, m);
   });
   canvasEl.addEventListener("pointermove", (e) => editor.pointerMove(...local(e), mods(e)));
-  canvasEl.addEventListener("pointerup", (e) => editor.pointerUp(...local(e), mods(e)));
-  canvasEl.addEventListener("pointercancel", () => editor.cancel());
+  canvasEl.addEventListener("pointerup", (e) => {
+    pressing = false;
+    editor.pointerUp(...local(e), mods(e));
+  });
+  canvasEl.addEventListener("pointercancel", () => {
+    pressing = false;
+    editor.cancel();
+  });
+  // Over a panel or bar the canvas shows no hover outline or guides.
+  canvasEl.addEventListener("pointerleave", (e) => {
+    if (!pressing) editor.pointerMove(-1e6, -1e6, mods(e));
+  });
   canvasEl.addEventListener("dblclick", (e) => editor.doubleClick(...local(e)));
   canvasEl.addEventListener("contextmenu", (e) => e.preventDefault());
   canvasEl.addEventListener("wheel", (e) => {
     e.preventDefault();
+    unfit();
     const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? stage.clientHeight : 1;
     // Browsers report a trackpad pinch as a wheel with ctrl held.
     editor.wheel(...local(e), e.deltaX * unit, e.deltaY * unit, mods(e));
@@ -238,9 +422,11 @@ function wireCanvas() {
   canvasEl.addEventListener("gesturestart", (e) => { e.preventDefault(); lastScale = 1; });
   canvasEl.addEventListener("gesturechange", (e) => {
     e.preventDefault();
+    unfit();
     editor.pinch(...local(e), e.scale / lastScale);
     lastScale = e.scale;
   });
+  window.addEventListener("resize", schedule);
 }
 
 // ---- keyboard ----------------------------------------------------------------
@@ -252,22 +438,88 @@ function inField(e) {
 
 function wireKeys() {
   window.addEventListener("keydown", (e) => {
+    const cmd = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    // ⌘K finds a layer and ⌘1 fits the artboard between the panels, from
+    // anywhere, as on the desktop.
+    if (cmd && !e.shiftKey && !e.altKey && (key === "k" || key === "1")) {
+      e.preventDefault();
+      if (key === "k") findLayer();
+      else refit();
+      return;
+    }
     // A focused field keeps plain keys; file shortcuts still work there.
-    if (inField(e) && !((e.ctrlKey || e.metaKey) && /^[sone]$/i.test(e.key))) return;
+    if (inField(e) && !(cmd && /^[sone]$/.test(key))) return;
+    // Shift+S and Shift+E open and close the panels.
+    if (e.shiftKey && !cmd && !e.altKey && (key === "s" || key === "e")) {
+      e.preventDefault();
+      if (key === "s") toggleLayers();
+      else toggleInspector();
+      return;
+    }
     if (e.key === " ") spaceDown = true;
-    const r = editor.keyDown(e.key, mods(e), ...viewSize());
+    const r = editor.keyDown(e.key, mods(e), ...zoomView());
     if (!r.handled) return;
     e.preventDefault();
+    if (cmd && ["0", "=", "+", "-"].includes(key)) unfit();
+    // Escape and the tool keys end the Pan tool, as choosing a tool does.
+    if (!cmd && ["escape", "v", "r", "o", "e", "t"].includes(key)) setPanTool(false);
     if (r.action) runAction(r.action);
   });
   window.addEventListener("keyup", (e) => {
     if (e.key === " ") spaceDown = false;
     editor.keyUp(e.key);
+    // Releasing Space doesn't end the Pan tool.
+    if (e.key === " " && panTool) editor.setSpace(true);
   });
   window.addEventListener("blur", () => {
     if (!spaceDown) return;
     spaceDown = false;
     editor.keyUp(" ");
+    if (panTool) editor.setSpace(true);
+  });
+}
+
+// ---- selection bar and distance labels -----------------------------------------
+
+// The bar under the selection, as the desktop places it: centered under the
+// selection within the workspace, above it when there's no room below, and
+// out of the way while drawing, panning, typing or measuring.
+function updateSelectionBar() {
+  const bar = $("#selection-bar");
+  const sel = state.feedback.selection;
+  const m = state.feedback.measure;
+  const measuring = m && ((m.guides && m.guides.length > 0) || m.overlap);
+  const ws = workspace();
+  const width = 226;
+  const left = ws.x + 64;
+  const right = ws.x + ws.w - margin;
+  let show = !pressing && !state.editing && !panTool && !spaceDown && state.tool === "select" && !measuring && sel;
+  let x = 0, y = 0;
+  if (show) {
+    show = right - left >= width && sel.x <= right && sel.x + sel.w >= left;
+    x = Math.min(Math.max(sel.x + (sel.w - width) / 2, left), right - width);
+    const below = sel.y + sel.h + 10;
+    y = below < ws.h - 100 ? below : sel.y - 46;
+    if (y < 64 || y > ws.h - 100) show = false;
+  }
+  bar.hidden = !show;
+  if (show) {
+    bar.style.left = `${x}px`;
+    bar.style.top = `${y}px`;
+  }
+}
+
+function updateGuides() {
+  const box = $("#guides");
+  const guides = (state.feedback.measure?.guides || []).filter((g) => g.kind === "distance");
+  while (box.children.length > guides.length) box.lastChild.remove();
+  while (box.children.length < guides.length) box.append(el("div", "guide-label"));
+  guides.forEach((g, i) => {
+    const label = box.children[i];
+    label.textContent = String(Math.round(g.value * 100) / 100);
+    label.style.left = `${(g.a.x + g.b.x) / 2}px`;
+    label.style.top = `${(g.a.y + g.b.y) / 2}px`;
   });
 }
 
@@ -338,26 +590,54 @@ let layersKey = "";
 let renamingId = null;
 let dragId = null;
 
+// Layers whose name holds the search text, top of the paint order first.
+function listedLayers() {
+  const q = searchEl.value.toLowerCase();
+  const out = [];
+  for (let i = state.shapes.length - 1; i >= 0; i--) {
+    if (state.shapes[i].name.toLowerCase().includes(q)) out.push(i);
+  }
+  return out;
+}
+
 function updateLayers() {
-  const sel = new Set(state.selection);
-  const key = JSON.stringify([state.shapes.map((s) => [s.id, s.name, s.kind, s.visible, s.locked]), state.selection]);
+  if (!layersOpen) return;
+  const key = JSON.stringify([state.shapes.map((s) => [s.id, s.name, s.kind, s.visible, s.locked]), state.selection, searchEl.value]);
   if (key === layersKey || renamingId !== null) return;
   layersKey = key;
   $("#layer-count").textContent = String(state.shapes.length);
   layersEl.replaceChildren();
   if (state.shapes.length === 0) {
-    const empty = document.createElement("li");
-    empty.className = "empty";
-    empty.innerHTML = "<p>No layers yet</p><p>Draw a rectangle, ellipse or text on the canvas.</p>";
+    const empty = el("li", "empty");
+    empty.append(el("p", "", "No layers yet"), el("p", "", "Draw a rectangle, ellipse or text on the canvas."));
     layersEl.append(empty);
     return;
   }
-  // Top of the paint order first.
-  for (let i = state.shapes.length - 1; i >= 0; i--) layersEl.append(layerRow(state.shapes[i], i, sel.has(state.shapes[i].id)));
+  const sel = new Set(state.selection);
+  const listed = listedLayers();
+  for (const i of listed) layersEl.append(layerRow(state.shapes[i], sel.has(state.shapes[i].id)));
+  if (listed.length === 0) layersEl.append(el("li", "no-match", "No matching layers"));
 }
 
-function layerRow(s, index, selected) {
-  const li = document.createElement("li");
+function wireSearch() {
+  searchEl.addEventListener("input", schedule);
+  searchEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      // Enter selects the first match.
+      e.preventDefault();
+      const first = listedLayers()[0];
+      if (first !== undefined) editor.select(state.shapes[first].id, "replace");
+      searchEl.blur();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      searchEl.value = "";
+      schedule();
+    }
+  });
+}
+
+function layerRow(s, selected) {
+  const li = el("li");
   li.dataset.id = s.id;
   li.draggable = true;
   li.classList.toggle("selected", selected);
@@ -366,13 +646,11 @@ function layerRow(s, index, selected) {
   li.querySelector(".name").textContent = s.name;
   li.title = s.name;
 
-  const lock = document.createElement("button");
-  lock.className = `toggle${s.locked ? " on" : ""}`;
+  const lock = el("button", `toggle${s.locked ? " on" : ""}`);
   lock.title = s.locked ? "Unlock" : "Lock";
   lock.innerHTML = lockIcon(s.locked);
   lock.addEventListener("click", (e) => { e.stopPropagation(); editor.update(s.id, { locked: !s.locked }); });
-  const eye = document.createElement("button");
-  eye.className = `toggle${s.visible ? "" : " on"}`;
+  const eye = el("button", `toggle${s.visible ? "" : " on"}`);
   eye.title = s.visible ? "Hide" : "Show";
   eye.innerHTML = eyeIcon(s.visible);
   eye.addEventListener("click", (e) => { e.stopPropagation(); editor.update(s.id, { visible: !s.visible }); });
@@ -381,6 +659,7 @@ function layerRow(s, index, selected) {
 
   li.addEventListener("click", (e) => {
     if (e.detail > 1) return;
+    commitText();
     const mode = e.metaKey || e.ctrlKey ? "toggle" : e.shiftKey ? "range" : "replace";
     editor.select(s.id, mode);
   });
@@ -400,9 +679,9 @@ function layerRow(s, index, selected) {
   li.addEventListener("dragover", (e) => {
     if (dragId === null || dragId === s.id) return;
     e.preventDefault();
-    const above = e.offsetY < li.clientHeight / 2 || e.clientY < li.getBoundingClientRect().top + li.clientHeight / 2;
+    const r = li.getBoundingClientRect();
     clearDropMarks();
-    li.classList.add(above ? "drop-above" : "drop-below");
+    li.classList.add(e.clientY < r.top + r.height / 2 ? "drop-above" : "drop-below");
   });
   li.addEventListener("dragleave", () => li.classList.remove("drop-above", "drop-below"));
   li.addEventListener("drop", (e) => {
@@ -421,13 +700,12 @@ function layerRow(s, index, selected) {
 }
 
 function clearDropMarks() {
-  for (const el of layersEl.querySelectorAll(".drop-above, .drop-below")) el.classList.remove("drop-above", "drop-below");
+  for (const x of layersEl.querySelectorAll(".drop-above, .drop-below")) x.classList.remove("drop-above", "drop-below");
 }
 
 function startRename(li, s) {
   renamingId = s.id;
-  const input = document.createElement("input");
-  input.className = "rename";
+  const input = el("input", "rename");
   input.value = s.name;
   input.setAttribute("aria-label", "Layer name");
   li.draggable = false;
@@ -499,11 +777,11 @@ function buildInspector(p) {
   fieldSync = [];
   inspectorEl.replaceChildren();
   const n = state.selection.length;
-  const header = el("div", "header");
+  const header = el("div", "panel-header");
   header.append(el("span", "", p ? (n > 1 ? `${n} layers` : { rect: "Rectangle", ellipse: "Ellipse", text: "Text" }[p.kind]) : "Inspector"));
   inspectorEl.append(header);
   if (!p) {
-    const empty = el("div", "empty");
+    const empty = el("div", "inspector-empty");
     empty.append(
       el("p", "", "Nothing selected"),
       el("p", "", "Select a layer to edit its position, size, fill and text."),
@@ -515,20 +793,21 @@ function buildInspector(p) {
   const body = el("div", "inspector-body");
   inspectorEl.append(body);
 
-  if (n === 1) body.append(textField("name", "Name", false));
-  body.append(el("div", "section", "Layout"));
-  body.append(row(numberField("x", "X"), numberField("y", "Y")));
-  body.append(row(numberField("w", "W"), numberField("h", "H")));
-  if (p.kind === "rect") body.append(row(numberField("cornerRadius", "R"), el("div", "spacer")));
-  body.append(el("div", "section", "Opacity"));
-  body.append(opacityRow());
+  if (n === 1) {
+    const name = el("div", "field name");
+    name.append(textInput("name", "Name", false));
+    body.append(row(el("span", "label", "Name"), el("div", "spacer"), name));
+  }
+  body.append(el("div", "section", "Size"), numberRow("w", "Width"), numberRow("h", "Height"));
+  body.append(el("div", "section", "Position"), numberRow("x", "X"), numberRow("y", "Y"));
+  body.append(el("div", "section", "Appearance"), opacityRow());
+  if (p.kind === "rect") body.append(numberRow("cornerRadius", "Radius"));
   body.append(el("div", "section", p.kind === "text" ? "Color" : "Fill"));
   for (const r of fillRows(p)) body.append(r);
   if (p.kind === "text") {
-    body.append(el("div", "section", "Text"));
-    body.append(textField("text", "Text", true));
-    body.append(row(numberField("fontSize", "Size"), el("div", "spacer")));
-    body.append(alignRow());
+    const text = el("div", "field multiline");
+    text.append(textInput("text", "Text", true));
+    body.append(el("div", "section", "Text"), text, numberRow("fontSize", "Font size"), alignRow());
   }
 }
 
@@ -538,23 +817,26 @@ function row(...children) {
   return r;
 }
 
+// As panels.zig formats numbers: at most two decimals.
 function fmt(v) {
   return String(Math.round(v * 100) / 100);
 }
 
-/// A number with a label that scrubs it, as the native inspector has.
-function numberField(field, label) {
-  const box = el("div", "field");
-  const lab = el("label", "", label);
+/// A number with a label that scrubs it and a "pt" unit, as the desktop
+/// inspector has: dragging the label moves the value a step per 2 pixels,
+/// ten with Shift.
+function numberRow(field, label) {
+  const scrub = el("span", "scrub label", label);
+  const box = el("div", "field number");
   const input = el("input");
   input.inputMode = "decimal";
   input.setAttribute("aria-label", label);
-  box.append(lab, input);
+  box.append(input);
   fieldSync.push((p) => {
     if (document.activeElement !== input && p) input.value = fmt(p[field]);
   });
   input.addEventListener("input", () => {
-    const v = Number.parseFloat(input.value);
+    const v = Number.parseFloat(input.value.replace(",", "."));
     if (!Number.isFinite(v)) return;
     beginSession();
     editor.update(null, { [field]: v });
@@ -565,39 +847,42 @@ function numberField(field, label) {
       e.preventDefault();
       const step = (e.shiftKey ? 10 : 1) * (e.key === "ArrowUp" ? 1 : -1);
       const v = (Number.parseFloat(input.value) || 0) + step;
-      input.value = fmt(v);
       beginSession();
       editor.update(null, { [field]: v });
+      input.value = fmt(primaryShape()?.[field] ?? v);
     }
   });
   input.addEventListener("blur", () => { endSession(); schedule(); });
-  lab.addEventListener("pointerdown", (e) => {
+  scrub.addEventListener("pointerdown", (e) => {
     e.preventDefault();
-    lab.setPointerCapture(e.pointerId);
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    scrub.setPointerCapture(e.pointerId);
+    scrub.classList.add("active");
     const start = primaryShape()?.[field] ?? 0;
     const fromX = e.clientX;
     const move = (m) => {
+      const v = start + Math.round((m.clientX - fromX) / 2) * (m.shiftKey ? 10 : 1);
+      if (v === primaryShape()?.[field]) return;
       beginSession();
-      editor.update(null, { [field]: Math.round(start + (m.clientX - fromX)) });
+      editor.update(null, { [field]: v });
     };
     const up = () => {
-      lab.removeEventListener("pointermove", move);
-      lab.removeEventListener("pointerup", up);
+      scrub.removeEventListener("pointermove", move);
+      scrub.removeEventListener("pointerup", up);
+      scrub.classList.remove("active");
       endSession();
     };
-    lab.addEventListener("pointermove", move);
-    lab.addEventListener("pointerup", up);
+    scrub.addEventListener("pointermove", move);
+    scrub.addEventListener("pointerup", up);
   });
-  return box;
+  return row(scrub, el("div", "spacer"), box, el("div", "unit", "pt"));
 }
 
-function textField(field, placeholder, multiline) {
-  const box = el("div", multiline ? "field multiline" : "field");
+function textInput(field, placeholder, multiline) {
   const input = el(multiline ? "textarea" : "input");
   input.placeholder = placeholder;
   input.setAttribute("aria-label", placeholder);
   input.spellcheck = false;
-  box.append(input);
   fieldSync.push((p) => {
     if (document.activeElement !== input && p) input.value = p[field];
   });
@@ -607,22 +892,21 @@ function textField(field, placeholder, multiline) {
   });
   if (!multiline) input.addEventListener("keydown", (e) => { if (e.key === "Enter") input.blur(); });
   input.addEventListener("blur", () => { endSession(); schedule(); });
-  return box;
+  return input;
 }
 
 function opacityRow() {
-  const r = el("div", "row opacity");
   const slider = el("input");
   slider.type = "range";
   slider.min = "0";
   slider.max = "1";
   slider.step = "0.01";
   slider.setAttribute("aria-label", "Opacity");
-  const value = el("span");
-  r.append(slider, value);
+  const value = el("div", "percent");
   fieldSync.push((p) => {
     if (!p) return;
     if (!session) slider.value = String(p.opacity);
+    slider.style.setProperty("--fill", `${slider.value * 100}%`);
     value.textContent = `${Math.round(p.opacity * 100)}%`;
   });
   slider.addEventListener("input", () => {
@@ -631,65 +915,74 @@ function opacityRow() {
   });
   slider.addEventListener("change", endSession);
   slider.addEventListener("pointerup", endSession);
+  const r = row(el("span", "label", "Opacity"), slider, value);
+  r.classList.add("opacity");
   return r;
 }
 
+// As panels.zig: six digits, or eight when the color isn't opaque.
 function toHex(c) {
-  return c.slice(0, 3).map((v) => v.toString(16).padStart(2, "0")).join("").toUpperCase();
+  const parts = c[3] === 255 ? c.slice(0, 3) : c;
+  return parts.map((v) => v.toString(16).padStart(2, "0")).join("").toUpperCase();
 }
 
 function parseHex(s) {
-  const m = /^#?([0-9a-f]{6})$/i.exec(s.trim());
-  if (!m) return null;
-  const n = Number.parseInt(m[1], 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  const t = s.trim().replace(/^#/, "");
+  if (!/^[0-9a-f]+$/i.test(t)) return null;
+  const n = Number.parseInt(t, 16);
+  if (t.length === 3) return [((n >> 8) & 15) * 17, ((n >> 4) & 15) * 17, (n & 15) * 17, 255];
+  if (t.length === 6) return [(n >> 16) & 255, (n >> 8) & 255, n & 255, 255];
+  if (t.length === 8) return [(n >>> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255];
+  return null;
+}
+
+function smallButton(title, icon, onClick) {
+  const b = el("button", "small-button");
+  b.title = title;
+  b.innerHTML = icon;
+  b.addEventListener("mousedown", (e) => e.preventDefault());
+  b.addEventListener("click", onClick);
+  return b;
 }
 
 function fillRows(p) {
   if (!p.fill) {
-    const r = el("div", "row");
-    r.style.height = "var(--row-height)";
-    const add = el("button", "icon");
-    add.title = "Add fill";
-    add.innerHTML = '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>';
-    add.addEventListener("click", () => editor.update(null, { fill: [0xd9, 0xd4, 0xcc, 255] }));
-    r.append(el("span", "muted", "No fill"), el("div", "spacer"), add);
-    return [r];
+    return [row(el("span", "label", "No fill"), el("div", "spacer"), smallButton("Add fill", plusIcon, () => editor.update(null, { fill: [0xd9, 0xd4, 0xcc, 255] })))];
   }
-  const box = el("div", "field mono");
+  const box = el("div", "field grow mono");
   const swatch = el("div", "swatch");
   const input = el("input");
   input.setAttribute("aria-label", "Fill color");
-  input.maxLength = 7;
+  input.maxLength = 9;
+  input.spellcheck = false;
   box.append(swatch, el("span", "muted", "#"), input);
-  const remove = el("button", "icon");
-  remove.title = "Remove fill";
-  remove.innerHTML = '<svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>';
-  remove.addEventListener("click", () => editor.update(null, { fill: null }));
+  const remove = smallButton("Remove fill", minusIcon, () => editor.update(null, { fill: null }));
   const presets = el("div", "presets");
   const presetEls = fillPresets.map((hex) => {
     const b = el("button", "preset");
     b.style.background = hex;
     b.title = hex;
+    b.addEventListener("mousedown", (e) => e.preventDefault());
     b.addEventListener("click", () => {
       const cur = primaryShape()?.fill;
-      editor.update(null, { fill: [...parseHex(hex), cur ? cur[3] : 255] });
+      const [r, g, bl] = parseHex(hex);
+      editor.update(null, { fill: [r, g, bl, cur ? cur[3] : 255] });
     });
     presets.append(b);
     return b;
   });
   fieldSync.push((s) => {
     if (!s?.fill) return;
-    const hex = toHex(s.fill);
     swatch.style.background = `rgba(${s.fill[0]},${s.fill[1]},${s.fill[2]},${s.fill[3] / 255})`;
-    if (document.activeElement !== input) input.value = hex;
-    presetEls.forEach((b, i) => b.classList.toggle("current", fillPresets[i].slice(1) === hex));
+    if (document.activeElement !== input) input.value = toHex(s.fill);
+    const rgb = toHex([...s.fill.slice(0, 3), 255]);
+    presetEls.forEach((b, i) => b.classList.toggle("current", fillPresets[i].slice(1) === rgb));
   });
   input.addEventListener("input", () => {
-    const rgb = parseHex(input.value);
-    if (!rgb) return;
+    const c = parseHex(input.value);
+    if (!c) return;
     beginSession();
-    editor.update(null, { fill: [...rgb, primaryShape()?.fill?.[3] ?? 255] });
+    editor.update(null, { fill: c });
   });
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") input.blur(); });
   input.addEventListener("blur", () => { endSession(); schedule(); });
@@ -700,6 +993,7 @@ function alignRow() {
   const r = el("div", "segmented");
   const buttons = ["left", "center", "right"].map((a) => {
     const b = el("button", "", a[0].toUpperCase() + a.slice(1));
+    b.addEventListener("mousedown", (e) => e.preventDefault());
     b.addEventListener("click", () => editor.update(null, { textAlign: a }));
     r.append(b);
     return [a, b];
@@ -708,16 +1002,6 @@ function alignRow() {
     for (const [a, b] of buttons) b.classList.toggle("on", p?.textAlign === a);
   });
   return r;
-}
-
-// ---- status bar ----------------------------------------------------------------
-
-function updateStatus() {
-  const n = state.selection.length;
-  $("#selected-count").textContent = n > 0 ? `${n} selected` : "";
-  $("#layers-total").textContent = `${state.shapes.length} layers`;
-  $("#artboard-size").textContent = `${Math.round(state.doc.width)} × ${Math.round(state.doc.height)}`;
-  if (state.status && state.status !== statusText) setStatus(state.status);
 }
 
 // ---- start -------------------------------------------------------------------
@@ -733,14 +1017,14 @@ async function start() {
     throw e;
   }
   $("#loading").hidden = true;
-  wireToolbar();
+  $("#find-hint").textContent = isMac ? "⌘K" : "Ctrl K";
+  wireBars();
   wireFiles();
   wireCanvas();
   wireKeys();
+  wireSearch();
   wireTextEdit();
   editor.onChange(schedule);
-  new ResizeObserver(schedule).observe(stage);
-  setStatus(`Example design: draw with R, O and T, select with V${isMac ? "" : " (Ctrl for ⌘)"}`);
   schedule();
 }
 

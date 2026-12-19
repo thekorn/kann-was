@@ -79,6 +79,7 @@ words = [
     "pipefail",
     "pointercancel",
     "pointerdown",
+    "pointerleave",
     "pointermove",
     "pointerup",
     "rects",

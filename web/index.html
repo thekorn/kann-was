@@ -8,56 +8,86 @@
 <script type="module" src="app.js"></script>
 </head>
 <body>
-<header class="toolbar">
-  <div class="brand">
-    <div class="logo">k</div>
-    <span id="file-name">Untitled</span>
-    <span id="edited" hidden>Edited</span>
-  </div>
-  <button class="tool" data-tool="select" title="Select (V)"><svg viewBox="0 0 24 24"><path d="M5 3l14 8-6.5 1.5L10 19z"/></svg></button>
-  <button class="tool" data-tool="rect" title="Rectangle (R)"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/></svg></button>
-  <button class="tool" data-tool="ellipse" title="Ellipse (O)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg></button>
-  <button class="tool" data-tool="text" title="Text (T)"><svg viewBox="0 0 24 24"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg></button>
-  <div class="separator"></div>
-  <button class="icon" data-cmd="undo" title="Undo (⌘Z)"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
-  <button class="icon" data-cmd="redo" title="Redo (⇧⌘Z)"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
-  <div class="grow"></div>
-  <button class="icon" data-cmd="zoomOut" title="Zoom out (⌘−)"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
-  <button class="zoom" data-cmd="fit" title="Zoom to fit (⌘1)" id="zoom">100%</button>
-  <button class="icon" data-cmd="zoomIn" title="Zoom in (⌘+)"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
-  <div class="separator"></div>
-  <button class="text" data-cmd="new" title="New (⌘N)">New</button>
-  <button class="text" data-cmd="open" title="Open (⌘O)">Open…</button>
-  <button class="text" data-cmd="save" title="Save (⌘S)">Save</button>
-  <button class="text primary" data-cmd="exportSvg" title="Export SVG (⌘E)">Export SVG</button>
-</header>
-<div class="body">
-  <aside class="sidebar" id="layers-panel">
-    <div class="header"><span>Layers</span><span id="layer-count"></span></div>
-    <ul id="layers"></ul>
-    <div class="arrange">
-      <button class="icon" data-arrange="front" title="Bring to front"><svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
-      <button class="icon" data-arrange="forward" title="Bring forward"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
-      <button class="icon" data-arrange="backward" title="Send backward"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
-      <button class="icon" data-arrange="back" title="Send to back"><svg viewBox="0 0 24 24"><path d="M12 5v14M19 12l-7 7-7-7"/></svg></button>
-      <div class="grow"></div>
-      <button class="icon" data-cmd="duplicate" title="Duplicate (⌘D)"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>
-      <button class="icon" data-cmd="delete" title="Delete (⌫)"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button>
-    </div>
-  </aside>
-  <main id="stage">
-    <canvas id="canvas"></canvas>
-    <textarea id="text-edit" spellcheck="false" hidden></textarea>
-    <div id="loading">Loading…</div>
-  </main>
-  <aside class="sidebar" id="inspector"></aside>
+<main id="stage">
+  <canvas id="canvas"></canvas>
+  <div id="artboard-label"></div>
+  <div id="guides"></div>
+  <textarea id="text-edit" spellcheck="false" hidden></textarea>
+  <div id="loading">Loading…</div>
+</main>
+
+<!-- Top left: home, new, open and the layers toggle. -->
+<nav class="island bar" id="navigation">
+  <button class="home" data-cmd="fit" title="Fit artboard"><svg viewBox="0 0 24 24"><path d="M4 10L12 3l8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg><span>kann-was</span></button>
+  <button class="icon-button" data-cmd="new" title="New design (⌘N)"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+  <button class="icon-button" data-cmd="open" title="Open design… (⌘O)"><svg viewBox="0 0 24 24"><path d="M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z"/></svg></button>
+  <button class="icon-button" data-cmd="layers" title="Layers (Shift+S)"><svg viewBox="0 0 24 24"><path d="M2 9l10-6 10 6-10 6zM6 12l-4 3 10 6 10-6-4-3"/></svg></button>
+</nav>
+
+<!-- Top center: undo, redo and the file name. -->
+<div class="island bar" id="document-bar">
+  <button class="icon-button" data-cmd="undo" title="Undo (⌘Z)"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
+  <button class="icon-button" data-cmd="redo" title="Redo (⇧⌘Z)"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
+  <div class="file-tab"><span id="file-name">Untitled</span></div>
 </div>
-<footer class="statusbar">
-  <span id="status" class="grow"></span>
-  <span id="selected-count"></span>
-  <span id="layers-total"></span>
-  <span id="artboard-size"></span>
-</footer>
+
+<!-- Top right: save, export and the inspector toggle. -->
+<div class="island bar" id="actions">
+  <button class="text-button" data-cmd="save" title="Save (⌘S)">Save</button>
+  <button class="text-button primary" data-cmd="exportSvg" title="Export SVG (⌘E)"><svg viewBox="0 0 24 24"><path d="M6 18L18 6M7 6h11v11"/></svg><span>Export SVG</span></button>
+  <div class="spacer"></div>
+  <button class="icon-button" data-cmd="inspector" title="Inspector (Shift+E)"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M16 7v10"/></svg></button>
+</div>
+
+<!-- Left edge: the drawing tools and pan. -->
+<div class="island" id="tools">
+  <button class="icon-button" data-tool="select" title="Select (V)"><svg viewBox="0 0 24 24"><path d="M5 3l14 8-6.5 1.5L10 19z"/></svg></button>
+  <button class="icon-button" data-tool="rect" title="Rectangle (R)"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/></svg></button>
+  <button class="icon-button" data-tool="text" title="Text (T)"><svg viewBox="0 0 24 24"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg></button>
+  <button class="icon-button" data-tool="ellipse" title="Ellipse (O)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg></button>
+  <div class="tool-divider"></div>
+  <button class="icon-button" data-cmd="pan" title="Pan (hold Space)"><svg viewBox="0 0 24 24"><path d="M7 12V5a1.6 1.6 0 0 1 3.2 0v6-7.5a1.6 1.6 0 0 1 3.2 0V11 5a1.6 1.6 0 0 1 3.2 0v7-4a1.6 1.6 0 0 1 3.2 0v6a7 7 0 0 1-13 4L3 12a1.7 1.7 0 0 1 2.7-2z"/></svg></button>
+</div>
+
+<aside class="island" id="layers-panel" hidden>
+  <div class="panel-header"><span>Layers</span><span id="layer-count"></span></div>
+  <div class="search-inset">
+    <label class="search">
+      <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l5 5"/></svg>
+      <input id="layer-search" placeholder="Search layers" aria-label="Search layers" spellcheck="false">
+    </label>
+  </div>
+  <ul id="layers"></ul>
+  <div class="arrange" id="layers-arrange"></div>
+</aside>
+
+<aside id="inspector" aria-hidden="true"></aside>
+
+<!-- Shown under the selection: arrange, duplicate, delete and the inspector. -->
+<div class="island" id="selection-bar" hidden>
+  <div class="arrange" id="selection-arrange"></div>
+  <button class="icon-button" data-cmd="inspector" title="Inspector (Shift+E)"><svg viewBox="0 0 24 24"><path d="M3 8h4m6 0h8M3 16h8m6 0h4"/><circle cx="10" cy="8" r="3"/><circle cx="14" cy="16" r="3"/></svg></button>
+</div>
+
+<div id="bottom">
+  <div class="island bar" id="summary">
+    <svg viewBox="0 0 24 24"><path d="M2 9l10-6 10 6-10 6zM6 12l-4 3 10 6 10-6-4-3"/></svg>
+    <span id="count"></span>
+    <div class="bar-divider"></div>
+    <span id="artboard-size"></span>
+  </div>
+  <button class="island bar" id="find">
+    <span id="status">Find a layer…</span>
+    <kbd id="find-hint">Ctrl K</kbd>
+    <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l5 5"/></svg>
+  </button>
+  <div class="island bar" id="zoom-bar">
+    <button class="icon-button" data-cmd="zoomOut" title="Zoom out (⌘−)"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+    <button class="zoom" data-cmd="fit" id="zoom" title="Zoom to fit (⌘1)">100%</button>
+    <button class="icon-button" data-cmd="zoomIn" title="Zoom in (⌘+)"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+  </div>
+</div>
+
 <input type="file" id="open-file" accept=".kannwas" hidden>
 </body>
 </html>
