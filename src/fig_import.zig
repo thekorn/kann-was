@@ -8,7 +8,17 @@
 //! - Pages sit left to right on one artboard, in the order Figma lists them.
 //! - Frames, groups, sections and rectangles become frames, ellipses
 //!   ellipses and text text, nested as in Figma, with each layer's bounding
-//!   box as its geometry.
+//!   box as its geometry. Frames clip their content as in Figma.
+//! - Vectors, lines, boolean shapes, stars and polygons become vector
+//!   layers with the outline Figma stores for them, as do rectangles and
+//!   ellipses that are rotated, arcs or have different corner radii.
+//!   Their points are mapped through every transform above them, so
+//!   rotated and flipped vectors keep their look.
+//! - PNG and JPEG image fills become `images` string tokens holding `data:`
+//!   URLs. A cropped image becomes a clipping frame with the whole picture
+//!   in it.
+//! - Text keeps its font family, weight and letter spacing; a drop shadow
+//!   keeps its color, offset and blur.
 //! - Components become top-level layers and instances refer to them, with
 //!   overrides, component properties and resized parts as override blocks.
 //!   Components that instances use but that sit inside a frame, or come
@@ -27,6 +37,8 @@ const document = @import("document.zig");
 const Color = document.Color;
 const Kind = document.Kind;
 const TextAlign = document.TextAlign;
+const ImageFit = document.ImageFit;
+const path_data = @import("path.zig");
 const Guid = fig.Guid;
 const Value = fig.Value;
 
@@ -129,15 +141,15 @@ pub const Report = struct {
             if (n == 0) continue;
             const one = n == 1;
             switch (loss) {
-                .vectors => try w.print("{d} vector {s} (icons, paths, stars, polygons, boolean shapes) became empty frames", .{ n, plural(n, "shape", "shapes") }),
+                .vectors => try w.print("{d} vector {s} no outline in the file and {s} nothing", .{ n, if (one) "shape has" else "shapes have", if (one) "draws" else "draw" }),
                 .images => try w.print("{d} image {s} gray", .{ n, if (one) "fill is" else "fills are" }),
                 .gradients => try w.print("{d} gradient {s} their first color", .{ n, if (one) "fill uses" else "fills use" }),
                 .extra_fills => try w.print("{d} {s} more than one fill and {s} only the top one", .{ n, if (one) "layer had" else "layers had", if (one) "keeps" else "keep" }),
                 .extra_strokes => try w.print("{d} {s} more than one stroke and {s} only the top one", .{ n, if (one) "layer had" else "layers had", if (one) "keeps" else "keep" }),
-                .effects => try w.print("{d} {s} shadows or blurs, which were dropped", .{ n, if (one) "layer has" else "layers have" }),
+                .effects => try w.print("{d} {s} inner shadows, blurs, spread or several shadows, which were dropped", .{ n, if (one) "layer has" else "layers have" }),
                 .rotation => try w.print("{d} rotated or flipped {s} upright in {s} bounding box", .{ n, if (one) "layer is" else "layers are", if (one) "its" else "their" }),
                 .auto_layout => try w.print("{d} auto layout {s} {s} children where Figma put them but no longer {s} them out", .{ n, plural(n, "frame", "frames"), if (one) "keeps its" else "keep their", if (one) "lays" else "lay" }),
-                .fonts => try w.print("Text keeps its size, color and alignment, but not its font", .{}),
+                .fonts => try w.print("Italic text is upright", .{}),
                 .mixed_text => try w.print("{d} {s} several styles and {s} the first", .{ n, if (one) "text mixes" else "texts mix", if (one) "uses" else "use" }),
                 .corner_radii => try w.print("{d} {s} different corner radii and {s} the largest", .{ n, if (one) "layer has" else "layers have", if (one) "uses" else "use" }),
                 .masks => try w.print("{d} {s} drawn as plain layers", .{ n, if (one) "mask is" else "masks are" }),
@@ -336,6 +348,14 @@ const Affine = struct {
         return @abs(t.b) > 1e-4 or @abs(t.c) > 1e-4 or t.a < 0 or t.d < 0;
     }
 
+    fn identity(t: Affine) bool {
+        return std.meta.eql(t, Affine{});
+    }
+
+    fn asPath(t: Affine) path_data.Affine {
+        return .{ .a = t.a, .b = t.b, .c = t.c, .d = t.d, .tx = t.tx, .ty = t.ty };
+    }
+
     /// The axis-aligned box around the rectangle 0, 0, w, h.
     fn box(t: Affine, w: f32, h: f32) Box {
         const xs = [4]f32{ t.tx, t.tx + t.a * w, t.tx + t.c * h, t.tx + t.a * w + t.c * h };
@@ -379,14 +399,28 @@ const Props = struct {
     top: ?f32 = null,
     width: ?f32 = null,
     height: ?f32 = null,
+    path: ?[]const u8 = null,
+    contents: ?[]const u8 = null,
+    font_family: ?[]const u8 = null,
+    font_size: ?f32 = null,
+    font_weight: ?f32 = null,
+    letter_spacing: ?f32 = null,
+    text_align: ?TextAlign = null,
     fill: ?Fill = null,
     stroke: ?Fill = null,
     stroke_width: ?f32 = null,
+    stroke_dash: ?f32 = null,
+    stroke_gap: ?f32 = null,
     opacity: ?f32 = null,
     corner_radius: ?f32 = null,
-    contents: ?[]const u8 = null,
-    font_size: ?f32 = null,
-    text_align: ?TextAlign = null,
+    clip: ?bool = null,
+    /// The `images` token of the picture.
+    image: ?[]const u8 = null,
+    image_fit: ?ImageFit = null,
+    shadow: ?Fill = null,
+    shadow_x: ?f32 = null,
+    shadow_y: ?f32 = null,
+    shadow_blur: ?f32 = null,
     visible: ?bool = null,
     locked: ?bool = null,
 
@@ -427,10 +461,28 @@ const Props = struct {
             out.stroke = null;
         };
         if (out.stroke_width == 0) out.stroke_width = null;
+        if (out.stroke_dash == 0) out.stroke_dash = null;
+        if (out.stroke_gap == 0) out.stroke_gap = null;
         if (out.opacity == 1) out.opacity = null;
         if (out.corner_radius == 0) out.corner_radius = null;
+        if (out.clip == false) out.clip = null;
+        if (out.image) |i| if (i.len == 0) {
+            out.image = null;
+        };
+        if (out.image_fit == .cover) out.image_fit = null;
+        if (out.font_family) |f| if (f.len == 0) {
+            out.font_family = null;
+        };
         if (out.font_size == 16) out.font_size = null;
+        if (out.font_weight == 400) out.font_weight = null;
+        if (out.letter_spacing == 0) out.letter_spacing = null;
         if (out.text_align == .left) out.text_align = null;
+        if (out.shadow) |f| if (f.color == null) {
+            out.shadow = null;
+        };
+        if (out.shadow_x == 0) out.shadow_x = null;
+        if (out.shadow_y == 4) out.shadow_y = null;
+        if (out.shadow_blur == 12) out.shadow_blur = null;
         if (out.visible == true) out.visible = null;
         if (out.locked == false) out.locked = null;
         return out;
@@ -502,6 +554,93 @@ const Part = struct {
 };
 
 const Token = struct { ident: []const u8, color: Color };
+const ImageToken = struct { ident: []const u8, url: []const u8 };
+
+/// What a vector layer draws: its outline in the unit box of `box`.
+const Vector = struct {
+    box: Box,
+    d: []const u8 = "",
+    fill: Fill = .{ .color = null },
+    stroke: Fill = .{ .color = null },
+    width: f32 = 0,
+    dash: f32 = 0,
+    gap: f32 = 0,
+};
+
+/// A cropped picture: where the whole picture lies, from 0 to 1 across
+/// the layer that shows part of it.
+const Crop = struct { ident: []const u8, x0: f32, y0: f32, x1: f32, y1: f32 };
+
+/// Figma's path blobs: a command byte (0 close, 1 move, 2 line, 3 quad,
+/// 4 cubic) then its points as little-endian f32 pairs, in the node's own
+/// coordinates. Stops at the first byte it doesn't know.
+const Geometry = struct {
+    bytes: []const u8,
+    i: usize = 0,
+
+    fn next(g: *Geometry) ?path_data.Segment {
+        if (g.i >= g.bytes.len) return null;
+        const cmd = g.bytes[g.i];
+        const n: usize = switch (cmd) {
+            0 => 0,
+            1, 2 => 1,
+            3 => 2,
+            4 => 3,
+            else => return null,
+        };
+        if (g.i + 1 + n * 8 > g.bytes.len) return null;
+        var pts: [3]path_data.Point = undefined;
+        for (0..n) |k| {
+            const at = g.i + 1 + k * 8;
+            pts[k] = .{ .x = float(g.bytes[at..][0..4]), .y = float(g.bytes[at + 4 ..][0..4]) };
+        }
+        g.i += 1 + n * 8;
+        return switch (cmd) {
+            0 => .close,
+            1 => .{ .move = pts[0] },
+            2 => .{ .line = pts[0] },
+            3 => .{ .quad = .{ .c = pts[0], .p = pts[1] } },
+            else => .{ .cubic = .{ .c1 = pts[0], .c2 = pts[1], .p = pts[2] } },
+        };
+    }
+
+    fn float(b: *const [4]u8) f32 {
+        const v: f32 = @bitCast(std.mem.readInt(u32, b, .little));
+        return if (std.math.isFinite(v)) v else 0;
+    }
+};
+
+fn mapSegment(seg: path_data.Segment, t: path_data.Affine) path_data.Segment {
+    return switch (seg) {
+        .move => |p| .{ .move = t.apply(p) },
+        .line => |p| .{ .line = t.apply(p) },
+        .quad => |q| .{ .quad = .{ .c = t.apply(q.c), .p = t.apply(q.p) } },
+        .cubic => |c| .{ .cubic = .{ .c1 = t.apply(c.c1), .c2 = t.apply(c.c2), .p = t.apply(c.p) } },
+        .close => .close,
+    };
+}
+
+/// The map from the artboard to the unit box of `b`.
+fn toUnit(b: Box) path_data.Affine {
+    const sx: f32 = if (b.w > 0) 1 / b.w else 0;
+    const sy: f32 = if (b.h > 0) 1 / b.h else 0;
+    return .{ .a = sx, .d = sy, .tx = -b.x * sx, .ty = -b.y * sy };
+}
+
+/// CSS's weight for a font style name, such as 600 for "Semi Bold".
+fn weightOfStyle(style: []const u8) f32 {
+    // Longer names first: "Extra Bold" before "Bold".
+    const names = [_]struct { []const u8, f32 }{
+        .{ "Extra Light", 200 }, .{ "ExtraLight", 200 }, .{ "Ultra Light", 200 },
+        .{ "Semi Bold", 600 },   .{ "SemiBold", 600 },   .{ "Demi Bold", 600 },
+        .{ "Extra Bold", 800 },  .{ "ExtraBold", 800 },  .{ "Ultra Bold", 800 },
+        .{ "Hairline", 100 },    .{ "Thin", 100 },       .{ "Light", 300 },
+        .{ "Medium", 500 },      .{ "Bold", 700 },       .{ "Black", 900 },
+        .{ "Heavy", 900 },
+    };
+    for (names) |n| if (std.ascii.findIgnoreCase(style, n[0]) != null) return n[1];
+    return 400;
+}
 
 /// Deeper layers are left out: `source.zig` refuses nesting past 64.
 const max_depth = 60;
@@ -552,6 +691,10 @@ const Mapper = struct {
     token_names: std.StringHashMapUnmanaged(void) = .empty,
     token_of_style: std.AutoHashMapUnmanaged(Guid, ?[]const u8) = .empty,
     fonts: std.StringHashMapUnmanaged(void) = .empty,
+    /// `images` tokens, and their identifiers by the picture's hex SHA-1.
+    images: std.ArrayList(ImageToken) = .empty,
+    image_names: std.StringHashMapUnmanaged(void) = .empty,
+    image_of_hash: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     fn note(m: *Mapper, loss: Loss, example: []const u8) Allocator.Error!void {
         try m.report.note(m.a, loss, example);
@@ -574,7 +717,7 @@ const Mapper = struct {
         const t = node.type;
         const name = str(get(f, "name")) orelse "";
         const Form = enum { frame, rect, ellipse, text, vector, line };
-        const shape: Form = if (oneOf(t, &.{ "FRAME", "GROUP", "SECTION", "SYMBOL", "INSTANCE" }))
+        var shape: Form = if (oneOf(t, &.{ "FRAME", "GROUP", "SECTION", "SYMBOL", "INSTANCE" }))
             .frame
         else if (oneOf(t, &.{ "RECTANGLE", "ROUNDED_RECTANGLE" }))
             .rect
@@ -595,27 +738,23 @@ const Mapper = struct {
             try m.note(.too_deep, name);
             return null;
         }
+        const xf = to_artboard.then(Affine.of(get(f, "transform")));
+        // Outlines a frame can't draw: rotated rectangles and ellipses,
+        // rectangles with different corners, arcs and rings.
+        if ((shape == .rect or shape == .ellipse) and items(get(f, "fillGeometry")).len > 0 and
+            (xf.rotated() or (shape == .rect and mixedCorners(f)) or (shape == .ellipse and partialArc(f))))
+            shape = .vector;
         const kind: Kind = switch (shape) {
             .ellipse => .ellipse,
             .text => .text,
+            .vector, .line => .vector,
             else => .rect,
         };
 
-        const xf = to_artboard.then(Affine.of(get(f, "transform")));
         const w, const h = sizeOf(f);
         const weight = @max(0, num(get(f, "strokeWeight")) orelse 1);
-        var box = xf.box(w, if (shape == .line) 0 else h);
-        if (shape == .line) {
-            // A line is its stroke: a thin box along the line.
-            const t_w = @max(weight, 1);
-            if (box.h < t_w) {
-                box.y -= (t_w - box.h) / 2;
-                box.h = t_w;
-            } else if (box.w < t_w) {
-                box.x -= (t_w - box.w) / 2;
-                box.w = t_w;
-            } else try m.note(.rotation, name);
-        } else if (xf.rotated() and !(parent != null and parent.?.xf.rotated())) try m.note(.rotation, name);
+        const vec: ?Vector = if (kind == .vector) try m.vector(f, shape == .line, xf, w, h, name) else null;
+        const box = if (vec) |v| v.box else xf.box(w, h);
 
         const l = try m.a.create(Layer);
         l.* = .{
@@ -644,28 +783,37 @@ const Mapper = struct {
             .stroke_width = 0,
             .fill = .{ .color = null },
         };
-        switch (shape) {
-            .vector => try m.note(.vectors, name),
-            .line => p.fill = try m.fillOf(f, "strokePaints", "styleIdForStrokeFill", "inheritFillStyleIDForStroke", name, .extra_strokes),
-            else => {
-                p.fill = try m.fillOf(f, "fillPaints", "styleIdForFill", "inheritFillStyleID", name, .extra_fills);
-                const stroke = try m.fillOf(f, "strokePaints", "styleIdForStrokeFill", "inheritFillStyleIDForStroke", name, .extra_strokes);
-                if (stroke.color != null and weight > 0) {
-                    p.stroke = stroke;
-                    p.stroke_width = round(weight);
-                }
-            },
+        var crop: ?Crop = null;
+        if (vec) |v| {
+            p.path = v.d;
+            p.fill = v.fill;
+            p.stroke = v.stroke;
+            p.stroke_width = round(v.width);
+            p.stroke_dash = v.dash;
+            p.stroke_gap = v.gap;
+        } else {
+            crop = try m.fillsOf(f, &p, kind, name);
+            const stroke = try m.fillOf(f, "strokePaints", "styleIdForStrokeFill", "inheritFillStyleIDForStroke", name, .extra_strokes);
+            if (stroke.color != null and weight > 0) {
+                p.stroke = stroke;
+                p.stroke_width = round(weight);
+            }
         }
-        if (kind == .rect) p.corner_radius = if (shape == .vector or shape == .line) 0 else try m.radius(f, name);
+        if (kind == .rect) {
+            p.corner_radius = try m.radius(f, name);
+            p.clip = crop != null or clipsContent(node);
+        }
         if (kind == .text) try m.text(f, &p, name);
-        for (items(get(f, "effects"))) |e| if (boolean(get(e, "visible")) != false) {
-            try m.note(.effects, name);
-            break;
-        };
+        try m.effects(f, &p, kind, name);
+        // Vectors keep their turn in their outline; a frame that draws
+        // nothing of its own only passes it on to its children.
+        const draws = p.fill.?.color != null or p.stroke.?.color != null or hasImage(p);
+        if (kind != .vector and draws and xf.rotated() and !(parent != null and parent.?.xf.rotated())) try m.note(.rotation, name);
         if (str(get(f, "stackMode"))) |mode| if (!std.mem.eql(u8, mode, "NONE")) try m.note(.auto_layout, name);
         if (boolean(get(f, "mask")) == true) try m.note(.masks, name);
         if (str(get(f, "blendMode"))) |mode| if (!oneOf(mode, &.{ "NORMAL", "PASS_THROUGH" })) try m.note(.blend_modes, name);
         l.full = p;
+        if (crop) |c| try m.cropChild(l, c);
 
         m.report.layers += 1;
         try m.layers.put(m.a, node.guid, l);
@@ -686,8 +834,244 @@ const Mapper = struct {
         }
     }
 
-    fn fillOf(m: *Mapper, f: Value, paints: []const u8, style_id: []const u8, inherit_id: []const u8, name: []const u8, more: Loss) Allocator.Error!Fill {
-        const color = try paintOf(m, items(get(f, paints)), name, more);
+    /// The bytes of the blob a `commandsBlob` names.
+    fn blob(m: *Mapper, at: ?Value) ?[]const u8 {
+        const i = (at orelse return null).asUint() orelse return null;
+        const blobs = items(m.file.message.get("blobs"));
+        if (i >= blobs.len) return null;
+        return switch (get(blobs[i], "bytes") orelse return null) {
+            .bytes => |b| b,
+            else => null,
+        };
+    }
+
+    /// The outline of Figma geometry (`fillGeometry`, `strokeGeometry`)
+    /// mapped by `xf`, as path data in the unit box of its bounds joined
+    /// with `node_box`; null when it has no points.
+    fn outline(m: *Mapper, geometry: []const Value, xf: Affine, node_box: Box) Allocator.Error!?struct { d: []const u8, box: Box } {
+        var segments: std.ArrayList(path_data.Segment) = .empty;
+        var lo: path_data.Point = .{ .x = std.math.inf(f32), .y = std.math.inf(f32) };
+        var hi: path_data.Point = .{ .x = -std.math.inf(f32), .y = -std.math.inf(f32) };
+        for (geometry) |g| {
+            var it: Geometry = .{ .bytes = m.blob(get(g, "commandsBlob")) orelse continue };
+            while (it.next()) |raw| {
+                const seg = mapSegment(raw, xf.asPath());
+                var buf: [3]path_data.Point = undefined;
+                const pts: []const path_data.Point = switch (seg) {
+                    .move, .line => |pt| blk: {
+                        buf[0] = pt;
+                        break :blk buf[0..1];
+                    },
+                    .quad => |q| blk: {
+                        buf[0..2].* = .{ q.c, q.p };
+                        break :blk buf[0..2];
+                    },
+                    .cubic => |c| blk: {
+                        buf = .{ c.c1, c.c2, c.p };
+                        break :blk buf[0..3];
+                    },
+                    .close => buf[0..0],
+                };
+                for (pts) |pt| {
+                    lo = .{ .x = @min(lo.x, pt.x), .y = @min(lo.y, pt.y) };
+                    hi = .{ .x = @max(hi.x, pt.x), .y = @max(hi.y, pt.y) };
+                }
+                try segments.append(m.a, seg);
+            }
+        }
+        if (segments.items.len == 0 or lo.x > hi.x) return null;
+        const box = boxUnion(.{ .x = lo.x, .y = lo.y, .w = hi.x - lo.x, .h = hi.y - lo.y }, node_box);
+        var out: Io.Writer.Allocating = .init(m.a);
+        for (segments.items) |seg| path_data.writeSegment(&out.writer, seg, toUnit(box), 5) catch return error.OutOfMemory;
+        return .{ .d = out.written(), .box = box };
+    }
+
+    /// The outline, paints and dashes of a vector, or of a line when
+    /// `line`, which strokes the segment from its start along its width.
+    fn vector(m: *Mapper, f: Value, line: bool, xf: Affine, w: f32, h: f32, name: []const u8) Allocator.Error!Vector {
+        const weight = @max(0, num(get(f, "strokeWeight")) orelse 1);
+        const stroke = try m.fillOf(f, "strokePaints", "styleIdForStrokeFill", "inheritFillStyleIDForStroke", name, .extra_strokes);
+        const stroked = stroke.color != null and weight > 0;
+        var v: Vector = .{ .box = xf.box(w, h) };
+        var dashed = stroked;
+        if (line) {
+            const a = xf.asPath().apply(.{ .x = 0, .y = 0 });
+            const b = xf.asPath().apply(.{ .x = w, .y = 0 });
+            var box: Box = .{ .x = @min(a.x, b.x), .y = @min(a.y, b.y), .w = @abs(b.x - a.x), .h = @abs(b.y - a.y) };
+            // Room across the line for its stroke.
+            if (box.h < weight) {
+                box.y -= (weight - box.h) / 2;
+                box.h = weight;
+            }
+            if (box.w < weight) {
+                box.x -= (weight - box.w) / 2;
+                box.w = weight;
+            }
+            var out: Io.Writer.Allocating = .init(m.a);
+            const t = toUnit(box);
+            path_data.writeSegment(&out.writer, .{ .move = t.apply(a) }, .{}, 5) catch return error.OutOfMemory;
+            path_data.writeSegment(&out.writer, .{ .line = t.apply(b) }, .{}, 5) catch return error.OutOfMemory;
+            v.box = box;
+            v.d = out.written();
+            if (stroked) {
+                v.stroke = stroke;
+                v.width = weight;
+            }
+        } else {
+            const fill = try m.fillOf(f, "fillPaints", "styleIdForFill", "inheritFillStyleID", name, .extra_fills);
+            const stroke_geometry = items(get(f, "strokeGeometry"));
+            // An outline only: Figma's outline of the stroke, filled, keeps
+            // its caps, joins, alignment and dashes.
+            const only_stroke = fill.color == null and stroked and stroke_geometry.len > 0;
+            const geometry = if (only_stroke) stroke_geometry else items(get(f, "fillGeometry"));
+            if (try m.outline(geometry, xf, v.box)) |o| {
+                v.d = o.d;
+                v.box = o.box;
+            } else if (fill.color != null or stroked) try m.note(.vectors, name);
+            if (only_stroke) {
+                v.fill = stroke;
+                dashed = false;
+            } else {
+                v.fill = fill;
+                if (stroked) {
+                    v.stroke = stroke;
+                    v.width = weight;
+                }
+            }
+        }
+        const dashes = items(get(f, "dashPattern"));
+        if (dashed and dashes.len >= 2) {
+            v.dash = round(@max(0, num(dashes[0]) orelse 0));
+            v.gap = round(@max(0, num(dashes[1]) orelse 0));
+        }
+        return v;
+    }
+
+    /// The fill of a frame, rectangle or ellipse, with its picture when the
+    /// top paint is a PNG or JPEG image; a cropped picture when the layer
+    /// must show part of it, for `cropChild`.
+    fn fillsOf(m: *Mapper, f: Value, p: *Props, kind: Kind, name: []const u8) Allocator.Error!?Crop {
+        const list = items(get(f, "fillPaints"));
+        var top: ?usize = null;
+        var shown: usize = 0;
+        for (list, 0..) |pt, i| if (boolean(get(pt, "visible")) != false) {
+            top = i;
+            shown += 1;
+        };
+        if (kind == .rect or kind == .ellipse) {
+            p.image = "";
+            p.image_fit = .cover;
+        }
+        image: {
+            if (kind != .rect and kind != .ellipse) break :image;
+            const i = top orelse break :image;
+            const pt = list[i];
+            if (!is(get(pt, "type"), "IMAGE")) break :image;
+            const ident = try m.imageFor(pt, name) orelse break :image;
+            // What shows through the picture: the paint under it.
+            p.fill = .{ .color = try paintOf(m, list[0..i], name, .extra_fills) };
+            // Alone, the picture's opacity is the layer's.
+            if (shown == 1) p.opacity = round((p.opacity orelse 1) * std.math.clamp(num(get(pt, "opacity")) orelse 1, 0, 1));
+            const mode = str(get(pt, "imageScaleMode")) orelse "FILL";
+            p.image_fit = if (std.mem.eql(u8, mode, "FIT")) .contain else if (std.mem.eql(u8, mode, "STRETCH")) .stretch else .cover;
+            if (std.mem.eql(u8, mode, "TILE")) try m.note(.images, name);
+            if (std.mem.eql(u8, mode, "STRETCH")) {
+                // Figma's crop maps the layer's unit box into the picture's.
+                const t = Affine.of(get(pt, "transform"));
+                if (!t.identity() and !t.rotated() and t.a > 1e-3 and t.d > 1e-3) {
+                    if (kind == .rect) return .{ .ident = ident, .x0 = -t.tx / t.a, .y0 = -t.ty / t.d, .x1 = (1 - t.tx) / t.a, .y1 = (1 - t.ty) / t.d };
+                    p.image_fit = .cover;
+                }
+            }
+            p.image = ident;
+            return null;
+        }
+        p.fill = try m.fillOf(f, "fillPaints", "styleIdForFill", "inheritFillStyleID", name, .extra_fills);
+        return null;
+    }
+
+    /// A child that shows the whole cropped picture, which its frame cuts.
+    fn cropChild(m: *Mapper, l: *Layer, c: Crop) Allocator.Error!void {
+        const w = l.box.w;
+        const h = l.box.h;
+        const box: Box = .{ .x = l.box.x + c.x0 * w, .y = l.box.y + c.y0 * h, .w = (c.x1 - c.x0) * w, .h = (c.y1 - c.y0) * h };
+        const child = try m.a.create(Layer);
+        child.* = .{
+            .node = l.node,
+            .ident = try m.identFor(&l.names, "image", "image"),
+            .name = try m.a.print("{s} image", .{l.name}),
+            .kind = .rect,
+            .full = .{
+                .left = round(box.x - l.box.x),
+                .top = round(box.y - l.box.y),
+                .width = round(box.w),
+                .height = round(box.h),
+                .image = c.ident,
+                .image_fit = .stretch,
+                // A frame's opacity fades only its own paint, so the
+                // picture needs the layer's as well.
+                .opacity = l.full.opacity,
+            },
+            .parent = l,
+            .box = box,
+            .xf = l.xf,
+            .depth = l.depth + 1,
+            .page = l.page,
+            .parts = &.{},
+        };
+        try l.children.append(m.a, child);
+    }
+
+    /// The `images` token of a paint's picture, made on first use; null
+    /// when the file lacks it or it is neither PNG nor JPEG.
+    fn imageFor(m: *Mapper, paint: Value, name: []const u8) Allocator.Error!?[]const u8 {
+        const hash = switch (get(get(paint, "image"), "hash") orelse return null) {
+            .bytes => |b| b,
+            else => return null,
+        };
+        const bytes = m.file.imageByHash(hash) orelse return null;
+        const mime = if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n"))
+            "png"
+        else if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff"))
+            "jpeg"
+        else
+            return null;
+        const key = try m.a.print("{x}", .{hash});
+        if (m.image_of_hash.get(key)) |ident| return ident;
+        const ident = try m.identFor(&m.image_names, name, "image");
+        const enc = std.base64.standard.Encoder;
+        const prefix = try m.a.print("data:image/{s};base64,", .{mime});
+        const url = try m.a.alloc(u8, prefix.len + enc.calcSize(bytes.len));
+        @memcpy(url[0..prefix.len], prefix);
+        _ = enc.encode(url[prefix.len..], bytes);
+        try m.images.append(m.a, .{ .ident = ident, .url = url });
+        try m.image_of_hash.put(m.a, key, ident);
+        return ident;
+    }
+
+    /// The first drop shadow, which every layer but text can have. A frame
+    /// that draws no fill casts the shadow of its content in Figma, which
+    /// the editor can't draw.
+    fn effects(m: *Mapper, f: Value, p: *Props, kind: Kind, name: []const u8) Allocator.Error!void {
+        var dropped = false;
+        const casts = kind != .text and (kind != .rect or p.fill.?.color != null or hasImage(p.*));
+        for (items(get(f, "effects"))) |e| {
+            if (boolean(get(e, "visible")) == false) continue;
+            const ok = casts and p.shadow == null and is(get(e, "type"), "DROP_SHADOW") and (num(get(e, "spread")) orelse 0) == 0;
+            if (!ok) {
+                dropped = true;
+                continue;
+            }
+            p.shadow = .{ .color = colorOf(get(e, "color"), 1) };
+            p.shadow_x = round(num(get(get(e, "offset"), "x")) orelse 0);
+            p.shadow_y = round(num(get(get(e, "offset"), "y")) orelse 0);
+            p.shadow_blur = round(@max(0, num(get(e, "radius")) orelse 0));
+        }
+        if (dropped) try m.note(.effects, name);
+    }
+
+    fn fillOf(m: *Mapper, f: Value, paints_field: []const u8, style_id: []const u8, inherit_id: []const u8, name: []const u8, more: Loss) Allocator.Error!Fill {
+        const color = try paintOf(m, items(get(f, paints_field)), name, more);
         var out: Fill = .{ .color = color };
         if (color) |c| if (try m.tokenFor(get(f, style_id), get(f, inherit_id))) |t| {
             if (std.meta.eql(t.color, c)) out.token = t.ident;
@@ -718,14 +1102,34 @@ const Mapper = struct {
         const size = num(get(f, "fontSize")) orelse 12;
         p.font_size = round(if (size > 0) size else 12);
         p.text_align = alignOf(str(get(f, "textAlignHorizontal")) orelse "LEFT");
-        if (str(get(get(f, "fontName"), "family"))) |family| if (!m.fonts.contains(family)) {
-            try m.fonts.put(m.a, family, {});
-            try m.note(.fonts, family);
-        };
+        try m.font(f, p);
+        const spacing = get(f, "letterSpacing");
+        const ls = num(get(spacing, "value")) orelse 0;
+        p.letter_spacing = round(if (is(get(spacing, "units"), "PERCENT")) ls / 100 * p.font_size.? else ls);
         for (items(get(data, "characterStyleIDs"))) |id| if ((num(id) orelse 0) != 0) {
             try m.note(.mixed_text, name);
             break;
         };
+    }
+
+    /// A text's font family and weight; italics are noted.
+    fn font(m: *Mapper, f: Value, p: *Props) Allocator.Error!void {
+        const name = get(f, "fontName");
+        const family = str(get(name, "family")) orelse return;
+        const style = str(get(name, "style")) orelse "";
+        p.font_family = try clean(m.a, family, 80);
+        p.font_weight = weightOfStyle(style);
+        for (items(get(get(f, "derivedTextData"), "fontMetaData"))) |md| if (num(get(md, "fontWeight"))) |wt| if (wt >= 1 and wt <= 1000) {
+            p.font_weight = wt;
+            break;
+        };
+        if (std.ascii.findIgnoreCase(style, "italic") != null or std.ascii.findIgnoreCase(style, "oblique") != null) {
+            const key = try m.a.print("{s} {s}", .{ family, style });
+            if (!m.fonts.contains(key)) {
+                try m.fonts.put(m.a, key, {});
+                try m.note(.fonts, key);
+            }
+        }
     }
 
     /// The token for the color style a node refers to, made on first use.
@@ -772,7 +1176,7 @@ const Mapper = struct {
         while (n > 0 and buf[n - 1] == '-') n -= 1;
         var base: []const u8 = buf[0..n];
         if (n == 0) base = fallback else if (std.ascii.isDigit(buf[0])) base = try m.a.print("_{s}", .{buf[0..n]});
-        for ([_][]const u8{ "artboard", "export", "import", "none", "true", "false", "colors" }) |r| {
+        for ([_][]const u8{ "artboard", "export", "import", "none", "true", "false", "colors", "images" }) |r| {
             if (scope == &m.top_names and std.mem.eql(u8, base, r)) {
                 base = try m.a.print("{s}-layer", .{base});
                 break;
@@ -937,7 +1341,14 @@ const Mapper = struct {
         if (get(o, "overriddenSymbolID") != null) try m.note(.swaps, name);
         if (boolean(get(o, "visible"))) |v| p.visible = v;
         if (num(get(o, "opacity"))) |v| p.opacity = std.math.clamp(v, 0, 1);
-        if (get(o, "fillPaints") != null) p.fill = try m.fillOf(o, "fillPaints", "styleIdForFill", "inheritFillStyleID", name, .extra_fills);
+        if (get(o, "fillPaints") != null) {
+            if (bp.kind == .vector) {
+                p.fill = try m.fillOf(o, "fillPaints", "styleIdForFill", "inheritFillStyleID", name, .extra_fills);
+            } else if (try m.fillsOf(o, p, bp.kind, name) != null) {
+                // A crop needs a child the component doesn't have.
+                try m.note(.images, name);
+            }
+        }
         if (get(o, "strokePaints") != null) {
             const stroke = try m.fillOf(o, "strokePaints", "styleIdForStrokeFill", "inheritFillStyleIDForStroke", name, .extra_strokes);
             p.stroke = stroke;
@@ -954,6 +1365,7 @@ const Mapper = struct {
             if (num(get(o, "fontSize"))) |v| if (v > 0) {
                 p.font_size = round(v);
             };
+            if (get(o, "fontName") != null) try m.font(o, p);
             if (str(get(o, "textAlignHorizontal"))) |h| p.text_align = alignOf(h);
         }
     }
@@ -974,6 +1386,36 @@ const Mapper = struct {
         }
     }
 };
+
+fn hasImage(p: Props) bool {
+    const i = p.image orelse return false;
+    return i.len > 0;
+}
+
+/// Whether a rectangle's corners differ.
+fn mixedCorners(f: Value) bool {
+    if (boolean(get(f, "rectangleCornerRadiiIndependent")) != true) return false;
+    const r = num(get(f, "cornerRadius")) orelse 0;
+    const corners = [_][]const u8{ "rectangleTopLeftCornerRadius", "rectangleTopRightCornerRadius", "rectangleBottomRightCornerRadius", "rectangleBottomLeftCornerRadius" };
+    for (corners) |k| if ((num(get(f, k)) orelse r) != r) return true;
+    return false;
+}
+
+/// Whether an ellipse is an arc or a ring.
+fn partialArc(f: Value) bool {
+    const arc = get(f, "arcData") orelse return false;
+    const start = num(get(arc, "startingAngle")) orelse 0;
+    const end = num(get(arc, "endingAngle")) orelse 2 * std.math.pi;
+    return (num(get(arc, "innerRadius")) orelse 0) > 0 or @abs(@abs(end - start) - 2 * std.math.pi) > 1e-3;
+}
+
+/// Whether Figma cuts a frame's content to it: frames, components and
+/// instances unless "Clip content" is off; never groups.
+fn clipsContent(node: *const fig.Node) bool {
+    if (!oneOf(node.type, &.{ "FRAME", "SYMBOL", "INSTANCE" })) return false;
+    if (boolean(get(node.fields, "resizeToFit")) == true) return false;
+    return boolean(get(node.fields, "frameMaskDisabled")) != true;
+}
 
 fn alignOf(h: []const u8) TextAlign {
     return if (std.mem.eql(u8, h, "CENTER")) .center else if (std.mem.eql(u8, h, "RIGHT")) .right else .left;
@@ -1081,6 +1523,12 @@ fn convert(a: Allocator, file: *const fig.File, report: *Report, w: *Io.Writer) 
     for (m.area.items) |l| {
         try wr.areaCopy(l, area_x, y);
         y += l.box.h + margin;
+    }
+    // Last, so the layers come first in the file.
+    if (m.images.items.len > 0) {
+        try w.writeAll("\n// The pictures of image fills, as PNG or JPEG data URLs.\nimages = tokens {\n");
+        for (m.images.items) |t| try w.print("  {s}: \"{s}\"\n", .{ t.ident, t.url });
+        try w.writeAll("}\n");
     }
 }
 
@@ -1194,42 +1642,37 @@ const Writer = struct {
             try writeString(w, name);
             try w.writeAll("\n");
         }
-        const sizes = .{ .{ "left", p.left }, .{ "top", p.top }, .{ "width", p.width }, .{ "height", p.height } };
-        inline for (sizes) |kv| if (kv[1]) |v| {
+        inline for (@typeInfo(Props).@"struct".field_names) |fname| if (@field(p, fname)) |v| {
             try wr.indent(depth);
-            try w.print(kv[0] ++ ": {d}\n", .{v});
-        };
-        if (p.contents) |c| {
-            try wr.indent(depth);
-            try w.writeAll("contents: ");
-            try writeString(w, c);
+            try w.writeAll(comptime keyText(fname) ++ ": ");
+            if (comptime std.mem.eql(u8, fname, "image")) {
+                if (v.len == 0) try w.writeAll("\"\"") else try w.print("images.{s}", .{v});
+            } else switch (@TypeOf(v)) {
+                f32 => try w.print("{d}", .{round(v)}),
+                bool => try w.print("{}", .{v}),
+                []const u8 => try writeString(w, v),
+                Fill => if (v.token) |t| try w.print("colors.{s}", .{t}) else try writeColor(w, v.color),
+                TextAlign, ImageFit => try w.print(".{t}", .{v}),
+                else => @compileError("no way to write " ++ fname),
+            }
             try w.writeAll("\n");
-        }
-        if (p.font_size) |v| {
-            try wr.indent(depth);
-            try w.print("font-size: {d}\n", .{v});
-        }
-        if (p.text_align) |v| {
-            try wr.indent(depth);
-            try w.print("align: .{t}\n", .{v});
-        }
-        inline for (.{ .{ "fill", p.fill }, .{ "stroke", p.stroke } }) |kv| if (kv[1]) |f| {
-            try wr.indent(depth);
-            try w.writeAll(kv[0] ++ ": ");
-            if (f.token) |t| try w.print("colors.{s}", .{t}) else try writeColor(w, f.color);
-            try w.writeAll("\n");
-        };
-        const rest = .{ .{ "stroke-width", p.stroke_width }, .{ "opacity", p.opacity }, .{ "corner-radius", p.corner_radius } };
-        inline for (rest) |kv| if (kv[1]) |v| {
-            try wr.indent(depth);
-            try w.print(kv[0] ++ ": {d}\n", .{round(v)});
-        };
-        inline for (.{ .{ "visible", p.visible }, .{ "locked", p.locked } }) |kv| if (kv[1]) |v| {
-            try wr.indent(depth);
-            try w.print(kv[0] ++ ": {}\n", .{v});
         };
     }
 };
+
+/// A `Props` field's key in the file: `text_align` is `align`, `contents`
+/// stays, and the rest change `_` to `-`.
+fn keyText(comptime field: []const u8) []const u8 {
+    comptime {
+        if (std.mem.eql(u8, field, "text_align")) return "align";
+        var buf: [field.len]u8 = field[0..field.len].*;
+        for (&buf) |*c| if (c.* == '_') {
+            c.* = '-';
+        };
+        const out = buf;
+        return &out;
+    }
+}
 
 fn kindText(k: Kind) []const u8 {
     return switch (k) {
@@ -1302,8 +1745,15 @@ test "a Figma file imports with its layout, components and overrides" {
     try testing.expectEqual(@as(u32, 1), r.components);
     try testing.expectEqual(@as(u32, 2), r.instances);
     try testing.expectEqual(@as(u32, 1), r.hoisted);
-    try testing.expectEqual(@as(u32, 2), r.counts.get(.images));
-    try testing.expectEqual(@as(u32, 8), r.counts.get(.vectors));
+    try testing.expectEqual(@as(u32, 0), r.counts.get(.images));
+    try testing.expectEqual(@as(u32, 0), r.counts.get(.vectors));
+    // Image fills keep their pictures, vectors their outlines, text its font.
+    try testing.expect(std.mem.startsWith(u8, (try shapeIn(doc, "Symbols and images", "social-twitter 1")).image, "data:image/jpeg;base64,"));
+    try testing.expect(std.mem.startsWith(u8, (try shapeIn(doc, "Symbols and images", "sketch 1")).image, "data:image/png;base64,"));
+    const logo = try shapeIn(doc, "logo-icon 1", "Vector");
+    try testing.expectEqual(Kind.vector, logo.kind);
+    try testing.expectEqualStrings("M0.21818 0.03293L0.5 0L0.78182 0.03293L1 0.35714L0.5 1L0 0.35714L0.21818 0.03293Z", logo.path);
+    try testing.expectEqualStrings("Inter", label.font_family);
 
     // Editing the component reaches the instance that doesn't override the
     // text, after saving and reopening as well.
@@ -1327,9 +1777,55 @@ test "the notes say what the import couldn't keep, at the top of the design" {
     try storage.save(&im.opened.doc, im.opened.source, &out.writer);
     const text = out.written();
     try testing.expect(std.mem.startsWith(u8, text, "kannwas 2\n\n// Imported from Figma. Imported 1 page with "));
-    try testing.expect(std.mem.find(u8, text, "// 2 image fills are gray") != null);
-    try testing.expect(std.mem.find(u8, text, "// 8 vector shapes") != null);
-    try testing.expect(std.mem.find(u8, text, "but not its font: Inter.") != null);
+    try testing.expect(std.mem.find(u8, text, "\n// 1 layer has inner shadows, blurs, spread or several shadows, which were dropped, such as Group 2.\n") != null);
+    // The pictures follow the layers, under a note that says what they are.
+    try testing.expect(std.mem.find(u8, text, "\n// The pictures of image fills, as PNG or JPEG data URLs.\nimages = tokens {\n  social-twitter-1: \"data:image/jpeg;base64,") != null);
+    try testing.expect(std.mem.find(u8, text, "image: images.sketch-1\n") != null);
+}
+
+// Boarding Pass.fig: two phone screens of a flight app, with photos, a world
+// map cropped into a frame, a curved card that casts a shadow, Inter text,
+// icons drawn as vectors and a dashed tear-off line.
+test "the boarding pass example keeps its pictures, outlines, shadows and fonts" {
+    const gpa = testing.allocator;
+    var im = try importBytes(gpa, @embedFile("boarding_pass_fig"));
+    defer im.deinit();
+    for (im.report.counts.values) |n| try testing.expectEqual(@as(u32, 0), n);
+    const doc = &im.opened.doc;
+
+    const screen = try shapeIn(doc, null, "iPhone 13 / 13 Pro - 1");
+    try testing.expect(screen.clip);
+    const card = try shapeIn(doc, "iPhone 13 / 13 Pro - 1", "Rectangle 2");
+    try testing.expectEqual(Kind.vector, card.kind);
+    try testing.expect(std.mem.startsWith(u8, card.path, "M0 0.07797C"));
+    try testing.expectEqual(Color{ .r = 0x61, .g = 0x43, .b = 0x43, .a = 0x26 }, card.shadow.?);
+    try testing.expectEqual(@as(f32, 10), card.shadow_blur);
+
+    const title = try shapeIn(doc, "iPhone 13 / 13 Pro - 1", "My Flights");
+    try testing.expectEqualStrings("Inter", title.font_family);
+    try testing.expectEqual(@as(f32, 600), title.font_weight);
+
+    const map = try shapeIn(doc, "iPhone 13 / 13 Pro - 1", "png-clipart-world-map-globe-map-mapa-mundi-globe-grey 1");
+    try testing.expect(std.mem.startsWith(u8, map.image, "data:image/png;base64,"));
+    // The cropped copy of the map shows the same picture through a frame.
+    const crop = try shapeIn(doc, "iPhone 13 / 13 Pro - 2", "png-clipart-world-map-globe-map-mapa-mundi-globe-grey 2");
+    try testing.expect(crop.clip);
+    const cropped = try shapeIn(doc, crop.name, "png-clipart-world-map-globe-map-mapa-mundi-globe-grey 2 image");
+    try testing.expectEqual(map.image.ptr, cropped.image.ptr);
+    try testing.expectEqual(@as(f32, 0.28), cropped.opacity);
+    try testing.expect(cropped.x < crop.x and cropped.x + cropped.w > crop.x + crop.w);
+
+    const tear = try shapeIn(doc, "iPhone 13 / 13 Pro - 2", "Line 2");
+    try testing.expectEqualStrings("M0 0.5L1 0.5", tear.path);
+    try testing.expectEqual(@as(f32, 6), tear.stroke_dash);
+    try testing.expectEqual(@as(f32, 5), tear.stroke_gap);
+
+    // It saves and reopens as the same design.
+    var again = try reopen(gpa, &im.opened);
+    defer again.deinit();
+    try testing.expectEqual(doc.shapes.items.len, again.doc.shapes.items.len);
+    try testing.expectEqualStrings(card.path, (try shapeIn(&again.doc, "iPhone 13 / 13 Pro - 1", "Rectangle 2")).path);
+    try testing.expectEqualStrings(map.image, (try shapeIn(&again.doc, crop.name, "png-clipart-world-map-globe-map-mapa-mundi-globe-grey 2 image")).image);
 }
 
 test "pages sit left to right" {

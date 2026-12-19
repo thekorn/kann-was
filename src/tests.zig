@@ -273,7 +273,7 @@ test "a Figma file imports unsaved, saves only as a design and reopens edited" {
     var state = try App.init(gpa, io);
     defer state.deinit();
     state.openPath(fig_path);
-    try std.testing.expectEqualStrings("Imported Website.fig. 5 kinds of things couldn't be kept; the notes are at the top of the design.", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqualStrings("Imported Website.fig. 1 kind of thing couldn't be kept; the notes are at the top of the design.", state.status_buf[0..state.status_len]);
     // The import has no file yet: it counts as unsaved and Save asks where.
     try std.testing.expect(state.path == null);
     try std.testing.expect(state.dirty());

@@ -729,7 +729,7 @@ pub const App = struct {
         if (losses == 0)
             s.setStatus("Imported {s}. Save it as a kann-was design.", .{name})
         else
-            s.setStatus("Imported {s}. {d} kinds of things couldn't be kept; the notes are at the top of the design.", .{ name, losses });
+            s.setStatus("Imported {s}. {d} {s} couldn't be kept; the notes are at the top of the design.", .{ name, losses, if (losses == 1) "kind of thing" else "kinds of things" });
         if (!show_notes) return;
         var detail: std.Io.Writer.Allocating = .init(s.gpa);
         defer detail.deinit();

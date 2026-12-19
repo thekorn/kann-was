@@ -102,6 +102,8 @@ pub fn build(b: *std.Build) void {
         .filters = filters,
         .test_runner = .{ .path = b.path("src/test_runner.zig"), .mode = .simple },
     });
+    // The Figma example in examples/, for the importer's tests.
+    tests.root_module.addAnonymousImport("boarding_pass_fig", .{ .root_source_file = b.path("examples/Boarding Pass.fig") });
     // `just coverage` runs these tests under zig-cov, which passes both
     // options. Instrumenting needs the LLVM backend, SanitizerCoverage
     // counters (fuzz) and libc, whose atexit handler writes the counts.
