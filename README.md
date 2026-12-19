@@ -23,6 +23,19 @@ The canvas fills the window. Use the floating tools on the left to select (V), d
 
 Toggle Layers with Shift+S and the inspector with Shift+E. Press Ctrl+K (⌘K on macOS) to search layers by name, then Enter to select the first match. Select a shape to arrange, duplicate or delete it from the toolbar beside it. With a shape selected, point at another to see the distances between their edges in design units. Edges that line up show a thin line instead of a zero, a shape inside another shows its four insets, and overlapping shapes show the area they share.
 
+## Tracking designs in git
+
+The desktop editor tracks a saved design with the git repository it sits in. Saves add up as uncommitted changes, also across closing and reopening the design, until you commit them. Nothing is committed or pushed on its own.
+
+Click the branch button beside Save, or press Shift+G, to open Changes. A blue dot on the button means saved changes are waiting for a commit. The panel keeps two kinds of changes apart:
+
+- **Unsaved edits** are only in the editor. Save them (Ctrl+S, ⌘S on macOS) to add them to the changes.
+- **Saved, not committed** counts the lines added and removed since the design's last commit, and shows them below as a diff.
+
+Write a message and click Commit, or press Enter. The commit holds the design file as saved and nothing else: other files you changed or staged stay as they were, and your unsaved edits wait for the next save. Commit stays off while there are unsaved edits. It also refuses when git is in the middle of a merge, rebase or cherry-pick, and when `.gitignore` excludes the design, and says why.
+
+When the design's folder isn't in a repository, Changes offers Start tracking, which runs `git init` in that folder after you confirm. It adds and commits nothing. kann-was runs the `git` on your `PATH` and uses its configuration, so set `user.name` and `user.email` before the first commit. Push with git as usual. The web editor doesn't track designs in git.
+
 ## Web editor
 
 The editor also runs in the browser. The document and canvas logic are the same Zig code as the desktop app, compiled to WebAssembly (`src/wasm.zig`, with its JavaScript API in `web/bridge.js`). WebGL draws the canvas (`web/renderer.js`), and the toolbar, layers, inspector and status bar are HTML and JavaScript (`web/app.js`). The web editor keeps its fixed panels and opens the same example poster. It opens, saves and exports the same `.kannwas` and SVG files.
