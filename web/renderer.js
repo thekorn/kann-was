@@ -1,7 +1,8 @@
 // Paints the design canvas with WebGL2, as src/render.zig paints it in the
-// desktop editor: the workspace backdrop, the artboard with its shadow, every
-// visible shape bottom to top, and the hover, selection, handle and marquee
-// overlay on top.
+// desktop editor: the artboard with its shadow, every visible shape bottom to
+// top, and the hover, selection, handle, marquee and distance-guide overlay on
+// top. The canvas is transparent around the artboard, so the page draws the
+// workspace backdrop (a gradient) behind it.
 //
 //   import { createRenderer } from "./renderer.js";
 //   const r = createRenderer(canvas);
@@ -27,12 +28,13 @@
 // and drawn between the shape layers in document order.
 
 const theme = {
-  backdrop: [0x15, 0x15, 0x18, 255],
   accent: [0x3b, 0x82, 0xf6, 255],
   handleFill: [255, 255, 255, 255],
-  artboardShadow: [0, 0, 0, 128],
+  artboardShadow: [0, 0, 0, 26],
   // Outline of an artboard with no background.
-  artboardEdge: [0x2c, 0x2c, 0x31, 255],
+  artboardEdge: [0xdf, 0xe2, 0xe4, 255],
+  // Distance guides; their labels are the page's.
+  measure: [0xe5, 0x48, 0x4d, 255],
   // Text with no fill of its own.
   text: [0x11, 0x11, 0x11, 255],
 };
@@ -165,7 +167,7 @@ void main() {
 const STRIDE = 16;
 
 export function createRenderer(canvas) {
-  const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, premultipliedAlpha: true });
+  const gl = canvas.getContext("webgl2", { alpha: true, antialias: false, premultipliedAlpha: true });
   if (!gl) throw new Error("WebGL2 is not available");
 
   const shapeProg = program(gl, shapeVS, shapeFS);
@@ -236,8 +238,7 @@ export function createRenderer(canvas) {
     const fb = state.feedback || {};
 
     gl.viewport(0, 0, canvas.width, canvas.height);
-    const bg = theme.backdrop;
-    gl.clearColor(bg[0] / 255, bg[1] / 255, bg[2] / 255, 1);
+    gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -331,7 +332,8 @@ export function createRenderer(canvas) {
     if (fb.selection) quad(p.snapRect(upright(fb.selection)), CLEAR, accent, hair, 0);
     const handles = fb.handles || [];
     const showHandles = fb.showHandles ?? handles.length > 0;
-    if (showHandles) for (const hd of handles) quad(p.snapRect(upright(hd)), unit(theme.handleFill), accent, hair, 0);
+    if (showHandles) for (const hd of handles) quad(p.snapRect(upright(hd)), unit(theme.handleFill), accent, hair, hd.w / 2);
+    measurement(fb.measure, p, quad);
     flush();
 
     for (const [key, t] of textCache) {
@@ -422,6 +424,40 @@ export function createRenderer(canvas) {
 }
 
 const CLEAR = [0, 0, 0, 0];
+
+// The guides between the selection and the hovered shape, as render.zig's
+// measurement: overlaps shaded, alignments as faint lines, extensions dashed,
+// and distances as solid lines with end ticks. The page puts the distance
+// labels over them.
+function measurement(m, p, quad) {
+  if (!m) return;
+  const red = unit(theme.measure);
+  const faint = [red[0], red[1], red[2], 0.55];
+  const hair = p.snapWidth(1);
+  const line = (a, b, c) => {
+    const r = Math.abs(b.x - a.x) >= Math.abs(b.y - a.y)
+      ? { x: Math.min(a.x, b.x), y: a.y - hair / 2, w: Math.abs(b.x - a.x), h: hair }
+      : { x: a.x - hair / 2, y: Math.min(a.y, b.y), w: hair, h: Math.abs(b.y - a.y) };
+    quad(p.snapRect(r), c, CLEAR, 0, 0);
+  };
+  if (m.overlap) quad(p.snapRect(upright(m.overlap)), [red[0], red[1], red[2], 0.14], red, hair, 0);
+  for (const g of m.guides || []) {
+    if (g.kind === "alignment") line(g.a, g.b, faint);
+    else if (g.kind === "extension") {
+      const len = Math.abs(g.b.x - g.a.x) + Math.abs(g.b.y - g.a.y);
+      const dx = (g.b.x - g.a.x) / Math.max(len, 1e-6);
+      const dy = (g.b.y - g.a.y) / Math.max(len, 1e-6);
+      for (let t = 0; t < len; t += 7) {
+        const e = Math.min(t + 4, len);
+        line({ x: g.a.x + dx * t, y: g.a.y + dy * t }, { x: g.a.x + dx * e, y: g.a.y + dy * e }, red);
+      }
+    } else {
+      line(g.a, g.b, red);
+      const across = Math.abs(g.b.x - g.a.x) >= Math.abs(g.b.y - g.a.y) ? { x: 0, y: 4 } : { x: 4, y: 0 };
+      for (const end of [g.a, g.b]) line({ x: end.x - across.x, y: end.y - across.y }, { x: end.x + across.x, y: end.y + across.y }, red);
+    }
+  }
+}
 
 // Screen transform and device-pixel snapping, as render.zig's Painter.
 function painter(dpr, view) {
