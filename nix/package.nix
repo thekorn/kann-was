@@ -8,6 +8,7 @@
   glib,
   libGL,
   libx11,
+  git,
 }:
 
 let
@@ -51,9 +52,12 @@ stdenv.mkDerivation (finalAttrs: {
     ln -s ${finalAttrs.zigDeps} "$ZIG_GLOBAL_CACHE_DIR/p"
   '';
 
-  postFixup = lib.optionalString (runtimeLibraries != [ ]) ''
+  # Changes runs git. The git on the user's PATH comes first, with its
+  # configuration; this one is there for systems without git.
+  postFixup = ''
     wrapProgram $out/bin/kann-was \
-      --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibraries}
+      --suffix PATH : ${lib.makeBinPath [ git ]} \
+      ${lib.optionalString (runtimeLibraries != [ ]) "--prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibraries}"}
   '';
 
   meta = {
