@@ -496,6 +496,9 @@ pub const Editor = struct {
             .marquee = f.marquee,
             .cursor = f.cursor,
             .editText = f.edit_text,
+            // Distances from the selection to the hovered shape, in screen
+            // pixels; each guide's `value` stays in document units.
+            .measure = .{ .guides = f.measure.items(), .overlap = f.measure.overlap },
         });
         try j.endObject();
     }
@@ -1095,6 +1098,45 @@ test "the state JSON carries what the web UI and renderer read" {
     try testing.expectEqual(.null, json.at(a, "editing"));
     try testing.expectEqualStrings("Draft", json.str(json.at(json.at(a, "shapes").array.items[1], "text")));
     try testing.expect(!json.at(a, "dirty").bool);
+}
+
+test "the state JSON carries the distance guides to a hovered shape" {
+    var e = try testEditor();
+    defer e.deinit();
+    const a = try e.doc.addShape(.rect, 100, 100, 50, 50);
+    _ = try e.doc.addShape(.rect, 200, 100, 50, 50);
+    e.cv.zoom = 2;
+    e.cv.pan = .{};
+    try e.doc.select(a);
+    try e.pointerMove(.{ .x = 450, .y = 250 }, .{});
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try e.writeState(1, &out.writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const measure = parsed.value.object.get("feedback").?.object.get("measure").?.object;
+    const num = struct {
+        fn of(v: std.json.Value) f64 {
+            return switch (v) {
+                .integer => |i| @floatFromInt(i),
+                .float => |f| f,
+                else => std.math.nan(f64),
+            };
+        }
+    }.of;
+    var found = false;
+    for (measure.get("guides").?.array.items) |g| {
+        if (!std.mem.eql(u8, g.object.get("kind").?.string, "distance")) continue;
+        found = true;
+        // The 50-unit gap, drawn from x 300 to 400 on screen at zoom 2.
+        try testing.expectEqual(50, num(g.object.get("value").?));
+        const xs = [2]f64{ num(g.object.get("a").?.object.get("x").?), num(g.object.get("b").?.object.get("x").?) };
+        try testing.expectEqual(300, @min(xs[0], xs[1]));
+        try testing.expectEqual(400, @max(xs[0], xs[1]));
+    }
+    try testing.expect(found);
+    try testing.expectEqual(.null, measure.get("overlap").?);
 }
 
 test "Escape and a cancelled pointer undo the gesture under way, and undo waits for it" {
