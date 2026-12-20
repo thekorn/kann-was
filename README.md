@@ -36,6 +36,23 @@ Write a message and click Commit, or press Enter. The commit holds the design fi
 
 When the design's folder isn't in a repository, Changes offers Start tracking, which runs `git init` in that folder after you confirm. It adds and commits nothing. kann-was runs the `git` on your `PATH` and uses its configuration, so set `user.name` and `user.email` before the first commit. Push with git as usual. The web editor doesn't track designs in git.
 
+## Logs
+
+The desktop editor writes errors to stderr, one line each, and stays quiet otherwise. When git fails, the line names the command, the folder it ran in, git's exit code and git's own message, which the Changes panel shows too:
+
+```text
+error(git): git commit failed in /home/me/designs (exit 128): Author identity unknown
+```
+
+Failures to open, save, import or export a file are logged with the file's full path. Start the editor with `--verbose` to also see what it did and every git command it ran, with its exit code and how long it took:
+
+```sh
+kann-was --verbose design.kannwas
+just run-app --verbose design.kannwas   # from a checkout
+```
+
+Logs name files, folders and git's messages. They never hold a design's contents, a diff or a commit message. With `--mcp` the editor prints the socket path either way.
+
 ## Web editor
 
 The editor also runs in the browser. The document and canvas logic are the same Zig code as the desktop app, compiled to WebAssembly (`src/wasm.zig`, with its JavaScript API in `web/bridge.js`). WebGL draws the canvas (`web/renderer.js`), and the toolbar, layers, inspector and status bar are HTML and JavaScript (`web/app.js`). The web editor keeps its fixed panels and opens the same example poster. It opens, saves and exports the same `.kannwas` and SVG files.
