@@ -47,7 +47,7 @@ OPENAI_API_KEY=sk-… kann-was design.kannwas
 OPENAI_API_KEY=sk-… just run-app design.kannwas   # from a checkout
 ```
 
-The editor reads the key once at startup and keeps it in memory only: never in a file, the design or the logs. Without it, the chat says how to set it and sends nothing. The model is `gpt-6.3-astra` ([OpenAI's model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)), and `OPENAI_MODEL` picks another one that supports Structured Outputs on the Responses API.
+The editor reads the key once at startup and keeps it in memory only: never in a file, the design or the logs. Without it, the chat says how to set it and sends nothing. The model is `gpt-6.2-sol` ([OpenAI's model page](https://developers.openai.com/api/docs/models/gpt-6.2-sol)), and `OPENAI_MODEL` picks another one that supports Structured Outputs on the Responses API.
 
 Open the chat with **Ask AI** in the bottom bar, the sparkle button beside a selection, or Ctrl+J (⌘J on macOS). Write what you want and press Enter. Shift+Enter starts a new line:
 

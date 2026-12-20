@@ -31,7 +31,7 @@ const Io = std.Io;
 const log = @import("log.zig").Scoped(.openai);
 
 /// The model used unless OPENAI_MODEL names another.
-pub const default_model = "gpt-6.3-astra";
+pub const default_model = "gpt-6.2-sol";
 pub const env_key = "OPENAI_API_KEY";
 pub const env_model = "OPENAI_MODEL";
 pub const env_mock = "KANN_WAS_AI_MOCK";
