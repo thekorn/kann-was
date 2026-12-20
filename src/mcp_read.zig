@@ -505,7 +505,7 @@ fn writeLayer(c: *Ctx, t: *const Tree, s: Shape) Ctx.Error!void {
             const p = source.propInfo(live.source, s.id, key).?;
             if (p.origin == .default) continue;
             try jw.objectField(fieldName(key));
-            try writeProp(c, p);
+            try writeProp(c, p, try boundToken(c, s, key));
         }
         try jw.endObject();
         if (info.component != null) {
@@ -519,7 +519,16 @@ fn writeLayer(c: *Ctx, t: *const Tree, s: Shape) Ctx.Error!void {
     try jw.endObject();
 }
 
-fn writeProp(c: *Ctx, p: source.PropInfo) Ctx.Error!void {
+/// The token `s`'s value for `key` is bound to, as "group.name", as the
+/// inspector shows it and a save would write it: an unsaved edit to another
+/// value breaks the binding, and undo back to the token's value restores it.
+fn boundToken(c: *Ctx, s: Shape, key: Key) Ctx.Error!?[]const u8 {
+    const chain = try source.tokenChain(c.live.source, c.arena, s, key);
+    if (chain.len == 0) return null;
+    return try tokenRef(c, chain[0].group, chain[0].name);
+}
+
+fn writeProp(c: *Ctx, p: source.PropInfo, token: ?[]const u8) Ctx.Error!void {
     const jw = &c.jw;
     try jw.beginObject();
     try jw.objectField("origin");
@@ -529,7 +538,7 @@ fn writeProp(c: *Ctx, p: source.PropInfo) Ctx.Error!void {
         try jw.write(p.component);
     }
     try jw.objectField("token");
-    if (p.token_name.len > 0) try jw.write(try tokenRef(c, p.token_group, p.token_name)) else try writeNull(c);
+    try writeOptString(c, token);
     try jw.endObject();
 }
 
@@ -554,7 +563,7 @@ fn writeOverrides(c: *Ctx, t: *const Tree, instance: Shape) Ctx.Error!void {
             try c.jw.objectField("value");
             try writeField(c, s, key, instance.x, instance.y);
             try c.jw.objectField("token");
-            if (p.token_name.len > 0) try c.jw.write(try tokenRef(c, p.token_group, p.token_name)) else try writeNull(c);
+            try writeOptString(c, try boundToken(c, s, key));
             try c.jw.endObject();
         }
         // Parts of parts belong to the same instance.
@@ -794,10 +803,10 @@ fn listTokens(c: *Ctx) Ctx.Error!void {
     var uses: std.ArrayList(Use) = .empty;
     for (live.doc.shapes.items) |s| for (Key.fields(s.kind)) |key| {
         const p = source.propInfo(live.source, s.id, key) orelse break;
-        if (p.token_name.len == 0) continue;
-        try uses.append(c.arena, .{ .token = try tokenRef(c, p.token_group, p.token_name), .id = s.id, .property = fieldName(key), .origin = p.origin });
+        const token = try boundToken(c, s, key) orelse continue;
+        try uses.append(c.arena, .{ .token = token, .id = s.id, .property = fieldName(key), .origin = p.origin });
     };
-    for ([_]Key{ .width, .height, .background }) |key| if (source.artboardToken(live.source, key)) |p| {
+    for ([_]Key{ .width, .height, .background }) |key| if (source.artboardToken(live.source, live.doc, key)) |p| {
         try uses.append(c.arena, .{ .token = try tokenRef(c, p.token_group, p.token_name), .id = null, .property = fieldName(key), .origin = p.origin });
     };
 

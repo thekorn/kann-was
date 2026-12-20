@@ -972,6 +972,44 @@ test "context lists every token with its type, value, alias and users, unused on
     try testing.expectEqualStrings("background", paper[0].object.get("property").?.string);
 }
 
+test "context shows a token binding only while the value still comes from the token" {
+    const h = try openComponents();
+    defer h.deinit();
+    const d = h.live.doc;
+    const sun = h.id("sun");
+    d.clearSelection();
+    try d.addToSelection(sun);
+    const users = struct {
+        fn of(ctx: json.ObjectMap, ref: []const u8) usize {
+            return tokenIn(ctx.get("tokens").?.array.items, ref).get("used_by").?.array.items.len;
+        }
+        fn sunFill(ctx: json.ObjectMap) json.Value {
+            const sel = ctx.get("selection").?.array.items[0].object;
+            return sel.get("source").?.object.get("properties").?.object.get("fill").?.object.get("token").?;
+        }
+    };
+    var ctx = try contextJson(h);
+    try testing.expectEqual(1, users.of(ctx, "colors.accent"));
+    try testing.expectEqual(1, users.of(ctx, "colors.paper"));
+    try testing.expectEqualStrings("colors.accent", users.sunFill(ctx).string);
+
+    // Unsaved edits to other values break the bindings, as a save would.
+    _ = try expectApplied(try h.send(try h.a().print(
+        \\{{"message":"","operations":[{{"op":"update","layer":"{d}","fill":"#000000"}},{{"op":"set_canvas","width":null,"height":null,"background":"#FFFFFF"}}]}}
+    , .{sun})), 2);
+    ctx = try contextJson(h);
+    try testing.expectEqual(0, users.of(ctx, "colors.accent"));
+    try testing.expectEqual(0, users.of(ctx, "colors.paper"));
+    try testing.expect(users.sunFill(ctx) == .null);
+
+    // Undo back to the tokens' values binds them again.
+    try testing.expect(try d.undo());
+    ctx = try contextJson(h);
+    try testing.expectEqual(1, users.of(ctx, "colors.accent"));
+    try testing.expectEqual(1, users.of(ctx, "colors.paper"));
+    try testing.expectEqualStrings("colors.accent", users.sunFill(ctx).string);
+}
+
 test "a new frame visualizing every token applies as one undo step and keeps the file's tokens" {
     const h = try openComponents();
     defer h.deinit();

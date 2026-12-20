@@ -1640,12 +1640,20 @@ pub fn propInfo(src: *Source, id: Id, key: Key) ?PropInfo {
     return .{ .origin = .default };
 }
 
-/// The token that `key` of the artboard refers to, such as "colors.paper" for its
-/// background, or null when it sets a plain value or nothing.
-pub fn artboardToken(src: *Source, key: Key) ?PropInfo {
+/// The token that `key` of the artboard refers to, such as "colors.paper" for
+/// its background, as saving now would write it: null for a plain value or
+/// nothing, and once `doc` has a value the token does not give.
+pub fn artboardToken(src: *Source, doc: *const Document, key: Key) ?PropInfo {
     const n = src.artboard() orelse return null;
     const p = n.prop(key) orelse return null;
     if (p.value != .ref) return null;
+    const now: Value = switch (key) {
+        .width => .{ .number = doc.width },
+        .height => .{ .number = doc.height },
+        .background => .{ .color = doc.background },
+        else => return null,
+    };
+    if (!evalValue(src, p.value).equals(now, key)) return null;
     return .{ .origin = .own, .token_group = p.value.ref.group, .token_name = p.value.ref.name };
 }
 
