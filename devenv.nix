@@ -1,6 +1,7 @@
 { pkgs, lib, ... }:
 
 {
+  dotenv.enable = true;
   languages.zig = {
     enable = true;
     package = import ./nix/zig.nix pkgs;
