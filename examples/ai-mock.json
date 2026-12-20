@@ -1,0 +1,122 @@
+[
+ {
+  "delay_ms": 2500,
+  "body": {
+   "id": "resp_mock",
+   "object": "response",
+   "status": "completed",
+   "output": [
+    {
+     "id": "msg_mock",
+     "type": "message",
+     "status": "completed",
+     "role": "assistant",
+     "content": [
+      {
+       "type": "output_text",
+       "text": "{\"message\": \"Made the sun amber and 25% bigger, keeping its center.\", \"operations\": [{\"op\": \"update\", \"layer\": \"3\", \"fill\": \"#F2A541\", \"x\": 720, \"y\": 140, \"width\": 400, \"height\": 400}]}",
+       "annotations": []
+      }
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "delay_ms": 2000,
+  "body": {
+   "id": "resp_mock",
+   "object": "response",
+   "status": "completed",
+   "output": [
+    {
+     "id": "msg_mock",
+     "type": "message",
+     "status": "completed",
+     "role": "assistant",
+     "content": [
+      {
+       "type": "output_text",
+       "text": "{\"message\": \"Added the caption \\u201cGolden hour, every hour\\u201d centered under the hill.\", \"operations\": [{\"op\": \"create\", \"kind\": \"text\", \"parent\": \"1\", \"name\": \"Caption\", \"x\": 700, \"y\": 660, \"width\": 440, \"height\": 24, \"fill\": \"#6B645A\", \"text\": \"Golden hour, every hour\", \"font_size\": 18, \"align\": \"center\"}]}",
+       "annotations": []
+      }
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "delay_ms": 1500,
+  "body": {
+   "id": "resp_mock",
+   "object": "response",
+   "status": "completed",
+   "output": [
+    {
+     "id": "msg_mock",
+     "type": "message",
+     "status": "completed",
+     "role": "assistant",
+     "content": [
+      {
+       "type": "output_text",
+       "text": "{\"message\": \"All six text layers use the editor's own font, from 14 pt (the footnote) to 64 pt (the title). None sets a font family.\", \"operations\": []}",
+       "annotations": []
+      }
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "delay_ms": 6000,
+  "body": {
+   "id": "resp_mock",
+   "object": "response",
+   "status": "completed",
+   "output": [
+    {
+     "id": "msg_mock",
+     "type": "message",
+     "status": "completed",
+     "role": "assistant",
+     "content": [
+      {
+       "type": "output_text",
+       "text": "{\"message\": \"Made the button coral.\", \"operations\": [{\"op\": \"update\", \"layer\": \"9\", \"fill\": \"#FF6B4A\"}]}",
+       "annotations": []
+      }
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "delay_ms": 4000,
+  "body": {
+   "id": "resp_mock",
+   "object": "response",
+   "status": "completed",
+   "output": [
+    {
+     "id": "msg_mock",
+     "type": "message",
+     "status": "completed",
+     "role": "assistant",
+     "content": [
+      {
+       "type": "output_text",
+       "text": "{\"message\": \"Made the button coral.\", \"operations\": [{\"op\": \"update\", \"layer\": \"9\", \"fill\": \"#FF6B4A\"}]}",
+       "annotations": []
+      }
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "status": 429,
+  "delay_ms": 1000,
+  "body": {}
+ }
+]
