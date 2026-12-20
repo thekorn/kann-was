@@ -231,6 +231,9 @@ const Value = union(enum) {
 const Prop = struct {
     key: Key,
     value: Value,
+    /// The token reference a save replaced with a literal, so an undo back
+    /// to the token's value before the next save binds it again.
+    detached: ?Value = null,
     comments: []const []const u8 = &.{},
     line: usize = 0,
 };
@@ -1087,7 +1090,14 @@ const Merge = struct {
     /// inherited value that already gives it.
     fn apply(m: *Merge, e: *Entry, key: Key, want: Value) Allocator.Error!void {
         if (e.head.prop(key)) |p| {
-            if (!evalValue(m.src, p.value).equals(want, key)) p.value = try m.persist(want);
+            if (evalValue(m.src, p.value).equals(want, key)) return;
+            if (p.detached) |ref| if (evalValue(m.src, ref).equals(want, key)) {
+                p.value = ref;
+                p.detached = null;
+                return;
+            };
+            if (p.value == .ref) p.detached = p.value;
+            p.value = try m.persist(want);
         } else if (!m.inherited(e, key).equals(want, key)) {
             try e.head.props.append(m.src.arena(), .{ .key = key, .value = try m.persist(want) });
         }
@@ -1958,6 +1968,45 @@ test "an edited instance label is overridden on that instance only" {
     try testing.expectEqualStrings("Later", r.shape("label", 2).text);
     try testing.expectEqualStrings("OK", r.shape("label", 1).text);
     try testing.expectEqualStrings("Button", r.shape("label", 0).text);
+}
+
+test "a token binding survives unrelated edits and undo, and a new color detaches it" {
+    var l = try Loaded.open(sample, null);
+    defer l.deinit();
+    const card = l.id("card", 0);
+    try l.doc.moveBy(card, 5, 0);
+    (try l.doc.edit(card)).opacity = 0.5;
+    try l.doc.setName(l.id("ok", 0), "Okay");
+    _ = try l.doc.undo();
+    const edited = try l.save();
+    defer testing.allocator.free(edited);
+    try expectContains(edited, "  fill: colors.accent,\n  opacity: 0.5\n");
+    // Tokens nothing refers to directly stay too.
+    try expectContains(edited, "  coral: #FF6B4A,\n");
+
+    // Setting the color the token already gives keeps the binding.
+    (try l.doc.edit(card)).fill = Color.hex(0xFF6B4A);
+    const same = try l.save();
+    defer testing.allocator.free(same);
+    try testing.expectEqualStrings(edited, same);
+
+    // A different color replaces the reference with that color.
+    (try l.doc.edit(card)).fill = Color.hex(0x000000);
+    const detached = try l.save();
+    defer testing.allocator.free(detached);
+    try expectContains(detached, "  fill: #000000,\n");
+
+    // Undoing that edit after the save binds the token again.
+    _ = try l.doc.undo();
+    const undone = try l.save();
+    defer testing.allocator.free(undone);
+    try testing.expectEqualStrings(edited, undone);
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try testing.expectEqual(Color.hex(0xFF6B4A), r.shape("card", 0).fill.?);
 }
 
 test "editing the component reaches every instance that did not override it" {
