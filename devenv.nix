@@ -17,7 +17,7 @@
   # On Linux, NanoUI loads these with dlopen when the window opens, as in
   # nix/package.nix. `just run-app` puts them on LD_LIBRARY_PATH for the editor
   # only, so the rest of the shell keeps the system's libraries.
-  env.KANN_WAS_LIBRARY_PATH = lib.optionalString pkgs.stdenv.isLinux (
+  env.KANN_WAS_LIBRARY_PATH = lib.optionalString pkgs.stdenv.hostPlatform.isLinux (
     lib.makeLibraryPath [ pkgs.gtk4 pkgs.glib pkgs.libGL pkgs.libx11 ]
   );
 
@@ -36,7 +36,7 @@
   ''
   # Zig skips the macOS SDK lookup when these are set and then cannot find
   # libobjc or the system frameworks, so let it find the SDK itself.
-  + lib.optionalString pkgs.stdenv.isDarwin ''
+  + lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
     unset NIX_CFLAGS_COMPILE NIX_LDFLAGS
   '';
 
