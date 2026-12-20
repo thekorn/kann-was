@@ -36,6 +36,41 @@ Write a message and click Commit, or press Enter. The commit holds the design fi
 
 When the design's folder isn't in a repository, Changes offers Start tracking, which runs `git init` in that folder after you confirm. It adds and commits nothing. kann-was runs the `git` on your `PATH` and uses its configuration, so set `user.name` and `user.email` before the first commit. Push with git as usual. The web editor doesn't track designs in git.
 
+## Changing designs with AI
+
+Describe a change in words and the desktop editor asks OpenAI to make it on the canvas. It works on text you type. There is no voice input.
+
+Start the editor with your OpenAI API key in its environment:
+
+```sh
+OPENAI_API_KEY=sk-… kann-was design.kannwas
+OPENAI_API_KEY=sk-… just run-app design.kannwas   # from a checkout
+```
+
+The editor reads the key once at startup and keeps it in memory only: never in a file, the design or the logs. Without it, the chat says how to set it and sends nothing. The model is `gpt-6.3-astra` ([OpenAI's model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)), and `OPENAI_MODEL` picks another one that supports Structured Outputs on the Responses API.
+
+Open the chat with **Ask AI** in the bottom bar, the sparkle button beside a selection, or Ctrl+J (⌘J on macOS). Write what you want and press Enter. Shift+Enter starts a new line:
+
+- "Make the sun amber and a bit bigger"
+- "Add a caption under the hill"
+- "Which fonts does this design use?"
+
+The line under the message field shows what a request is about: the selected layers, or the whole design when nothing is selected. Follow-ups such as "now make it bolder" work, because the chat sends the earlier turns about the open design with each request.
+
+**What leaves your computer:** nothing while you type. When you press Send, the editor sends OpenAI your message, the earlier messages and replies about this design, and a description of the design as it is at that moment. The description holds the selected layers in full, every layer with its position and style (the top levels only, past 400 layers), and the text you are typing on the canvas. It names the design's file, but not its folder. Requests ask OpenAI not to store them (`store: false`).
+
+While a request runs, the chat counts the seconds and the layers it is about show "AI is working…". You can keep working, and the round button stops the request. The reply then applies as one undo step: Undo in the chat, the toolbar's undo or Ctrl+Z on the canvas take all of it back at once. A question gets an answer and changes nothing. If OpenAI's operations don't fit the design, nothing changes, and the chat says why. AI edits stay unsaved until you save.
+
+The editor doesn't apply a reply when you changed the design while it was on its way. That covers an edit, an undo, or another design you opened. It also doesn't apply a reply to a request you stopped. The chat says so, and you can send the request again. Selecting other layers doesn't count as a change. The chat can only change the design: it has no access to files, git or anything else on your computer.
+
+To try the chat without a key, start it on the example design with the recorded replies in `examples/ai-mock.json`. The chat then shows **Mock replies** and makes no network request:
+
+```sh
+KANN_WAS_AI_MOCK=examples/ai-mock.json just run-app
+```
+
+Select the sun and send any message. The replies come in order, whatever you write: the sun turns amber, a caption appears, a question about fonts gets an answer, two slow replies let you try Stop and editing while a request runs, and the last one is OpenAI's rate limit. The web editor has no AI chat.
+
 ## Logs
 
 The desktop editor writes errors to stderr, one line each, and stays quiet otherwise. When git fails, the line names the command, the folder it ran in, git's exit code and git's own message, which the Changes panel shows too:
@@ -51,7 +86,7 @@ kann-was --verbose design.kannwas
 just run-app --verbose design.kannwas   # from a checkout
 ```
 
-Logs name files, folders and git's messages. They never hold a design's contents, a diff or a commit message. With `--mcp` the editor prints the socket path either way.
+Logs name files, folders and git's messages. They never hold a design's contents, a diff or a commit message. For the AI chat they say how a request went, such as "AI request sent with 2 earlier turns and 1 selected layers" or "AI request failed: rate_limited". They never hold the API key, your messages or the replies. With `--mcp` the editor prints the socket path either way.
 
 ## Web editor
 
