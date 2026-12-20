@@ -117,7 +117,7 @@ pub const tools: []const Tool = &.{
         .name = "list_tokens",
         .title = "List design tokens",
         .description =
-        \\Lists the token groups of the v2 file and their tokens: colors, numbers and strings that layer properties refer to as "group.name". Each token gives its resolved value, the token it aliases if any, and the layers and properties that use it.
+        \\Lists the token groups of the v2 file and their tokens: colors, numbers and strings that layer properties refer to as "group.name". Each token gives its resolved value, the token it aliases if any, and the layers and properties that use it, with a null `id` for the artboard.
         ,
         .input_schema =
         \\{"type":"object","properties":{
@@ -780,7 +780,8 @@ fn findLayers(c: *Ctx) Ctx.Error!void {
 }
 
 /// One property of one layer that refers to a token.
-const Use = struct { token: []const u8, id: Id, property: []const u8, origin: source.Origin };
+/// `id` is null for the artboard.
+const Use = struct { token: []const u8, id: ?Id, property: []const u8, origin: source.Origin };
 
 fn listTokens(c: *Ctx) Ctx.Error!void {
     const live = c.live;
@@ -795,6 +796,9 @@ fn listTokens(c: *Ctx) Ctx.Error!void {
         const p = source.propInfo(live.source, s.id, key) orelse break;
         if (p.token_name.len == 0) continue;
         try uses.append(c.arena, .{ .token = try tokenRef(c, p.token_group, p.token_name), .id = s.id, .property = fieldName(key), .origin = p.origin });
+    };
+    for ([_]Key{ .width, .height, .background }) |key| if (source.artboardToken(live.source, key)) |p| {
+        try uses.append(c.arena, .{ .token = try tokenRef(c, p.token_group, p.token_name), .id = null, .property = fieldName(key), .origin = p.origin });
     };
 
     const jw = &c.jw;
@@ -839,7 +843,7 @@ fn listTokens(c: *Ctx) Ctx.Error!void {
             for (uses.items) |u| if (std.mem.eql(u8, u.token, ref)) {
                 try jw.beginObject();
                 try jw.objectField("id");
-                try jw.write(u.id);
+                try writeOptId(c, u.id);
                 try jw.objectField("property");
                 try jw.write(u.property);
                 try jw.objectField("origin");

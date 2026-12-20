@@ -1640,6 +1640,15 @@ pub fn propInfo(src: *Source, id: Id, key: Key) ?PropInfo {
     return .{ .origin = .default };
 }
 
+/// The token that `key` of the artboard refers to, such as "colors.paper" for its
+/// background, or null when it sets a plain value or nothing.
+pub fn artboardToken(src: *Source, key: Key) ?PropInfo {
+    const n = src.artboard() orelse return null;
+    const p = n.prop(key) orelse return null;
+    if (p.value != .ref) return null;
+    return .{ .origin = .own, .token_group = p.value.ref.group, .token_name = p.value.ref.name };
+}
+
 /// The origin of a value written on `n`, one of the nodes of `e`. Anything
 /// written past the head, even an override inside a component, comes with
 /// that component.
