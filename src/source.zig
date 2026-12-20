@@ -1649,6 +1649,47 @@ pub fn artboardToken(src: *Source, key: Key) ?PropInfo {
     return .{ .origin = .own, .token_group = p.value.ref.group, .token_name = p.value.ref.name };
 }
 
+/// A token by its group and name, such as colors.accent.
+pub const TokenRef = struct { group: []const u8, name: []const u8 };
+
+/// The tokens behind `s`'s current value for `key`, in order: the one the
+/// layer refers to (own, override or component, as `propInfo` finds it),
+/// then each alias, such as colors.accent then colors.coral. As saving now
+/// would write it: empty for a plain value, and once an edit left a value
+/// the reference does not give; undo back to its value brings it back,
+/// even past a save. Allocates from `a`.
+pub fn tokenChain(src: *Source, a: Allocator, s: Shape, key: Key) Allocator.Error![]TokenRef {
+    const info = propInfo(src, s.id, key) orelse return &.{};
+    const e = src.entries.get(s.id).?;
+    const now = shapeValue(s, key, 0, 0);
+    var ref: Ref = .{ .group = info.token_group, .name = info.token_name };
+    // As `Merge.sync` and `apply` decide. A position is relative to a
+    // parent that may have moved too, so it keeps its token only while
+    // unchanged.
+    const kept = switch (key) {
+        .left => s.x == e.base.x,
+        .top => s.y == e.base.y,
+        else => ref.name.len > 0 and evalValue(src, .{ .ref = ref }).equals(now, key),
+    };
+    if (ref.name.len == 0 or !kept) {
+        if (isLocal(key)) return &.{};
+        const p = e.head.prop(key) orelse return &.{};
+        const d = p.detached orelse return &.{};
+        if (!evalValue(src, d).equals(now, key)) return &.{};
+        ref = d.ref;
+    }
+    var out: std.ArrayList(TokenRef) = .empty;
+    while (true) {
+        try out.append(a, .{ .group = ref.group, .name = ref.name });
+        const t = src.findTop(ref.group).?.group.find(ref.name).?;
+        if (t.value != .ref) break;
+        // Cycles fail when the source is read.
+        if (t.value.ref.group.len > 0) ref.group = t.value.ref.group;
+        ref.name = t.value.ref.name;
+    }
+    return out.toOwnedSlice(a);
+}
+
 /// The origin of a value written on `n`, one of the nodes of `e`. Anything
 /// written past the head, even an override inside a component, comes with
 /// that component.

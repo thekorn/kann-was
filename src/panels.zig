@@ -4,7 +4,7 @@
 //! every change can be undone.
 //!
 //!     state.panels.layers(c, &state.doc);     // left panel
-//!     state.panels.inspector(c, &state.doc);  // right sidebar
+//!     state.panels.inspector(c, &state.doc, state.source);  // right sidebar
 //!
 //! A typing burst in one field, a slider drag or a scrub of a field's label
 //! is one undo step: the step starts at the first real change (a click into
@@ -14,6 +14,7 @@ const std = @import("std");
 const ui = @import("nanoui").ui;
 const document = @import("document.zig");
 const theme = @import("theme.zig");
+const source = @import("source.zig");
 
 const Document = document.Document;
 const Shape = document.Shape;
@@ -202,7 +203,9 @@ pub const Panels = struct {
 
     /// The properties of the selection; the primary shape's values are
     /// shown and edits apply to every selected shape. Fills its parent.
-    pub fn inspector(p: *Panels, c: *ui.Context, doc: *Document) void {
+    /// Under a value that comes from a design token, `src` names the token
+    /// and the aliases it resolves through.
+    pub fn inspector(p: *Panels, c: *ui.Context, doc: *Document, src: *source.Source) void {
         ui.column(c, .{ .width = .fill, .height = .fill });
         defer ui.end(c);
 
@@ -251,23 +254,33 @@ pub const Panels = struct {
 
         section(c, "Size");
         p.numberField(c, doc, .w, "Width", s.w, &focused);
+        tokenRow(c, src, s.*, .width);
         p.numberField(c, doc, .h, "Height", s.h, &focused);
+        tokenRow(c, src, s.*, .height);
         section(c, "Position");
         p.numberField(c, doc, .x, "X", s.x, &focused);
+        tokenRow(c, src, s.*, .left);
         p.numberField(c, doc, .y, "Y", s.y, &focused);
+        tokenRow(c, src, s.*, .top);
 
         section(c, "Appearance");
         p.opacityRow(c, doc, s.opacity);
-        if (kind == .rect) p.numberField(c, doc, .radius, "Radius", s.corner_radius, &focused);
+        tokenRow(c, src, s.*, .opacity);
+        if (kind == .rect) {
+            p.numberField(c, doc, .radius, "Radius", s.corner_radius, &focused);
+            tokenRow(c, src, s.*, .corner_radius);
+        }
 
         section(c, if (kind == .text) "Color" else "Fill");
-        p.fillRows(c, doc, s.fill, &focused);
+        p.fillRows(c, doc, s.fill, tokenChain(c, src, s.*, .fill), &focused);
 
         if (kind == .text) {
             section(c, "Text");
             if (p.textInput(c, doc, .text, s.text, .{ .placeholder = "Text", .multiline = true, .max_lines = 6 })) |v| p.apply(doc, .text, .{ .str = v });
             if (p.focus == .text) focused = .text;
+            tokenRow(c, src, s.*, .contents);
             p.numberField(c, doc, .font_size, "Font size", s.font_size, &focused);
+            tokenRow(c, src, s.*, .font_size);
             alignRow(c, doc, s.text_align);
         }
 
@@ -341,7 +354,7 @@ pub const Panels = struct {
         ui.end(c);
     }
 
-    fn fillRows(p: *Panels, c: *ui.Context, doc: *Document, fill: ?document.Color, focused: *?Field) void {
+    fn fillRows(p: *Panels, c: *ui.Context, doc: *Document, fill: ?document.Color, tokens: []const source.TokenRef, focused: *?Field) void {
         if (fill) |col| {
             ui.row(c, .{ .width = .fill, .gap = 8, .align_items = .center });
             const frame = c.open(.{ .direction = .row, .grow = 1, .width = .{ .px = 0 }, .height = .{ .px = theme.row_height }, .padding = .{ .left = 6, .right = 8 }, .gap = 8, .align_items = .center, .radius = theme.radius, .background = theme.input_bg, .border = theme.input_bg }, null);
@@ -359,6 +372,7 @@ pub const Panels = struct {
             ui.end(c);
             if (iconButton(c, "minus", "Remove fill", true)) p.apply(doc, .fill, .{ .color = null });
             ui.end(c);
+            tokenChips(c, tokens);
 
             ui.row(c, .{ .width = .fill, .gap = 6, .padding = .{ .top = 2 } });
             for (fill_presets) |hex| {
@@ -525,6 +539,30 @@ fn setAlign(doc: *Document, a: document.TextAlign) void {
     }
 }
 
+/// The tokens behind `s`'s value for `key`, for this frame.
+fn tokenChain(c: *ui.Context, src: *source.Source, s: Shape, key: source.Key) []const source.TokenRef {
+    return source.tokenChain(src, c.alloc(), s, key) catch &.{};
+}
+
+/// Names the token behind `s`'s value for `key`, if any, under its field.
+fn tokenRow(c: *ui.Context, src: *source.Source, s: Shape, key: source.Key) void {
+    tokenChips(c, tokenChain(c, src, s, key));
+}
+
+/// The token a value refers to, then each alias in the order it resolves,
+/// such as colors.accent → colors.coral. Nothing for a plain value.
+fn tokenChips(c: *ui.Context, tokens: []const source.TokenRef) void {
+    if (tokens.len == 0) return;
+    ui.row(c, .{ .width = .fill, .gap = 5, .align_items = .center, .padding = .{ .bottom = 2 } });
+    defer ui.end(c);
+    for (tokens, 0..) |t, i| {
+        if (i > 0) ui.icon(c, "arrow.right", .{ .size = 10, .color = theme.muted });
+        ui.row(c, .{ .padding = .xy(7, 3), .radius = 5, .background = theme.accent.alpha(0.1) });
+        ui.text(c, c.print("{s}.{s}", .{ t.group, t.name }), .{ .size = theme.font_size - 1, .mono = true, .color = theme.accent });
+        ui.end(c);
+    }
+}
+
 fn iconButton(c: *ui.Context, name: []const u8, tip: []const u8, enabled: bool) bool {
     return iconButtonRotated(c, name, tip, enabled, 0);
 }
@@ -673,6 +711,7 @@ const testing = std.testing;
 /// The two sidebars around an empty canvas, as the app lays them out.
 const Host = struct {
     doc: Document,
+    source: *source.Source,
     panels: Panels = .{},
 
     fn view(h: *Host, c: *ui.Context) void {
@@ -684,12 +723,21 @@ const Host = struct {
         ui.column(c, .{ .grow = 1, .height = .fill });
         ui.end(c);
         ui.column(c, .{ .width = .{ .px = theme.inspector_width }, .height = .fill, .background = theme.panel_bg });
-        h.panels.inspector(c, &h.doc);
+        h.panels.inspector(c, &h.doc, h.source);
         ui.end(c);
     }
 
     fn init(t: *ui.Tester, h: *Host) !void {
-        h.* = .{ .doc = try Document.example(testing.allocator) };
+        const doc = try Document.example(testing.allocator);
+        h.* = .{ .doc = doc, .source = try source.Source.create(testing.allocator) };
+        try t.init(testing.allocator, .init(h, view), .{ .width = 900, .height = 640 });
+        t.settle(0.2);
+    }
+
+    /// Opens a design written after its `kannwas 2` line.
+    fn open(t: *ui.Tester, h: *Host, text: []const u8) !void {
+        const doc, const src = try source.read(testing.allocator, text, 2, null);
+        h.* = .{ .doc = doc, .source = src };
         try t.init(testing.allocator, .init(h, view), .{ .width = 900, .height = 640 });
         t.settle(0.2);
     }
@@ -698,6 +746,7 @@ const Host = struct {
         t.deinit();
         h.panels.deinit();
         h.doc.deinit();
+        h.source.destroy();
     }
 
     fn id(h: *Host, name: []const u8) Id {
@@ -823,6 +872,66 @@ fn retype(t: *ui.Tester, shown: []const u8, text: []const u8) !void {
     t.doubleClick(r.x + r.w / 2, r.y + r.h / 2);
     t.typeText(text);
     t.frame();
+}
+
+test "the inspector names the tokens behind a value in the order they resolve, until an edit replaces them" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.open(&t, &h,
+        \\colors = tokens {coral: #FF6B4A, accent: coral}
+        \\brand = tokens {primary: colors.accent}
+        \\sizes = tokens {radius: 12}
+        \\copy = tokens {title: "Hi", confirm: "Go"}
+        \\button = frame {
+        \\  left: 0, top: 600, width: 100, height: 40, fill: brand.primary, corner-radius: sizes.radius
+        \\  label = text {width: 100, height: 20, contents: copy.title}
+        \\}
+        \\sun = ellipse {left: 500, top: 100, width: 320, height: 320, fill: colors.accent}
+        \\ok = frame : button {
+        \\  label {contents: copy.confirm}
+        \\}
+        \\
+    );
+    defer Host.deinit(&t, &h);
+
+    try h.doc.select(h.id("sun"));
+    t.settle(0.2);
+    const accent = t.findText("colors.accent") orelse return error.TestNoToken;
+    const coral = t.findText("colors.coral") orelse return error.TestNoAlias;
+    try testing.expect(accent.x < coral.x and accent.y == coral.y);
+    try testing.expect(!t.hasText("brand.primary")); // the 320s are plain
+
+    // Another color replaces the reference, also in a save; undoing
+    // brings it back, as the next save would.
+    try retype(&t, "FF6B4A", "3B82F6");
+    t.key(.enter);
+    t.settle(0.2);
+    try testing.expect(!t.hasText("colors.accent") and !t.hasText("colors.coral"));
+    var saved: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer saved.deinit();
+    try source.write(h.source, &h.doc, &saved.writer);
+    t.settle(0.2);
+    try testing.expect(!t.hasText("colors.accent"));
+    _ = try h.doc.undo();
+    t.settle(0.2);
+    try testing.expect(t.hasText("colors.accent") and t.hasText("colors.coral"));
+
+    // An instance takes its component's tokens, across groups.
+    try h.doc.select(h.id("ok"));
+    t.settle(0.2);
+    const order = [_][]const u8{ "brand.primary", "colors.accent", "colors.coral" };
+    for (order[1..], order[0..2]) |later, earlier| try testing.expect(t.findText(earlier).?.x < t.findText(later).?.x);
+    try testing.expect(t.hasText("sizes.radius"));
+
+    // Its part shows its own override, not the component's token.
+    var label: Id = 0;
+    for (h.doc.shapes.items) |s| if (std.mem.eql(u8, s.name, "label")) {
+        label = s.id;
+    };
+    try h.doc.select(label);
+    t.settle(0.2);
+    try testing.expectEqualStrings("Go", h.doc.find(label).?.text);
+    try testing.expect(t.hasText("copy.confirm") and !t.hasText("copy.title"));
 }
 
 test "a typed hex color fills every selected shape; it keeps only hex digits" {

@@ -176,7 +176,7 @@ pub const App = struct {
         if (slide > 0) {
             ui.key(c, "inspector-panel");
             const panel = ui.div(c).fixed().layer(20).offset(right, 0).w(theme.inspector_width).hFull().bg(theme.panel_bg).border(theme.border).pt(64).occlude();
-            s.panels.inspector(c, &s.doc);
+            s.panels.inspector(c, &s.doc, s.source);
             panel.end();
         }
         if (s.changes_open) {
