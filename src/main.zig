@@ -43,8 +43,13 @@ fn run(init: nanoui.Init) !void {
     std.log.info("kann-was starting with {s}, MCP access {s}", .{ design orelse "the example design", if (mcp) "on" else "off" });
     const app = try nanoui.App.create(init, .{ .name = "kann-was" });
     defer app.destroy();
+    // git runs on an Io of the app's own: on macOS `app.io` comes from
+    // the precompiled nanoui runtime, whose reads of git's output fail.
+    var git_io: std.Io.Threaded = .init(app.gpa, .{ .environ = minimal.environ });
+    defer git_io.deinit();
     var state = try App.init(app.gpa, app.io);
     defer state.deinit();
+    state.git_io = git_io.io();
     if (design) |path| state.openPath(path);
     state.window = try app.newWindow(.{
         .title = "kann-was",

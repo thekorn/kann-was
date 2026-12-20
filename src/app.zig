@@ -27,6 +27,9 @@ pub const Action = enum { new, open, save, save_as, export_svg, commit, start_tr
 pub const App = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
+    /// The Io that runs git, `io` unless main sets another: under the nanoui
+    /// precompiled runtime on macOS, `io` can't read a child process's output.
+    git_io: std.Io,
     window: ?*nanoui.Window = null,
 
     doc: Document,
@@ -74,7 +77,7 @@ pub const App = struct {
     pub fn init(gpa: std.mem.Allocator, io: std.Io) !App {
         var doc = try Document.example(gpa);
         errdefer doc.deinit();
-        return .{ .gpa = gpa, .io = io, .doc = doc, .source = try storage.newSource(gpa) };
+        return .{ .gpa = gpa, .io = io, .git_io = io, .doc = doc, .source = try storage.newSource(gpa) };
     }
 
     pub fn deinit(s: *App) void {
@@ -278,7 +281,7 @@ pub const App = struct {
 
     /// Reads the saved design's git status again.
     pub fn refreshChanges(s: *App) void {
-        s.changes.refresh(s.io, s.gpa, s.path);
+        s.changes.refresh(s.git_io, s.gpa, s.path);
     }
 
     fn toggleInspector(s: *App, c: *ui.Context) void {
@@ -641,7 +644,7 @@ pub const App = struct {
                 });
                 if (r.button != 1) return;
                 var diag: git.Diagnostics = .{};
-                git.startTracking(s.io, s.gpa, path, &diag) catch |e| {
+                git.startTracking(s.git_io, s.gpa, path, &diag) catch |e| {
                     s.refreshChanges();
                     return s.changes.fail("Couldn't start tracking", e, &diag);
                 };
@@ -657,7 +660,7 @@ pub const App = struct {
         const path = s.path orelse return;
         if (s.dirty()) return s.changes.note(true, "Save first: a commit takes the saved design.", .{});
         var diag: git.Diagnostics = .{};
-        const done = git.commit(s.io, s.gpa, path, s.changes.messageText(), &diag) catch |e| {
+        const done = git.commit(s.git_io, s.gpa, path, s.changes.messageText(), &diag) catch |e| {
             s.refreshChanges();
             return s.changes.fail("Couldn't commit", e, &diag);
         };
