@@ -391,7 +391,11 @@ pub const App = struct {
         }
         var fb = s.cv.feedback(&s.doc);
         if (fb.edit_text) |id| if (s.editing != id) s.startEdit(id);
-        if (it.hovered or s.pressing) c.cursor = cursorFor(fb.cursor) else {
+        const bar_at = s.selectionBarAt(c, fb);
+        if (it.hovered or s.pressing) c.cursor = cursorFor(fb.cursor);
+        if (!it.hovered and !s.pressing or (bar_at != null and approaching(fb.selection.?, bar_at.?, s.cv.pointer))) {
+            // Nothing to measure to off the canvas, nor on the way from the
+            // selection to its bar, where layers below would flash guides.
             fb.hover = null;
             fb.measure = .{};
         }
@@ -404,18 +408,8 @@ pub const App = struct {
         s.chat.progressBadge(s, c);
         box.end();
 
-        // The bar would cover the guides measuring to a hovered shape.
-        if (s.pressing or s.editing != null or s.cv.space or s.cv.tool != .select or fb.measure.shown()) return;
-        const selection = fb.selection orelse return;
-        const width = 262;
-        const left = s.workspace.x + 64;
-        const right = s.workspace.x + s.workspace.w - theme.margin;
-        if (right - left < width or selection.x > right or selection.x + selection.w < left) return;
-        const x = std.math.clamp(selection.x + (selection.w - width) / 2, left, right - width);
-        const below = selection.y + selection.h + 10;
-        const y = if (below < c.size.h - 100) below else selection.y - 46;
-        if (y < 64 or y > c.size.h - 100) return;
-        const quick = island(c, "selection", x, y).row().size(width, 36).itemsCenter().pr(3).roundedFull().layer(15);
+        const at = bar_at orelse return;
+        const quick = island(c, "selection", at.x, at.y).row().size(at.w, at.h).itemsCenter().pr(3).roundedFull().layer(15);
         const arrange = ui.div(c).grow();
         panels_mod.arrangeBar(c, &s.doc);
         arrange.end();
@@ -425,6 +419,22 @@ pub const App = struct {
         }
         if (iconButton(c, "properties", icons.settings, "Inspector (Shift+E)", if (s.inspector_open) .active else .normal)) s.toggleInspector(c);
         quick.end();
+    }
+
+    /// Where the bar of actions for the selection goes: under it, or above
+    /// it near the bottom; null while it would be in the way or off screen.
+    fn selectionBarAt(s: *const App, c: *const ui.Context, fb: canvas.Feedback) ?ui.Rect {
+        if (s.pressing or s.editing != null or s.cv.space or s.cv.tool != .select) return null;
+        const selection = fb.selection orelse return null;
+        const width = 262;
+        const left = s.workspace.x + 64;
+        const right = s.workspace.x + s.workspace.w - theme.margin;
+        if (right - left < width or selection.x > right or selection.x + selection.w < left) return null;
+        const x = std.math.clamp(selection.x + (selection.w - width) / 2, left, right - width);
+        const below = selection.y + selection.h + 10;
+        const y = if (below < c.size.h - 100) below else selection.y - 46;
+        if (y < 64 or y > c.size.h - 100) return null;
+        return .{ .x = x, .y = y, .w = width, .h = 36 };
     }
 
     fn mods(s: *const App, c: *const ui.Context) canvas.Mods {
@@ -858,6 +868,16 @@ fn namedCode(k: anytype) ?u21 {
         .escape => Key.escape,
         else => null,
     };
+}
+
+/// Whether `p` is on its way from the selection to the bar of actions at
+/// `bar`: past the selection's edge, within the box spanning both, which
+/// holds every straight path between them, or a little around the bar.
+fn approaching(selection: canvas.Rect, bar_at: ui.Rect, p: Vec2) bool {
+    if (selection.contains(p)) return false;
+    const slack = 16;
+    const around: canvas.Rect = .{ .x = bar_at.x - slack, .y = bar_at.y - slack, .w = bar_at.w + 2 * slack, .h = bar_at.h + 2 * slack };
+    return around.merge(selection).contains(p);
 }
 
 fn stem(name: []const u8) []const u8 {

@@ -777,7 +777,7 @@ test "hovering a shape with another selected shows the distance, and only until 
     t.move(b.x + b.w * 0.8, b.y + b.h * 0.15);
     t.settle(0.1);
     try std.testing.expect(t.hasText("136"));
-    try std.testing.expect(findIcon(&t, "chevron.up") == null); // the selection bar makes way
+    try std.testing.expect(findIcon(&t, "chevron.up") != null); // the selection bar stays
     _ = t.shortcut(.{ .key = '=', .cmd = true });
     const z = onScreen(&state, button);
     t.move(z.x + z.w * 0.8, z.y + z.h * 0.15);
@@ -1084,4 +1084,85 @@ test "the AI chat header names the model requests go to" {
     t.settle(0.2);
     try std.testing.expect(t.hasText("OpenAI"));
     try std.testing.expect(t.hasText("gpt-from-env"));
+}
+
+/// The sparkle in the bar of actions under or over the selection, not the
+/// Ask AI button in the bottom bar.
+fn selectionSparkle(t: *ui.Tester) ?ui.Rect {
+    const sparkle = @import("chat.zig").icons.sparkle;
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .image => |i| switch (i.source) {
+            .encoded => |bytes| if (bytes.ptr == sparkle.ptr and n.rect.y < t.ctx.size.h - 80) return n.rect,
+            else => {},
+        },
+        else => {},
+    };
+    return null;
+}
+
+/// Whether a spacing guide's label, a bare number, is on screen.
+fn hasDistanceLabel(t: *ui.Tester) bool {
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .text => |x| if (std.fmt.parseFloat(f32, x.str) catch null != null) return true,
+        else => {},
+    };
+    return false;
+}
+
+test "the selection's actions stay put on the way to them across other layers" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const sun = try named(&state, "Sun");
+    try state.doc.select(sun);
+    t.settle(0.1);
+    const r = onScreen(&state, sun);
+
+    // Straight down, diagonally from a corner, and in tiny steps: the path
+    // crosses Hill and Halo, but the bar never moves or hides, and no
+    // guides flash on the way.
+    const starts = [_][2]f32{ .{ r.x + r.w / 2, r.y + r.h / 2 }, .{ r.x + r.w * 0.15, r.y + r.h * 0.7 }, .{ r.x + r.w * 0.9, r.y + r.h * 0.6 } };
+    for (starts, [_]f32{ 40, 40, 400 }) |from, steps| {
+        t.move(from[0], from[1]);
+        t.settle(0.1);
+        const target = selectionSparkle(&t) orelse return error.TestNoSelectionBar;
+        const to = [2]f32{ target.x + target.w / 2, target.y + target.h / 2 };
+        var i: f32 = 1;
+        while (i <= steps) : (i += 1) {
+            const k = i / steps;
+            t.move(from[0] + (to[0] - from[0]) * k, from[1] + (to[1] - from[1]) * k);
+            const now = selectionSparkle(&t) orelse return error.TestSelectionBarHidden;
+            try std.testing.expectEqual(target, now);
+            try std.testing.expect(!hasDistanceLabel(&t));
+        }
+    }
+    const target = selectionSparkle(&t).?;
+    t.click(target.x + target.w / 2, target.y + target.h / 2);
+    try std.testing.expect(state.chat.open);
+    try std.testing.expectEqual(sun, state.doc.primarySelected().?.id);
+
+    // Guides still show elsewhere: Title to Button, well clear of the bar.
+    state.chat.open = false;
+    try state.doc.select(try named(&state, "Title"));
+    const b = onScreen(&state, try named(&state, "Button"));
+    t.move(b.x + b.w * 0.8, b.y + b.h * 0.15);
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("136"));
+
+    // Near the bottom the bar sits above the selection, and stays reachable.
+    try state.doc.select(sun);
+    state.fitted = false;
+    state.cv.pan.y += 760 - (r.y + r.h);
+    t.settle(0.1);
+    const s2 = onScreen(&state, sun);
+    const above = selectionSparkle(&t) orelse return error.TestNoSelectionBar;
+    try std.testing.expect(above.y < s2.y);
+    const from = [2]f32{ s2.x + s2.w * 0.2, s2.y + s2.h * 0.3 };
+    var i: f32 = 1;
+    while (i <= 40) : (i += 1) {
+        t.move(from[0] + (above.x - from[0]) * i / 40, from[1] + (above.y - from[1]) * i / 40);
+        try std.testing.expectEqual(above, selectionSparkle(&t) orelse return error.TestSelectionBarHidden);
+    }
 }
