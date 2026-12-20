@@ -729,7 +729,7 @@ pub const App = struct {
     }
 
     pub fn replaceDocument(s: *App, opened: storage.Opened, path: ?[]const u8) void {
-        s.chat.stop(s.gpa, " because another design opened");
+        s.chat.designChanged(s.gpa);
         s.design += 1;
         s.editing = null;
         s.pressing = false;

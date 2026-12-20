@@ -28,6 +28,8 @@ const Color = ui.Color;
 const Id = document.Id;
 
 pub const width: f32 = 440;
+/// What a message with images but no words asks for.
+const image_only_request = "Build a design like this image.";
 /// Earlier turns sent with a request, newest last.
 const max_history = 12;
 
@@ -50,6 +52,9 @@ pub const Turn = struct {
     /// `App.design` when it was sent: only turns about the open design are
     /// sent as history.
     design: u64,
+    /// How many images went with it. They were sent once, with this turn,
+    /// and are not kept: later turns go as text only.
+    images: usize = 0,
 
     pub const State = enum { running, applied, answered, failed, stale, stopped };
 
@@ -76,13 +81,117 @@ pub const Chat = struct {
     targets: []Id = &.{},
     started: f64 = 0,
 
+    /// Images pasted into the message being written, sent with it and then
+    /// dropped; never logged or written to the design.
+    images: std.ArrayList(Image) = .empty,
+    /// Why the last paste or Send didn't go through (owned), under the field.
+    notice: []u8 = &.{},
+    /// The message field had the keyboard in the last frame: ⌘V or Ctrl+V
+    /// there may paste an image.
+    focused: bool = false,
+    /// A paste waits for the end of the frame, since reading the clipboard
+    /// may run the system's event loop; then text goes to the field here.
+    pending_text: ?[]u8 = null,
+    paste_op: [1]ui.TextOp = undefined,
+    /// Reads the clipboard; tests put a fake one here.
+    clipboard: Clipboard = .system,
+    /// The app, for the paste that runs after the frame.
+    app: ?*App = null,
+
+    pub const Image = struct {
+        /// The encoded file, as pasted (owned).
+        bytes: []u8,
+        format: openai.ImageFormat,
+        /// Names its preview's texture.
+        key: u64,
+    };
+
+    pub const Clipboard = struct {
+        readText: *const fn (gpa: std.mem.Allocator) anyerror!?[]u8,
+        readImage: *const fn (gpa: std.mem.Allocator) anyerror!?[]u8,
+        /// Waits for the end of the frame, as a real clipboard needs.
+        deferred: bool = true,
+
+        pub const system: Clipboard = .{ .readText = nanoui.clipboard.readText, .readImage = nanoui.clipboard.readImage };
+    };
+
     pub fn deinit(ch: *Chat, gpa: std.mem.Allocator) void {
         if (ch.call) |call| call.deinit();
         ch.call = null;
         for (ch.turns.items) |*t| t.deinit(gpa);
         ch.turns.deinit(gpa);
         gpa.free(ch.targets);
+        ch.clearImages(gpa);
+        ch.images.deinit(gpa);
+        gpa.free(ch.notice);
+        if (ch.pending_text) |t| gpa.free(t);
         ch.input.deinit();
+    }
+
+    pub fn clearImages(ch: *Chat, gpa: std.mem.Allocator) void {
+        for (ch.images.items) |img| gpa.free(img.bytes);
+        ch.images.clearRetainingCapacity();
+    }
+
+    fn setNotice(ch: *Chat, gpa: std.mem.Allocator, msg: []const u8) void {
+        gpa.free(ch.notice);
+        ch.notice = gpa.dupe(u8, msg) catch &.{};
+    }
+
+    /// Another design is open: the running request stops, and images pasted
+    /// for the last one go.
+    pub fn designChanged(ch: *Chat, gpa: std.mem.Allocator) void {
+        ch.stop(gpa, " because another design opened");
+        ch.clearImages(gpa);
+        ch.setNotice(gpa, "");
+    }
+
+    // ---- paste ------------------------------------------------------------
+
+    /// ⌘V or Ctrl+V in the message field: after the frame, text on the
+    /// clipboard goes into the field as a normal paste would, and an image,
+    /// when there is no text, is attached to the message.
+    fn requestPaste(ch: *Chat) void {
+        if (ch.clipboard.deferred) nanoui.App.after(0, ch, pasteLater) else ch.paste();
+    }
+
+    fn pasteLater(ctx: ?*anyopaque) callconv(.c) void {
+        const ch: *Chat = @ptrCast(@alignCast(ctx));
+        ch.paste();
+        if (ch.app) |app| if (app.window) |w| w.redraw();
+    }
+
+    fn paste(ch: *Chat) void {
+        const app = ch.app orelse return;
+        const gpa = app.gpa;
+        if (ch.clipboard.readText(gpa) catch null) |text| {
+            if (isText(text)) {
+                if (ch.pending_text) |old| gpa.free(old);
+                ch.pending_text = text;
+                return;
+            }
+            gpa.free(text);
+        }
+        const bytes = (ch.clipboard.readImage(gpa) catch null) orelse return;
+        ch.attach(gpa, bytes) catch |e| {
+            gpa.free(bytes);
+            ch.setNotice(gpa, switch (e) {
+                error.OutOfMemory => "Couldn't paste the image: out of memory.",
+                inline else => |ie| openai.imageErrorMessage(ie),
+            });
+        };
+    }
+
+    /// Takes `bytes`, an encoded image, for the next message.
+    fn attach(ch: *Chat, gpa: std.mem.Allocator, bytes: []u8) (openai.ImageError || std.mem.Allocator.Error)!void {
+        const format = try openai.checkImage(bytes);
+        if (ch.images.items.len >= openai.max_images) return error.TooManyImages;
+        var total = bytes.len;
+        for (ch.images.items) |img| total += img.bytes.len;
+        if (total > openai.max_total_image_bytes) return error.ImagesTooLarge;
+        try ch.images.append(gpa, .{ .bytes = bytes, .format = format, .key = std.hash.Wyhash.hash(ch.images.items.len, bytes) });
+        ch.setNotice(gpa, "");
+        log.info("Image pasted into the AI chat", .{});
     }
 
     pub fn running(ch: *const Chat) bool {
@@ -134,8 +243,9 @@ pub const Chat = struct {
     /// now. Called from the view, once per submission.
     fn submit(ch: *Chat, app: *App, c: *ui.Context) void {
         const gpa = app.gpa;
-        const text = std.mem.trim(u8, ch.input.text(), " \t\r\n");
-        if (text.len == 0 or ch.running()) return;
+        const typed = std.mem.trim(u8, ch.input.text(), " \t\r\n");
+        if ((typed.len == 0 and ch.images.items.len == 0) or ch.running()) return;
+        const text = if (typed.len > 0) typed else image_only_request;
         const client = ch.client orelse return;
         if (client.mode() == .missing_key) return;
 
@@ -154,7 +264,10 @@ pub const Chat = struct {
         };
         const history = messages.items.len / 2;
         const newest = std.mem.concat(arena, u8, &.{ ctx, "\n\n", text }) catch return;
-        messages.append(arena, .{ .role = .user, .text = newest }) catch return;
+        // Images go with this message only; earlier turns stay text.
+        const images = arena.alloc([]const u8, ch.images.items.len) catch return;
+        for (ch.images.items, images) |img, *b| b.* = img.bytes;
+        messages.append(arena, .{ .role = .user, .text = newest, .images = images }) catch return;
 
         const call = client.start(.{
             .instructions = ai_edit.instructions,
@@ -162,8 +275,17 @@ pub const Chat = struct {
             .schema_name = ai_edit.schema_name,
             .schema = ai_edit.schema,
         }) catch |e| {
-            log.err("AI request couldn't start: {t}", .{e});
-            return app.setStatus("Couldn't send the request: {t}", .{e});
+            // An image the client refuses keeps the draft, to remove it and send again.
+            switch (e) {
+                error.UnsupportedImage, error.AnimatedImage, error.ImageTooLarge, error.TooManyImages, error.ImagesTooLarge, error.ImagesNotInNewestMessage => |ie| {
+                    log.info("AI request not sent: {t}", .{e});
+                    return ch.setNotice(gpa, openai.imageErrorMessage(ie));
+                },
+                else => {
+                    log.err("AI request couldn't start: {t}", .{e});
+                    return app.setStatus("Couldn't send the request: {t}", .{e});
+                },
+            }
         };
 
         const turn: Turn = .{
@@ -176,6 +298,7 @@ pub const Chat = struct {
                 return;
             },
             .design = app.design,
+            .images = images.len,
         };
         ch.turns.append(gpa, turn) catch {
             var t = turn;
@@ -190,7 +313,9 @@ pub const Chat = struct {
         ch.base_design = app.design;
         ch.started = c.time;
         ch.input.clear();
-        log.info("AI request sent with {d} earlier turns and {d} selected layers", .{ history, ch.targets.len });
+        ch.clearImages(gpa);
+        ch.setNotice(gpa, "");
+        log.info("AI request sent with {d} earlier turns, {d} selected layers and {d} images", .{ history, ch.targets.len, images.len });
     }
 
     /// Takes the reply when it has come, and applies it if the design is
@@ -248,6 +373,7 @@ pub const Chat = struct {
 
     /// The chat panel, `area` the room between the open side panels.
     pub fn panel(ch: *Chat, app: *App, c: *ui.Context, area: ui.Rect) void {
+        ch.app = app;
         if (ch.running()) c.frameIn(0.1);
         if (!ch.open) return;
         const w = @min(width, area.w - 2 * theme.margin);
@@ -329,7 +455,10 @@ pub const Chat = struct {
             defer turn.end();
             const asked = ui.div(c).column().wFull().gap(2).px(10).py(8).rounded(10).bg(theme.accent_soft);
             ui.text(c, t.request, .{ .size = theme.font_size, .color = theme.text, .wrap = true });
-            ui.text(c, c.print("About {s}", .{t.scope}), .{ .size = 11, .color = theme.muted, .truncate = .ellipsis });
+            ui.text(c, if (t.images > 0)
+                c.print("About {s}, with {d} image{s}", .{ t.scope, t.images, if (t.images == 1) "" else "s" })
+            else
+                c.print("About {s}", .{t.scope}), .{ .size = 11, .color = theme.muted, .truncate = .ellipsis });
             asked.end();
             ch.answer(app, c, t);
         }
@@ -371,8 +500,21 @@ pub const Chat = struct {
 
     fn composer(ch: *Chat, app: *App, c: *ui.Context) void {
         const ready = ch.available();
+        const gpa = app.gpa;
+        // ⌘V or Ctrl+V in the field: taken here, read after the frame.
+        if (ready and ch.focused and ch.pending_text == null and c.shortcut(.{ .key = 'v', .cmd = true })) ch.requestPaste();
         const field = ui.div(c).column().wFull().px(10).py(8).gap(6).rounded(12).bg(theme.input_bg);
+        ch.previews(c, gpa);
         const top = ui.div(c).row().wFull().itemsEnd().gap(8);
+        // Text read by a paste goes in as the field's own paste would.
+        const pasted = ch.pending_text;
+        const ops = c.input.ops;
+        const paste_op = c.paste_op;
+        if (pasted) |t| {
+            ch.paste_op = .{.{ .insert = normalizeLines(t) }};
+            c.input.ops = &ch.paste_op;
+            c.paste_op = true;
+        }
         const r = ui.textField(c, &ch.input, .{
             .width = .fill,
             .size = theme.font_size,
@@ -383,11 +525,19 @@ pub const Chat = struct {
             .label = "Message to the AI",
             .color = theme.text,
         });
+        if (pasted) |t| {
+            c.input.ops = ops;
+            c.paste_op = paste_op;
+            gpa.free(t);
+            ch.pending_text = null;
+        }
+        ch.focused = r.focused;
+        if (r.changed) ch.setNotice(gpa, "");
         if (r.focused) {
             _ = field.border(theme.accent);
             if (c.shortcut(.{ .key = ui.Shortcut.escape })) ch.open = false;
         }
-        const has_text = std.mem.trim(u8, ch.input.text(), " \t\r\n").len > 0;
+        const has_text = std.mem.trim(u8, ch.input.text(), " \t\r\n").len > 0 or ch.images.items.len > 0;
         ui.key(c, "send-ai");
         const b = ui.div(c).size(28, 28).rounded(14).center();
         if (ch.running()) {
@@ -404,12 +554,47 @@ pub const Chat = struct {
         ui.text(c, c.print("About {s}", .{scopeName(c, &app.doc)}), .{ .size = 11, .weight = .medium, .color = theme.muted, .truncate = .ellipsis });
         scope.end();
         field.end();
-        ui.text(c, "Nothing is sent while you type. Send shares your message, the selected layers and an outline of this design with OpenAI.", .{ .size = 11, .color = theme.muted, .wrap = true });
+        if (ch.notice.len > 0) ui.text(c, ch.notice, .{ .size = 12, .color = failed_fg, .wrap = true });
+        ui.text(c, if (ready) c.print("Paste an image ({s}) to build a design like it. Nothing is sent while you type: Send shares your message, its images, the selected layers and an outline of this design with OpenAI.", .{paste_key}) else "Nothing is sent while you type.", .{ .size = 11, .color = theme.muted, .wrap = true });
 
         if (ch.running()) {
             if (clicked) ch.stop(app.gpa, " by you");
         } else if (ready and has_text and (clicked or r.submitted)) {
             ch.submit(app, c);
+            c.changed = true;
+        }
+    }
+
+    /// The pasted images, each with a button that removes it.
+    fn previews(ch: *Chat, c: *ui.Context, gpa: std.mem.Allocator) void {
+        if (ch.images.items.len == 0) return;
+        const side: f32 = 56;
+        const row = ui.div(c).row().wFull().gap(8).pt(2);
+        defer row.end();
+        var remove: ?usize = null;
+        for (ch.images.items, 0..) |img, i| {
+            const key = c.print("chat-image-{x}", .{img.key});
+            ui.key(c, key);
+            const tile = ui.div(c).size(side, side).rounded(8).bg(theme.panel_bg).border(theme.border).clip();
+            if (ui.imageSize(c, key, img.bytes)) |size| {
+                _ = tile.tooltip(c.print("{s} image, {d:.0} × {d:.0}, {d} KB", .{ @tagName(img.format), size.w, size.h, (img.bytes.len + 1023) / 1024 }), .{});
+                // Covers the tile, cut to its square.
+                const f = @min(size.w, size.h);
+                const part: [4]f32 = .{ (1 - f / size.w) / 2, (1 - f / size.h) / 2, (1 + f / size.w) / 2, (1 + f / size.h) / 2 };
+                _ = ui.image(c, .{ .key = key, .bytes = img.bytes, .box = .{ .w = side, .h = side }, .radius = 8, .part = part });
+            }
+            ui.key(c, c.print("remove-image-{d}", .{i}));
+            const x = ui.div(c).absolute().offset(side - 22, 4).size(18, 18).rounded(9).center().bg(theme.text.alpha(0.75)).hover(theme.text).tooltip("Remove image", .{});
+            _ = ui.svg(c, .{ .key = "remove", .bytes = icons.close, .size = 11, .color = .white });
+            if (x.clicked()) remove = i;
+            x.end();
+            tile.end();
+        }
+        if (remove) |i| {
+            const img = ch.images.orderedRemove(i);
+            gpa.free(img.bytes);
+            ch.setNotice(gpa, "");
+            ch.input.focus();
             c.changed = true;
         }
     }
@@ -437,6 +622,32 @@ pub const Chat = struct {
         pill.end();
     }
 };
+
+const paste_key = if (@import("builtin").os.tag == .macos) "⌘V" else "Ctrl V";
+
+/// Whether the clipboard's text is text. Some programs that put an image
+/// on the X11 clipboard answer a request for text with the image's bytes,
+/// which GTK passes on up to the first NUL: "\x89PNG\r\n\x1a\n" for a PNG.
+fn isText(text: []const u8) bool {
+    if (text.len == 0 or !std.unicode.utf8ValidateSlice(text)) return false;
+    for (text) |b| if (b < 0x20 and b != '\t' and b != '\n' and b != '\r') return false;
+    return true;
+}
+
+/// Pasted text with its line breaks as the multiline field keeps them:
+/// CRLF and a bare CR become LF, in place.
+fn normalizeLines(text: []u8) []u8 {
+    var n: usize = 0;
+    var cr = false;
+    for (text) |ch| {
+        if (!(cr and ch == '\n')) {
+            text[n] = if (ch == '\r') '\n' else ch;
+            n += 1;
+        }
+        cr = ch == '\r';
+    }
+    return text[0..n];
+}
 
 /// The first turn worth sending: the newest `max_history` about `design`.
 fn firstHistoryTurn(turns: []const Turn, design: u64) usize {

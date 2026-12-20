@@ -988,7 +988,7 @@ test "the AI chat applies a described change as one undo step and answers follow
 
     // The log tells what happened, never what was asked or answered.
     const lines = log.captured();
-    try std.testing.expect(std.mem.find(u8, lines, "AI request sent with 1 earlier turns and 1 selected layers") != null);
+    try std.testing.expect(std.mem.find(u8, lines, "AI request sent with 1 earlier turns, 1 selected layers and 0 images") != null);
     for ([_][]const u8{ "Make the sun", "amber", "What color", "Sun" }) |secret|
         try std.testing.expect(std.mem.find(u8, lines, secret) == null);
 
@@ -1165,4 +1165,90 @@ test "the selection's actions stay put on the way to them across other layers" {
         t.move(from[0] + (above.x - from[0]) * i / 40, from[1] + (above.y - from[1]) * i / 40);
         try std.testing.expectEqual(above, selectionSparkle(&t) orelse return error.TestSelectionBarHidden);
     }
+}
+
+/// A clipboard for the AI chat's paste tests.
+const fake_clipboard = struct {
+    var text: []const u8 = "";
+    var image: []const u8 = "";
+
+    fn readText(a: std.mem.Allocator) anyerror!?[]u8 {
+        return if (text.len > 0) try a.dupe(u8, text) else null;
+    }
+    fn readImage(a: std.mem.Allocator) anyerror!?[]u8 {
+        return if (image.len > 0) try a.dupe(u8, image) else null;
+    }
+    fn holds(t: []const u8, i: []const u8) void {
+        text = t;
+        image = i;
+    }
+    const clipboard: @import("chat.zig").Chat.Clipboard = .{ .readText = readText, .readImage = readImage, .deferred = false };
+};
+
+test "the AI chat pastes images, keeps text paste, and sends images with that message only" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    const sun = try named(&state, "Sun");
+    const entries = try std.mem.concat(a, u8, &.{
+        "[",                                                                                  try mockEntry(a, 0, try a.print("{{\"message\":\"Built it.\",\"operations\":[{{\"op\":\"update\",\"layer\":\"{d}\",\"fill\":\"#2563EB\"}}]}}", .{sun})), ",",
+        try mockEntry(a, 0, "{\"message\":\"Still blue.\",\"operations\":[]}"), "]",
+    });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var client = try mockClient(&tmp, &path_buf, entries);
+    defer client.deinit();
+    state.chat.client = &client;
+    state.chat.clipboard = fake_clipboard.clipboard;
+    log.setVerbose(true);
+    defer log.setVerbose(false);
+    _ = log.captured();
+
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    _ = t.shortcut(.{ .key = 'j', .cmd = true });
+    t.settle(0.2);
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+
+    // Text on the clipboard pastes as text, also when there is an image.
+    fake_clipboard.holds("Like this,\r\nplease", png);
+    try std.testing.expect(t.shortcut(.{ .key = 'v', .cmd = true }));
+    t.settle(0.1);
+    try std.testing.expectEqualStrings("Like this,\nplease", state.chat.input.text());
+    try std.testing.expectEqual(@as(usize, 0), state.chat.images.items.len);
+
+    // An image alone is attached; one OpenAI can't take is refused.
+    fake_clipboard.holds("", png);
+    _ = t.shortcut(.{ .key = 'v', .cmd = true });
+    fake_clipboard.holds("", "BM not an image we send");
+    _ = t.shortcut(.{ .key = 'v', .cmd = true });
+    t.settle(0.1);
+    try std.testing.expectEqual(@as(usize, 1), state.chat.images.items.len);
+    try std.testing.expect(t.containsText("isn't a PNG, JPEG, WEBP or GIF"));
+
+    // Send carries the image; the text-only follow-up carries none.
+    t.key(.enter);
+    try waitForReply(&t, &state);
+    try std.testing.expect(t.containsText("with 1 image"));
+    try std.testing.expectEqual(@as(usize, 0), state.chat.images.items.len);
+    try std.testing.expect(t.hasText("Applied as one undo step"));
+    ask(&t, "Is it blue?");
+    try waitForReply(&t, &state);
+    try std.testing.expect(t.hasText("Still blue."));
+    const lines = log.captured();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, lines, "carries 1 images"));
+    try std.testing.expect(std.mem.find(u8, lines, "and 0 images") != null);
+    try std.testing.expect(std.mem.find(u8, lines, "PNG") == null);
+    for (state.doc.shapes.items) |s| try std.testing.expectEqualStrings("", s.image);
+
+    // Another design drops images pasted for the last one.
+    fake_clipboard.holds("", png);
+    _ = t.shortcut(.{ .key = 'v', .cmd = true });
+    try std.testing.expectEqual(@as(usize, 1), state.chat.images.items.len);
+    state.replaceDocument(.{ .doc = .init(gpa), .source = try @import("storage.zig").newSource(gpa) }, null);
+    try std.testing.expectEqual(@as(usize, 0), state.chat.images.items.len);
 }
