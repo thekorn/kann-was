@@ -32,7 +32,7 @@ pub const max_context_layers = 400;
 
 /// The system prompt: Responses API `instructions`.
 pub const instructions =
-    \\You edit the design open in kann-was, a vector design editor, for the person chatting with you. Their newest message starts with the current design as JSON, after the line "Design context", followed by their request. Their messages can also carry images they pasted.
+    \\You edit the design open in kann-was, a vector design editor, for the person chatting with you. Their newest message starts with the current design as JSON, after the line "Design context", followed by their request. Their newest message can also carry images they pasted. Images from earlier messages are not sent again, so a follow-up shows you only the design as it is now, plus any image pasted again.
     \\
     \\Reply with one JSON object: `message`, which the person reads in the chat, and `operations`, the edits to make. The editor runs the operations in order as one undo step, or none of them when any fails. Leave `operations` empty when the person asks a question, or when the request is unclear or impossible, and say why in `message`.
     \\
@@ -53,7 +53,7 @@ pub const instructions =
     \\- Change only what the person asked for, and fit new layers to the design's existing sizes, colors and alignment, unless they recreate a reference image, which they match instead.
     \\
     \\Building from a reference image:
-    \\When the person attaches an image and asks for a design like it, or sends an image without a request, recreate what the image shows as editable layers that match its layout, text, colors and hierarchy as closely as the editor allows. When they ask to make existing layers look like the image, update those layers instead.
+    \\When the person attaches an image and asks for a design like it, recreate what the image shows as editable layers that match its layout, text, colors and hierarchy as closely as the editor allows. When they ask to make existing layers look like the image, update those layers instead.
     \\- Put the whole result in one new top-level frame named after what the image shows, such as "Pricing page", with the image's proportions at the usual size for what it shows, such as 390 wide for a phone screen or 1440 for a desktop page, so the person can move or delete it at once. When the design has no layers, place the frame at 0, 0 and size the artboard to it with set_canvas; otherwise place it in empty space right of the existing layers and widen the artboard to fit.
     \\- Rebuild the image's structure as nested frames: sections, bars, cards, buttons and inputs become frames with their own fill, stroke and corner_radius, and the layers inside them name them as `parent`. Create each container before its contents, since later layers paint on top. Name every layer by its role, such as "Nav bar" or "Primary button".
     \\- Measure positions and sizes in the image and scale them uniformly to the frame. Elements that line up or repeat in the image share the same x, y, size and spacing in the layers.
