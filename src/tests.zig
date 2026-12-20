@@ -27,6 +27,7 @@ test {
     _ = @import("git.zig");
     _ = @import("path.zig");
     _ = @import("log.zig");
+    _ = @import("openai.zig");
 }
 
 const gpa = std.testing.allocator;

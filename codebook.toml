@@ -5,6 +5,7 @@
 words = [
     "apos",
     "artboard",
+    "astra",
     "atexit",
     "barcode",
     "bgra",
@@ -52,6 +53,7 @@ words = [
     "gesturechange",
     "gesturestart",
     "gpgsign",
+    "gpt",
     "grabbable",
     "guids",
     "highp",
@@ -80,6 +82,7 @@ words = [
     "nesw",
     "nvim",
     "nwse",
+    "openai",
     "oxalica",
     "pathspecs",
     "pipefail",
