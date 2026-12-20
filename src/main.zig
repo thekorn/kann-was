@@ -4,6 +4,7 @@ const nanoui = @import("nanoui");
 const App = @import("app.zig").App;
 const mcp_desktop = @import("mcp_desktop.zig");
 const log = @import("log.zig");
+const openai = @import("openai.zig");
 
 pub const panic = nanoui.panic;
 /// std.log, here and in nanoui, goes through log.zig, which writes errors
@@ -47,8 +48,21 @@ fn run(init: nanoui.Init) !void {
     // the precompiled nanoui runtime, whose reads of git's output fail.
     var git_io: std.Io.Threaded = .init(app.gpa, .{ .environ = minimal.environ });
     defer git_io.deinit();
+    // AI edits: the key is read from the environment now and kept only in
+    // memory; KANN_WAS_AI_MOCK plays recorded replies instead of OpenAI.
+    var ai: ?openai.Client = openai.Client.init(app.gpa, git_io.io(), .{
+        .api_key = nonEmpty(env(minimal, openai.env_key)),
+        .model = nonEmpty(env(minimal, openai.env_model)),
+        .mock_path = nonEmpty(env(minimal, openai.env_mock)),
+    }) catch |e| blk: {
+        std.log.err("AI edits couldn't start: {t}", .{e});
+        break :blk null;
+    };
+    defer if (ai) |*a| a.deinit();
+    if (ai) |*a| std.log.info("AI edits: {t}", .{a.mode()});
     var state = try App.init(app.gpa, app.io);
     defer state.deinit();
+    if (ai) |*a| state.chat.client = a;
     state.git_io = git_io.io();
     if (design) |path| state.openPath(path);
     state.window = try app.newWindow(.{
@@ -76,6 +90,10 @@ fn startMcp(gpa: std.mem.Allocator, state: *App, minimal: anytype) ?*mcp_desktop
     log.print("MCP access is on at {s}; agents connect with kann-was-mcp", .{server.path()});
     state.setStatus("MCP access is on", .{});
     return server;
+}
+
+fn nonEmpty(v: ?[]const u8) ?[]const u8 {
+    return if (v) |s| if (s.len > 0) s else null else null;
 }
 
 fn env(minimal: anytype, key: []const u8) ?[]const u8 {

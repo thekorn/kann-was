@@ -14,6 +14,7 @@ const panels_mod = @import("panels.zig");
 const fig_import = @import("fig_import.zig");
 const git = @import("git.zig");
 const changes_mod = @import("changes.zig");
+const chat_mod = @import("chat.zig");
 const log = @import("log.zig").Scoped(.app);
 
 const Document = document.Document;
@@ -42,6 +43,11 @@ pub const App = struct {
     /// The saved design's changes since its last git commit.
     changes: changes_mod.Changes = .{},
     changes_open: bool = false,
+    /// The AI chat, which turns what the user writes into edits.
+    chat: chat_mod.Chat = .{},
+    /// Counts the designs shown in this window: a reply asked about one
+    /// design never lands on the next, whose revisions and ids start afresh.
+    design: u64 = 0,
     /// Where the document was opened from or last saved to (owned).
     path: ?[]u8 = null,
     /// `doc.revision` when it was last opened or saved.
@@ -86,6 +92,7 @@ pub const App = struct {
         s.panels.deinit();
         s.text_buf.deinit();
         s.changes.deinit(s.gpa);
+        s.chat.deinit(s.gpa);
         if (s.path) |p| s.gpa.free(p);
         if (s.import_name) |n| s.gpa.free(n);
         for (s.folders.items) |f| s.gpa.free(f);
@@ -150,6 +157,7 @@ pub const App = struct {
         const root = ui.div(c).sizeFull().clip();
         defer root.end();
         s.keys(c);
+        s.chat.poll(s);
         if (c.size.w < 900 and s.inspector_open and s.layers_open) s.toggleLayers(c);
         const slide = c.animate(root.id(), 1, if (s.inspector_open) 1 else 0, 28);
         const right = c.size.w - theme.inspector_width * slide;
@@ -182,6 +190,7 @@ pub const App = struct {
                 .start_tracking => .start_tracking,
             });
         }
+        s.chat.panel(s, c, s.workspace);
     }
 
     fn updateTitle(s: *App) void {
@@ -289,6 +298,11 @@ pub const App = struct {
         if (!s.inspector_open) s.panels.closeInspector(c, &s.doc);
     }
 
+    fn toggleChat(s: *App) void {
+        s.commitEdit();
+        s.chat.toggle();
+    }
+
     fn findLayer(s: *App, c: *ui.Context) void {
         s.commitEdit();
         if (!s.layers_open) s.toggleLayers(c);
@@ -310,7 +324,8 @@ pub const App = struct {
 
         const width = @min(320, right - (if (right >= 680) @as(f32, 460) else 172));
         if (width > 0) {
-            const x = if (right >= 680) (right - width) / 2 else theme.margin;
+            // Centered together with Ask AI beside it.
+            const x = if (right >= 680) (right - width - ai_button_width - 8) / 2 else theme.margin;
             const msg = s.status_buf[0..s.status_len];
             const pill = bar(c, "find", x, y).w(width).roundedFull().pl(16).pr(9).gap(8).hover(theme.input_bg);
             if (msg.len > 0) _ = pill.tooltip(msg, .{});
@@ -328,6 +343,7 @@ pub const App = struct {
                 s.findLayer(c);
             }
             pill.end();
+            s.aiButton(c, x + width + 8, y, right - theme.margin - 148);
         }
 
         const zoom = bar(c, "zoom", right - theme.margin - 140, y).w(140).justifyBetween();
@@ -338,6 +354,21 @@ pub const App = struct {
         z.end();
         if (iconButton(c, "zoom-in", icons.plus, "Zoom in", .normal)) s.zoomBy(1.25);
         zoom.end();
+    }
+
+    /// Opens the AI chat, as ⌘J does, in the bottom bar from `x` when it
+    /// fits before `limit`; it pulses while a request runs.
+    fn aiButton(s: *App, c: *ui.Context, x: f32, y: f32, limit: f32) void {
+        if (x + ai_button_width > limit) return;
+        const shortcut = if (@import("builtin").os.tag == .macos) "⌘J" else "Ctrl J";
+        const b = bar(c, "ask-ai", x, y).w(ai_button_width).roundedFull().px(12).gap(6).hover(theme.input_bg)
+            .tooltip(c.print("{s} ({s})", .{ if (s.chat.running()) "AI is working…" else "Ask AI to change the design", shortcut }), .{});
+        if (s.chat.open) _ = b.bg(theme.accent_soft);
+        const color = if (s.chat.running()) theme.accent.alpha(@floatCast(0.55 + 0.45 * @sin(c.time * 5))) else theme.accent;
+        icon(c, "sparkle", chat_mod.icons.sparkle, color);
+        ui.text(c, "Ask AI", .{ .size = 13, .weight = .medium, .color = theme.text });
+        if (b.clicked()) s.toggleChat();
+        b.end();
     }
 
     // ---- canvas -----------------------------------------------------------
@@ -370,12 +401,13 @@ pub const App = struct {
         ui.text(c, stem(s.fileName()), .{ .size = 13, .color = theme.muted, .truncate = .ellipsis });
         label.end();
         if (s.editing) |id| s.textEditor(c, id);
+        s.chat.progressBadge(s, c);
         box.end();
 
         // The bar would cover the guides measuring to a hovered shape.
         if (s.pressing or s.editing != null or s.cv.space or s.cv.tool != .select or fb.measure.shown()) return;
         const selection = fb.selection orelse return;
-        const width = 226;
+        const width = 262;
         const left = s.workspace.x + 64;
         const right = s.workspace.x + s.workspace.w - theme.margin;
         if (right - left < width or selection.x > right or selection.x + selection.w < left) return;
@@ -387,6 +419,10 @@ pub const App = struct {
         const arrange = ui.div(c).grow();
         panels_mod.arrangeBar(c, &s.doc);
         arrange.end();
+        if (iconButton(c, "ask-selection", chat_mod.icons.sparkle, "Ask AI about the selection (Ctrl J)", if (s.chat.open) .active else .normal)) {
+            s.commitEdit();
+            s.chat.show();
+        }
         if (iconButton(c, "properties", icons.settings, "Inspector (Shift+E)", if (s.inspector_open) .active else .normal)) s.toggleInspector(c);
         quick.end();
     }
@@ -504,6 +540,7 @@ pub const App = struct {
         if (c.shortcut(.{ .key = 'n', .cmd = true })) s.request(.new);
         if (c.shortcut(.{ .key = 'e', .cmd = true })) s.request(.export_svg);
         if (c.shortcut(.{ .key = 'k', .cmd = true })) s.findLayer(c);
+        if (c.shortcut(.{ .key = 'j', .cmd = true })) s.toggleChat();
         if (c.shortcut(.{ .key = '0', .cmd = true })) s.zoomBy(1 / s.cv.zoom);
         if (c.shortcut(.{ .key = '1', .cmd = true })) s.fitted = true;
         if (c.shortcut(.{ .key = '=', .cmd = true }) or c.shortcut(.{ .key = '+', .cmd = true })) s.zoomBy(1.25);
@@ -682,6 +719,8 @@ pub const App = struct {
     }
 
     pub fn replaceDocument(s: *App, opened: storage.Opened, path: ?[]const u8) void {
+        s.chat.stop(s.gpa, " because another design opened");
+        s.design += 1;
         s.editing = null;
         s.pressing = false;
         s.panels.deinit();
@@ -827,6 +866,8 @@ fn stem(name: []const u8) []const u8 {
 }
 
 const Color = ui.Color;
+
+const ai_button_width: f32 = 96;
 
 fn island(c: *ui.Context, key: []const u8, x: f32, y: f32) ui.Div {
     ui.key(c, key);

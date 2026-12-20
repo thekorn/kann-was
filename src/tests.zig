@@ -29,6 +29,7 @@ test {
     _ = @import("path.zig");
     _ = @import("log.zig");
     _ = @import("openai.zig");
+    _ = @import("chat.zig");
 }
 
 const gpa = std.testing.allocator;
@@ -899,4 +900,173 @@ test "saved edits accumulate in Changes until the user commits only the design" 
     t.settle(0.1);
     try std.testing.expectEqual(.changed, state.changes.status.?.state);
     try std.testing.expect(t.containsText("lines since the last commit"));
+}
+
+// ---- AI chat ------------------------------------------------------------------
+
+const openai = @import("openai.zig");
+
+/// A mock OpenAI with `entries`, a JSON array of mock file entries, at a
+/// path in `tmp`; `path_buf` holds the path.
+fn mockClient(tmp: *std.testing.TmpDir, path_buf: []u8, entries: []const u8) !openai.Client {
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "mock.json", .data = entries });
+    const path = try std.mem.print(path_buf, ".zig-cache/tmp/{s}/mock.json", .{tmp.sub_path});
+    return openai.Client.init(gpa, std.testing.io, .{ .api_key = null, .mock_path = path });
+}
+
+/// A mock entry answering with the model output `output` after `delay_ms`.
+fn mockEntry(a: std.mem.Allocator, delay_ms: u32, output: []const u8) ![]const u8 {
+    const body = try openai.mockBody(a, output);
+    return std.fmt.allocPrint(a, "{{\"delay_ms\":{d},\"body\":{s}}}", .{ delay_ms, body });
+}
+
+/// Draws frames until the chat's request is over, for up to four seconds.
+fn waitForReply(t: *ui.Tester, state: *App) !void {
+    for (0..800) |_| {
+        t.settle(0.02);
+        if (!state.chat.running()) return;
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.TestReplyNeverCame;
+}
+
+fn ask(t: *ui.Tester, request: []const u8) void {
+    t.typeText(request);
+    t.key(.enter);
+    t.settle(0.05);
+}
+
+test "the AI chat applies a described change as one undo step and answers follow-ups" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    const sun = try named(&state, "Sun");
+    const coral = state.doc.find(sun).?.fill.?;
+    const amber = try std.fmt.allocPrint(a, "{{\"message\":\"Made the sun amber.\",\"operations\":[{{\"op\":\"update\",\"layer\":\"{d}\",\"fill\":\"#F2A541\",\"width\":400}}]}}", .{sun});
+    const entries = try std.mem.concat(a, u8, &.{
+        "[",                                                                                  try mockEntry(a, 50, amber), ",",
+        try mockEntry(a, 0, "{\"message\":\"It is amber now.\",\"operations\":[]}"), "]",
+    });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var client = try mockClient(&tmp, &path_buf, entries);
+    defer client.deinit();
+    state.chat.client = &client;
+    log.setVerbose(true);
+    defer log.setVerbose(false);
+    _ = log.captured();
+
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const r = onScreen(&state, sun);
+    t.click(r.x + r.w / 2, r.y + r.h / 3);
+    _ = t.shortcut(.{ .key = 'j', .cmd = true });
+    t.settle(0.2);
+    try std.testing.expect(t.hasText("About “Sun”"));
+    const undo_steps = state.doc.undo_stack.items.len;
+
+    ask(&t, "Make the sun amber");
+    try std.testing.expect(state.chat.running());
+    try std.testing.expect(t.containsText("Working…"));
+    try waitForReply(&t, &state);
+    try std.testing.expect(t.hasText("Made the sun amber."));
+    try std.testing.expect(t.hasText("Applied as one undo step"));
+    try std.testing.expectEqual(@import("document.zig").Color.hex(0xF2A541), state.doc.find(sun).?.fill.?);
+    try std.testing.expectEqual(@as(f32, 400), state.doc.find(sun).?.w);
+    try std.testing.expectEqual(undo_steps + 1, state.doc.undo_stack.items.len);
+
+    // A follow-up question gets an answer and changes nothing.
+    const revision = state.doc.revision;
+    ask(&t, "What color is it now?");
+    try waitForReply(&t, &state);
+    try std.testing.expect(t.hasText("It is amber now."));
+    try std.testing.expectEqual(revision, state.doc.revision);
+
+    // The log tells what happened, never what was asked or answered.
+    const lines = log.captured();
+    try std.testing.expect(std.mem.find(u8, lines, "AI request sent with 1 earlier turns and 1 selected layers") != null);
+    for ([_][]const u8{ "Make the sun", "amber", "What color", "Sun" }) |secret|
+        try std.testing.expect(std.mem.find(u8, lines, secret) == null);
+
+    // Undo in the chat takes the whole edit back in one step.
+    try t.clickText("Undo");
+    t.settle(0.1);
+    try std.testing.expectEqual(coral, state.doc.find(sun).?.fill.?);
+    try std.testing.expectEqual(@as(f32, 320), state.doc.find(sun).?.w);
+    try std.testing.expect(!t.hasText("Undo"));
+}
+
+test "the AI chat drops a reply when the design changed, was replaced or the request stopped" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    const sun = try named(&state, "Sun");
+    const coral = state.doc.find(sun).?.fill.?;
+    const recolor = try mockEntry(a, 300, try std.fmt.allocPrint(a, "{{\"message\":\"Done.\",\"operations\":[{{\"op\":\"update\",\"layer\":\"{d}\",\"fill\":\"#000000\"}}]}}", .{sun}));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var client = try mockClient(&tmp, &path_buf, try std.mem.concat(a, u8, &.{ "[", recolor, "]" }));
+    defer client.deinit();
+    state.chat.client = &client;
+
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    _ = t.shortcut(.{ .key = 'j', .cmd = true });
+    t.settle(0.2);
+    try std.testing.expect(t.hasText("About the whole design"));
+
+    // An edit while the request runs: the reply is stale.
+    ask(&t, "Make the sun black");
+    try state.doc.moveBy(try named(&state, "Moon"), 10, 0);
+    t.settle(0.05);
+    try std.testing.expect(t.containsText("won't be applied"));
+    try waitForReply(&t, &state);
+    try std.testing.expectEqual(.stale, state.chat.turns.items[0].state);
+    try std.testing.expectEqual(coral, state.doc.find(sun).?.fill.?);
+
+    // Stop: nothing arrives, also after the reply would have.
+    ask(&t, "Make the sun black");
+    try std.testing.expect(state.chat.running());
+    state.chat.stop(gpa, " by you");
+    try std.testing.io.sleep(.fromMilliseconds(400), .awake);
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Stopped by you. Nothing was changed."));
+    try std.testing.expectEqual(coral, state.doc.find(sun).?.fill.?);
+
+    // Another design opening stops the request and drops its reply.
+    state.chat.show();
+    t.settle(0.05);
+    ask(&t, "Make the sun black");
+    try std.testing.expect(state.chat.running());
+    state.replaceDocument(.{ .doc = .init(gpa), .source = try @import("storage.zig").newSource(gpa) }, null);
+    try std.testing.io.sleep(.fromMilliseconds(400), .awake);
+    t.settle(0.1);
+    try std.testing.expect(!state.chat.running());
+    try std.testing.expectEqual(.stopped, state.chat.turns.items[2].state);
+    try std.testing.expectEqual(@as(usize, 0), state.doc.shapes.items.len);
+}
+
+test "without OPENAI_API_KEY the AI chat says how to set it and sends nothing" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var client: openai.Client = try .init(gpa, std.testing.io, .{ .api_key = null });
+    defer client.deinit();
+    state.chat.client = &client;
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    try t.clickText("Ask AI");
+    t.settle(0.2);
+    try std.testing.expect(t.hasText("AI edits need an OpenAI API key"));
+    ask(&t, "Make the sun black");
+    try std.testing.expectEqual(@as(usize, 0), state.chat.turns.items.len);
+    try std.testing.expect(!state.chat.running());
 }
