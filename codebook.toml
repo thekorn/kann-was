@@ -28,6 +28,7 @@ words = [
     "direnv",
     "direnvrc",
     "dlopen",
+    "dotenv",
     "dpr",
     "dragend",
     "dragleave",
