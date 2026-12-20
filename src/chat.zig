@@ -503,6 +503,17 @@ pub const Chat = struct {
         const gpa = app.gpa;
         // ⌘V or Ctrl+V in the field: taken here, read after the frame.
         if (ready and ch.focused and ch.pending_text == null and c.shortcut(.{ .key = 'v', .cmd = true })) ch.requestPaste();
+        // With nothing typed, undo and redo act on the design, such as the
+        // AI edit just applied, as on the canvas; typing keeps them. On
+        // macOS a focused field gets them from the Edit menu as `undo_op`.
+        if (ch.focused and ch.input.text().len == 0) {
+            if (c.undo_op == .undo or c.shortcut(.{ .key = 'z', .cmd = true })) app.undo();
+            if (c.undo_op == .redo or c.shortcut(.{ .key = 'z', .cmd = true, .shift = true }) or c.shortcut(.{ .key = 'y', .cmd = true })) app.redo();
+            if (c.undo_op != .none) {
+                c.undo_op = .none;
+                c.changed = true;
+            }
+        }
         const field = ui.div(c).column().wFull().px(10).py(8).gap(6).rounded(12).bg(theme.input_bg);
         ch.previews(c, gpa);
         const top = ui.div(c).row().wFull().itemsEnd().gap(8);

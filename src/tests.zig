@@ -998,6 +998,31 @@ test "the AI chat applies a described change as one undo step and answers follow
     try std.testing.expectEqual(coral, state.doc.find(sun).?.fill.?);
     try std.testing.expectEqual(@as(f32, 320), state.doc.find(sun).?.w);
     try std.testing.expect(!t.hasText("Undo"));
+
+    // In the empty message field, Ctrl+Shift+Z and Ctrl+Z redo and undo
+    // the design; with text typed they stay the field's.
+    state.chat.input.focus();
+    t.settle(0.05);
+    try std.testing.expect(t.shortcut(.{ .key = 'z', .cmd = true, .shift = true }));
+    t.settle(0.05);
+    try std.testing.expectEqual(@as(f32, 400), state.doc.find(sun).?.w);
+    t.typeText("x");
+    t.settle(0.05);
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    t.settle(0.05);
+    try std.testing.expectEqual(@as(f32, 400), state.doc.find(sun).?.w);
+    state.chat.input.clear();
+    t.settle(0.05);
+    try std.testing.expect(t.shortcut(.{ .key = 'z', .cmd = true }));
+    t.settle(0.05);
+    try std.testing.expectEqual(@as(f32, 320), state.doc.find(sun).?.w);
+    // The same through the Edit menu, as macOS sends ⌘Z to a focused field.
+    _ = t.chooseUndo(.redo);
+    t.settle(0.05);
+    try std.testing.expectEqual(@as(f32, 400), state.doc.find(sun).?.w);
+    _ = t.chooseUndo(.undo);
+    t.settle(0.05);
+    try std.testing.expectEqual(@as(f32, 320), state.doc.find(sun).?.w);
 }
 
 test "the AI chat drops a reply when the design changed, was replaced or the request stopped" {
