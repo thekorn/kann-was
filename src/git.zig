@@ -10,6 +10,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const log = @import("log.zig").Scoped(.git);
 
 pub const State = enum {
     /// No `git` executable on PATH.
@@ -237,20 +238,31 @@ const Location = struct {
 };
 
 /// A finished git command: its output (owned) and exit code, null when a
-/// signal ended it.
+/// signal ended it, with the subcommand and folder it ran in (borrowed).
 const Run = struct {
     out: []u8,
     err: []u8,
     code: ?u8,
+    cmd: []const u8,
+    dir: []const u8,
 
     fn deinit(r: *Run, gpa: Allocator) void {
         gpa.free(r.out);
         gpa.free(r.err);
     }
 
-    /// Reports git's message and returns error.GitFailed.
+    /// Logs the failure as an error, reports git's message to `diag` and
+    /// returns error.GitFailed. The log names the command and folder but
+    /// not its other arguments, such as a commit message.
     fn fail(r: *const Run, diag: ?*Diagnostics) Error {
-        if (diag) |d| d.set(r.err);
+        var d: Diagnostics = .{};
+        d.set(r.err);
+        const why = if (d.len > 0) d.message() else "git printed no message";
+        if (r.code) |c|
+            log.err("git {s} failed in {s} (exit {d}): {s}", .{ r.cmd, r.dir, c, why })
+        else
+            log.err("git {s} in {s} was ended by a signal", .{ r.cmd, r.dir });
+        if (diag) |out| out.* = d;
         return error.GitFailed;
     }
 };
@@ -262,16 +274,25 @@ fn git(io: Io, gpa: Allocator, dir: []const u8, args: []const []const u8) Error!
     var argv: [prefix.len + 12][]const u8 = undefined;
     @memcpy(argv[0..prefix.len], &prefix);
     @memcpy(argv[prefix.len..][0..args.len], args);
+    const start: Io.Timestamp = .now(io, .awake);
     const r = std.process.run(gpa, io, .{ .argv = argv[0 .. prefix.len + args.len] }) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => error.Canceled,
-        error.FileNotFound => error.GitNotFound,
-        else => error.GitFailed,
+        error.FileNotFound => {
+            log.debug("git isn't on PATH", .{});
+            return error.GitNotFound;
+        },
+        else => {
+            log.err("couldn't run git {s} in {s}: {t}", .{ args[0], dir, e });
+            return error.GitFailed;
+        },
     };
-    return .{ .out = r.stdout, .err = r.stderr, .code = switch (r.term) {
+    const run: Run = .{ .out = r.stdout, .err = r.stderr, .cmd = args[0], .dir = dir, .code = switch (r.term) {
         .exited => |c| c,
         else => null,
     } };
+    log.debug("git {s} in {s}: exit {?d} after {d} ms", .{ args[0], dir, run.code, start.untilNow(io, .awake).toMilliseconds() });
+    return run;
 }
 
 const Lines = struct { added: u32 = 0, removed: u32 = 0 };
@@ -280,7 +301,7 @@ const Lines = struct { added: u32 = 0, removed: u32 = 0 };
 fn numstat(io: Io, gpa: Allocator, at: Location, args: []const []const u8) Error!Lines {
     var r = try git(io, gpa, at.dir, args);
     defer r.deinit(gpa);
-    if (r.code != 0 and r.code != 1) return error.GitFailed;
+    if (r.code != 0 and r.code != 1) return r.fail(null);
     var fields = std.mem.splitScalar(u8, r.out, '\t');
     // Binary files show "-" for both.
     return .{
@@ -313,13 +334,16 @@ fn locate(io: Io, gpa: Allocator, at: Location) Error!Where {
         // git words this differently in other languages; those fail safe
         // as GitFailed instead of offering to initialize a repository.
         if (std.mem.find(u8, r.err, "not a git repository") != null) return .outside;
-        return error.GitFailed;
+        return r.fail(null);
     }
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.out, "\n"), '\n');
     const root = try gpa.dupe(u8, std.mem.trimEnd(u8, lines.first(), "\r"));
     errdefer gpa.free(root);
     // The paths are relative to the design's folder, or absolute.
-    var dir = Io.Dir.cwd().openDir(io, at.dir, .{}) catch return error.GitFailed;
+    var dir = Io.Dir.cwd().openDir(io, at.dir, .{}) catch |e| {
+        log.err("couldn't open {s}: {t}", .{ at.dir, e });
+        return error.GitFailed;
+    };
     defer dir.close(io);
     var busy = false;
     while (lines.next()) |l| {
@@ -349,7 +373,7 @@ fn probe(io: Io, gpa: Allocator, path: []const u8) Error!Probe {
 
     var r = try git(io, gpa, at.dir, &.{ "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--ignored=matching", "--", at.name });
     defer r.deinit(gpa);
-    if (r.code != 0) return error.GitFailed;
+    if (r.code != 0) return r.fail(null);
 
     var initial = false;
     var entry: ?[]const u8 = null;
@@ -388,10 +412,10 @@ fn probe(io: Io, gpa: Allocator, path: []const u8) Error!Probe {
 fn differsFromHead(io: Io, gpa: Allocator, at: Location) Error!bool {
     var r = try git(io, gpa, at.dir, &.{ "diff", "--quiet", "--no-ext-diff", "HEAD", "--", at.name });
     defer r.deinit(gpa);
-    return switch (r.code orelse return error.GitFailed) {
+    return switch (r.code orelse return r.fail(null)) {
         0 => false,
         1 => true,
-        else => error.GitFailed,
+        else => r.fail(null),
     };
 }
 
@@ -399,6 +423,7 @@ fn differsFromHead(io: Io, gpa: Allocator, at: Location) Error!bool {
 // repository, so `outside_repo` holds there. They skip without git.
 
 const testing = std.testing;
+const logs = @import("log.zig");
 
 const Scratch = struct {
     arena: std.heap.ArenaAllocator,
@@ -639,8 +664,14 @@ test "a failed commit reports git's message and leaves the index as it was" {
     const before = try s.run(&.{ "ls-files", "--stage" });
 
     var d: Diagnostics = .{};
-    try testing.expectError(error.GitFailed, commit(testing.io, testing.allocator, s.path("d.kannwas"), "First", &d));
+    _ = logs.captured();
+    try testing.expectError(error.GitFailed, commit(testing.io, testing.allocator, s.path("d.kannwas"), "Secret plan", &d));
     try testing.expectEqualStrings("hook says no", d.message());
+    // The error log says which command failed where, in git's words, and
+    // leaves the commit message out.
+    const logged = logs.captured();
+    const want = try s.arena.allocator().print("error(git): git commit failed in {s} (exit 1): hook says no\n", .{s.root});
+    try testing.expectEqualStrings(want, logged);
     try testing.expectEqualStrings(before, try s.run(&.{ "ls-files", "--stage" }));
     try expectState(.untracked, &s, "d.kannwas");
 

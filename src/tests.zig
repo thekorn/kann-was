@@ -2,6 +2,7 @@
 const std = @import("std");
 const ui = @import("nanoui").ui;
 const App = @import("app.zig").App;
+const log = @import("log.zig");
 
 test {
     _ = @import("app.zig");
@@ -25,6 +26,7 @@ test {
     _ = @import("fig.zig");
     _ = @import("git.zig");
     _ = @import("path.zig");
+    _ = @import("log.zig");
 }
 
 const gpa = std.testing.allocator;
@@ -316,14 +318,16 @@ test "a damaged Figma file keeps the current design" {
     try std.testing.expect(state.import_name == null);
 }
 
-test "opening a file that isn't a design keeps the current one" {
+test "opening a file that isn't a design keeps the current one and logs why" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();
     const count = state.doc.shapes.items.len;
+    _ = log.captured();
     state.openPath("build.zig");
     try std.testing.expectEqual(count, state.doc.shapes.items.len);
     try std.testing.expect(state.path == null);
     try std.testing.expect(std.mem.startsWith(u8, state.status_buf[0..state.status_len], "Couldn't open build.zig"));
+    try std.testing.expectEqualStrings("error(app): Couldn't open build.zig: not a kann-was design (line 1); path: build.zig\n", log.captured());
 }
 
 test "moving a frame with arrows or the inspector carries its children" {

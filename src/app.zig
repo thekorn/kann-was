@@ -14,6 +14,7 @@ const panels_mod = @import("panels.zig");
 const fig_import = @import("fig_import.zig");
 const git = @import("git.zig");
 const changes_mod = @import("changes.zig");
+const log = @import("log.zig").Scoped(.app);
 
 const Document = document.Document;
 const Id = document.Id;
@@ -116,8 +117,18 @@ pub const App = struct {
         return s.doc.revision != s.saved_revision;
     }
 
+    /// Shows a message in the status bar; `--verbose` also logs it.
     pub fn setStatus(s: *App, comptime fmt: []const u8, args: anytype) void {
         s.status_len = if (std.mem.print(&s.status_buf, fmt, args)) |m| m.len else |_| s.status_buf.len;
+        log.info("{s}", .{s.status_buf[0..s.status_len]});
+    }
+
+    /// Shows a failure in the status bar and logs it as an error, with the
+    /// full path of the file it concerns, which the status bar shortens.
+    fn failed(s: *App, path: ?[]const u8, comptime fmt: []const u8, args: anytype) void {
+        s.status_len = if (std.mem.print(&s.status_buf, fmt, args)) |m| m.len else |_| s.status_buf.len;
+        const msg = s.status_buf[0..s.status_len];
+        if (path) |p| log.err("{s}; path: {s}", .{ msg, p }) else log.err("{s}", .{msg});
     }
 
     fn fileName(s: *const App) []const u8 {
@@ -402,14 +413,14 @@ pub const App = struct {
             if (button == .left and !m.space and in.click_count >= 2) {
                 s.cv.doubleClick(&s.doc, pos);
             } else {
-                s.cv.pointerDown(&s.doc, pos, button, m) catch s.setStatus("Out of memory", .{});
+                s.cv.pointerDown(&s.doc, pos, button, m) catch s.failed(null, "Out of memory", .{});
                 if (s.cv.gesture == .pan) s.fitted = false;
                 s.pressing = true;
             }
             changed = true;
         } else if (in.released and s.pressing) {
             s.pressing = false;
-            s.cv.pointerUp(&s.doc, pos, m) catch s.setStatus("Out of memory", .{});
+            s.cv.pointerUp(&s.doc, pos, m) catch s.failed(null, "Out of memory", .{});
             changed = true;
         } else if (in.mouse.x != s.last_mouse.x or in.mouse.y != s.last_mouse.y) {
             if (inside or s.pressing) {
@@ -454,7 +465,7 @@ pub const App = struct {
         if (std.mem.trim(u8, t, " \t\r\n").len == 0) {
             s.doc.remove(id) catch {};
         } else if (!std.mem.eql(u8, t, shape.text)) {
-            s.doc.setText(id, t) catch s.setStatus("Couldn't change the text: out of memory", .{});
+            s.doc.setText(id, t) catch s.failed(null, "Couldn't change the text: out of memory", .{});
         }
     }
 
@@ -573,7 +584,7 @@ pub const App = struct {
         switch (a) {
             .new => {
                 if (!s.confirmDiscard()) return;
-                const src = storage.newSource(s.gpa) catch |e| return s.setStatus("Couldn't start a new design: {t}", .{e});
+                const src = storage.newSource(s.gpa) catch |e| return s.failed(null, "Couldn't start a new design: {t}", .{e});
                 s.replaceDocument(.{ .doc = Document.init(s.gpa), .source = src }, null);
                 s.setStatus("New design", .{});
             },
@@ -586,7 +597,7 @@ pub const App = struct {
                         .{ .name = "kann-was design", .extensions = &.{storage.extension[1..]} },
                         .{ .name = "Figma file", .extensions = &.{fig_import.extension[1..]} },
                     },
-                }) catch |e| return s.setStatus("Couldn't show the open dialog: {t}", .{e});
+                }) catch |e| return s.failed(null, "Couldn't show the open dialog: {t}", .{e});
                 const list = paths orelse return;
                 defer {
                     for (list) |p| s.gpa.free(p);
@@ -603,7 +614,7 @@ pub const App = struct {
                     .title = "Save Design",
                     .name = name,
                     .filters = &.{.{ .name = "kann-was design", .extensions = &.{storage.extension[1..]} }},
-                }) catch |e| return s.setStatus("Couldn't show the save dialog: {t}", .{e})) orelse return;
+                }) catch |e| return s.failed(null, "Couldn't show the save dialog: {t}", .{e})) orelse return;
                 defer s.gpa.free(path);
                 s.saveTo(path);
             },
@@ -614,7 +625,7 @@ pub const App = struct {
                     .title = "Export SVG",
                     .name = name,
                     .filters = &.{.{ .name = "SVG image", .extensions = &.{"svg"} }},
-                }) catch |e| return s.setStatus("Couldn't show the export dialog: {t}", .{e})) orelse return;
+                }) catch |e| return s.failed(null, "Couldn't show the export dialog: {t}", .{e})) orelse return;
                 defer s.gpa.free(path);
                 s.exportSvg(path);
             },
@@ -699,8 +710,8 @@ pub const App = struct {
             var buf: [160]u8 = undefined;
             var why: std.Io.Writer = .fixed(&buf);
             storage.printReason(&why, e, &diag) catch {};
-            if (diag.line > 0) return s.setStatus("Couldn't open {s}: {s} (line {d})", .{ name, why.buffered(), diag.line });
-            return s.setStatus("Couldn't open {s}: {s}", .{ name, why.buffered() });
+            if (diag.line > 0) return s.failed(path, "Couldn't open {s}: {s} (line {d})", .{ name, why.buffered(), diag.line });
+            return s.failed(path, "Couldn't open {s}: {s}", .{ name, why.buffered() });
         };
         s.replaceDocument(opened, path);
         s.authorize(path);
@@ -718,7 +729,7 @@ pub const App = struct {
             var buf: [120]u8 = undefined;
             var why: std.Io.Writer = .fixed(&buf);
             fig_import.printReason(&why, e) catch {};
-            return s.setStatus("Couldn't import {s}: {s}", .{ name, why.buffered() });
+            return s.failed(path, "Couldn't import {s}: {s}", .{ name, why.buffered() });
         };
         defer im.arena.deinit();
         s.replaceDocument(im.opened, null);
@@ -747,7 +758,7 @@ pub const App = struct {
         // Saving never replaces a Figma file, such as the one imported.
         if (fig_import.isFigPath(path)) return s.setStatus("Choose a name ending in {s}: kann-was doesn't write Figma files", .{storage.extension});
         s.trySave(path) catch |e|
-            return s.setStatus("Couldn't save {s}: {t}", .{ std.Io.Dir.path.basename(path), e });
+            return s.failed(path, "Couldn't save {s}: {t}", .{ std.Io.Dir.path.basename(path), e });
         s.setStatus("Saved {s}", .{std.Io.Dir.path.basename(path)});
     }
 
@@ -764,7 +775,7 @@ pub const App = struct {
     pub fn exportSvg(s: *App, path: []const u8) void {
         s.commitEdit();
         writeSvg(s.io, s.gpa, &s.doc, path) catch |e|
-            return s.setStatus("Couldn't export {s}: {t}", .{ std.Io.Dir.path.basename(path), e });
+            return s.failed(path, "Couldn't export {s}: {t}", .{ std.Io.Dir.path.basename(path), e });
         s.setStatus("Exported {s}", .{std.Io.Dir.path.basename(path)});
     }
 };

@@ -8,6 +8,7 @@ const std = @import("std");
 const ui = @import("nanoui").ui;
 const theme = @import("theme.zig");
 const git = @import("git.zig");
+const log = @import("log.zig").Scoped(.git);
 
 const Color = ui.Color;
 
@@ -55,6 +56,8 @@ pub const Changes = struct {
         ch.clear(gpa);
         const p = path orelse return;
         ch.status = git.status(io, gpa, p) catch |e| return ch.fail("Couldn't read the git status", e, null);
+        const st = ch.status.?;
+        log.debug("{s} is {t} in git: +{d} −{d} lines", .{ std.Io.Dir.path.basename(p), st.state, st.added, st.removed });
         if (!ch.pending()) return;
         var diag: git.Diagnostics = .{};
         ch.diff = git.diff(io, gpa, p, &diag) catch |e| return ch.fail("Couldn't read the changes", e, &diag);
@@ -87,6 +90,12 @@ pub const Changes = struct {
             else => @errorName(err),
         };
         ch.note(true, "{s}: {s}", .{ what, why });
+        // git.zig logged GitFailed with the command already, and the rest
+        // of these are the user's to fix, so only verbose shows them.
+        switch (err) {
+            error.GitFailed, error.NotARepository, error.Ignored, error.Conflicted, error.EmptyMessage, error.NothingToCommit => log.info("{s}: {s}", .{ what, why }),
+            else => log.err("{s}: {s}", .{ what, why }),
+        }
     }
 
     /// The commit message, trimmed.
