@@ -117,7 +117,7 @@ pub const Chat = struct {
         const t = ch.last();
         t.state = state;
         gpa.free(t.reply);
-        t.reply = std.fmt.allocPrint(gpa, fmt, args) catch &.{};
+        t.reply = gpa.print(fmt, args) catch &.{};
     }
 
     /// Stops the running request; whatever it would have answered is
@@ -281,7 +281,14 @@ pub const Chat = struct {
             .openai => badge(c, "OpenAI", theme.muted),
             .missing_key => {},
         };
-        ui.spacer(c);
+        // The model requests go to, which OPENAI_MODEL sets. A long name
+        // is cut, so the close button stays in reach; the tooltip has all of it.
+        const model = ui.div(c).grow().clip();
+        if (ch.client) |client| if (client.mode() == .openai) {
+            _ = model.tooltip(c.print("Model: {s}. Set OPENAI_MODEL to use another.", .{client.model}), .{});
+            ui.text(c, client.model, .{ .size = 12, .weight = .medium, .color = theme.muted, .truncate = .ellipsis });
+        };
+        model.end();
         ui.key(c, "close-ai");
         const x = ui.div(c).size(28, 28).rounded(8).center().hover(theme.hover_bg).tooltip("Close (Ctrl J)", .{});
         _ = ui.svg(c, .{ .key = "close", .bytes = icons.close, .size = 16, .color = theme.muted });
@@ -471,8 +478,8 @@ fn scopeLabel(gpa: std.mem.Allocator, doc: *document.Document) ![]u8 {
     const n = doc.selection.items.len;
     const p = (if (n > 0) doc.primarySelected() else null) orelse return gpa.dupe(u8, "the whole design");
     const name = if (p.name.len > 0) p.name else @tagName(p.kind);
-    if (n == 1) return std.fmt.allocPrint(gpa, "“{s}”", .{name});
-    return std.fmt.allocPrint(gpa, "“{s}” and {d} more", .{ name, n - 1 });
+    if (n == 1) return gpa.print("“{s}”", .{name});
+    return gpa.print("“{s}” and {d} more", .{ name, n - 1 });
 }
 
 fn union2(a: ui.Rect, b: ui.Rect) ui.Rect {

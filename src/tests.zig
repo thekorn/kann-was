@@ -917,7 +917,7 @@ fn mockClient(tmp: *std.testing.TmpDir, path_buf: []u8, entries: []const u8) !op
 /// A mock entry answering with the model output `output` after `delay_ms`.
 fn mockEntry(a: std.mem.Allocator, delay_ms: u32, output: []const u8) ![]const u8 {
     const body = try openai.mockBody(a, output);
-    return std.fmt.allocPrint(a, "{{\"delay_ms\":{d},\"body\":{s}}}", .{ delay_ms, body });
+    return a.print("{{\"delay_ms\":{d},\"body\":{s}}}", .{ delay_ms, body });
 }
 
 /// Draws frames until the chat's request is over, for up to four seconds.
@@ -944,7 +944,7 @@ test "the AI chat applies a described change as one undo step and answers follow
     defer state.deinit();
     const sun = try named(&state, "Sun");
     const coral = state.doc.find(sun).?.fill.?;
-    const amber = try std.fmt.allocPrint(a, "{{\"message\":\"Made the sun amber.\",\"operations\":[{{\"op\":\"update\",\"layer\":\"{d}\",\"fill\":\"#F2A541\",\"width\":400}}]}}", .{sun});
+    const amber = try a.print("{{\"message\":\"Made the sun amber.\",\"operations\":[{{\"op\":\"update\",\"layer\":\"{d}\",\"fill\":\"#F2A541\",\"width\":400}}]}}", .{sun});
     const entries = try std.mem.concat(a, u8, &.{
         "[",                                                                                  try mockEntry(a, 50, amber), ",",
         try mockEntry(a, 0, "{\"message\":\"It is amber now.\",\"operations\":[]}"), "]",
@@ -1008,7 +1008,7 @@ test "the AI chat drops a reply when the design changed, was replaced or the req
     defer state.deinit();
     const sun = try named(&state, "Sun");
     const coral = state.doc.find(sun).?.fill.?;
-    const recolor = try mockEntry(a, 300, try std.fmt.allocPrint(a, "{{\"message\":\"Done.\",\"operations\":[{{\"op\":\"update\",\"layer\":\"{d}\",\"fill\":\"#000000\"}}]}}", .{sun}));
+    const recolor = try mockEntry(a, 300, try a.print("{{\"message\":\"Done.\",\"operations\":[{{\"op\":\"update\",\"layer\":\"{d}\",\"fill\":\"#000000\"}}]}}", .{sun}));
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [256]u8 = undefined;
@@ -1069,4 +1069,19 @@ test "without OPENAI_API_KEY the AI chat says how to set it and sends nothing" {
     ask(&t, "Make the sun black");
     try std.testing.expectEqual(@as(usize, 0), state.chat.turns.items.len);
     try std.testing.expect(!state.chat.running());
+}
+
+test "the AI chat header names the model requests go to" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var client: openai.Client = try .init(gpa, std.testing.io, .{ .api_key = "sk-test", .model = "gpt-from-env" });
+    defer client.deinit();
+    state.chat.client = &client;
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    try t.clickText("Ask AI");
+    t.settle(0.2);
+    try std.testing.expect(t.hasText("OpenAI"));
+    try std.testing.expect(t.hasText("gpt-from-env"));
 }
