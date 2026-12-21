@@ -378,7 +378,8 @@ const Painter = struct {
         p.cv = null;
         // As SVG export lays it out: no wrapping, a line per `\n`, lines
         // `line_height` × size apart from the box's top, each anchored at
-        // the left, middle or right of the box.
+        // the left, middle or right of the box, the first moved by its
+        // indent.
         const style: ui.TextStyle = .{
             .size = size,
             .color = if (s.fill) |f| color(f, s.opacity) else th.text.alpha(th.text.a * s.opacity),
@@ -396,11 +397,15 @@ const Painter = struct {
         };
         var lines = std.mem.splitScalar(u8, s.text, '\n');
         var y = r.y;
-        while (lines.next()) |raw| : (y += style.line_height) {
+        var shift = s.firstLineShift() * p.view.zoom;
+        while (lines.next()) |raw| : ({
+            y += style.line_height;
+            shift = 0;
+        }) {
             const line = std.mem.trimEnd(u8, raw, "\r");
             if (line.len == 0) continue;
             const w = ui.measureText(p.c, line, style, null).w;
-            const x = switch (s.text_align) {
+            const x = shift + switch (s.text_align) {
                 .left => anchor,
                 .center => anchor - w / 2,
                 .right => anchor - w,
@@ -745,4 +750,30 @@ test "a fill fades smoothly, row by row, along the edges it fades from, under a 
     try testing.expect(near(pixel(shot, sc, 180, 45), 0x000000));
     // The stroke doesn't fade with the fill.
     try testing.expect(near(pixel(shot, sc, 100.5, 45), 0xFF0000));
+}
+
+test "a text indent moves only the first line, by half when centered, in any font" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    // Room for a badge drawn over the start of the text: the first line
+    // starts 21 in, the second back at the box's left edge, x 20.
+    _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 20, .y = 10, .w = 120, .h = 24, .text = "first\nsecond", .font_size = 10, .text_indent = 21 });
+    // Centered in the 70 the indent leaves of 100: on x 165, not 150.
+    _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 100, .y = 40, .w = 100, .h = 12, .text = "mid", .font_size = 10, .text_align = .center, .text_indent = 30 });
+    // Right aligned, the indent leaves the end at the box's right edge.
+    _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 100, .y = 60, .w = 100, .h = 12, .text = "end", .font_size = 10, .text_align = .right, .text_indent = 30 });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{ .zoom = 2 } };
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 480, .height = 200 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    try testing.expectApproxEqAbs(@as(f32, 82), t.findText("first").?.x, 1);
+    try testing.expectApproxEqAbs(@as(f32, 40), t.findText("second").?.x, 1);
+    const mid = t.findText("mid").?;
+    try testing.expectApproxEqAbs(@as(f32, 330), mid.x + mid.w / 2, 1);
+    const end = t.findText("end").?;
+    try testing.expectApproxEqAbs(@as(f32, 400), end.x + end.w, 1);
 }

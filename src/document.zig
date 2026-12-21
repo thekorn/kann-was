@@ -73,6 +73,11 @@ pub const Shape = struct {
     font_weight: f32 = 400,
     /// Text only: space added after each character.
     letter_spacing: f32 = 0,
+    /// Text only: how far the first line starts in from the box's left
+    /// edge, as CSS's `text-indent`; negative hangs it out. The other
+    /// lines keep to the edge, so a badge or initial drawn over the
+    /// start of the text has room beside the first line in any font.
+    text_indent: f32 = 0,
     /// Vector only: SVG path data (`path.zig`), owned by the document, in
     /// the shape's unit box: 0,0 is its top left and 1,1 its bottom right,
     /// so the path scales with the bounds. Filled with `fill` and outlined
@@ -113,6 +118,17 @@ pub const Shape = struct {
     /// level. Positions stay absolute; `moveBy` and `moveSelectionBy` carry
     /// descendants along with their parent.
     parent: ?Id = null,
+
+    /// How far `text_indent` moves the first line's anchor: all of it when
+    /// left aligned, half when centered in the room the indent leaves, and
+    /// none when right aligned, as CSS lays it out.
+    pub fn firstLineShift(s: Shape) f32 {
+        return switch (s.text_align) {
+            .left => s.text_indent,
+            .center => s.text_indent / 2,
+            .right => 0,
+        };
+    }
 
     /// Whether the point lies inside the shape (ellipses use their outline).
     pub fn contains(s: Shape, px: f32, py: f32) bool {

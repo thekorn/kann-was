@@ -118,6 +118,7 @@ pub const Key = enum {
     font_size,
     font_weight,
     letter_spacing,
+    text_indent,
     @"align",
     shadow,
     shadow_x,
@@ -181,7 +182,7 @@ pub const Key = enum {
         return switch (kind) {
             .rect => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
             .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
-            .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .letter_spacing, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
+            .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .letter_spacing, .text_indent, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
             .vector => &.{ .name, .left, .top, .width, .height, .path, .fill, .stroke, .stroke_width, .stroke_dash, .stroke_gap, .opacity, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
         };
     }
@@ -900,6 +901,7 @@ fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
         .font_family => .{ .string = s.font_family },
         .font_weight => .{ .number = s.font_weight },
         .letter_spacing => .{ .number = s.letter_spacing },
+        .text_indent => .{ .number = s.text_indent },
         .path => .{ .string = s.path },
         .stroke_dash => .{ .number = s.stroke_dash },
         .stroke_gap => .{ .number = s.stroke_gap },
@@ -939,6 +941,7 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
         .font_family = if (e.kind == .text) resolved(src, c, .font_family).string else "",
         .font_weight = if (e.kind == .text) resolved(src, c, .font_weight).number else 400,
         .letter_spacing = if (e.kind == .text) resolved(src, c, .letter_spacing).number else 0,
+        .text_indent = if (e.kind == .text) resolved(src, c, .text_indent).number else 0,
         .path = if (e.kind == .vector) resolved(src, c, .path).string else "",
         .stroke_dash = if (e.kind == .vector) resolved(src, c, .stroke_dash).number else 0,
         .stroke_gap = if (e.kind == .vector) resolved(src, c, .stroke_gap).number else 0,

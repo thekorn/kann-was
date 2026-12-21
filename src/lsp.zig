@@ -812,6 +812,7 @@ fn keyDoc(k: Key) []const u8 {
         .font_size => "Font size of a text layer.",
         .font_weight => "Font weight of a text layer, from 1 to 1000: 400 regular, 500 medium, 600 semibold, 700 bold.",
         .letter_spacing => "Space added after each character of a text layer.",
+        .text_indent => "How far the first line of a text layer starts in from its left edge, as CSS's `text-indent`; the other lines keep to the edge. Negative hangs the first line out.",
         .shadow => "Color of a drop shadow under the layer, or `none`.",
         .shadow_x => "How far right the shadow falls.",
         .shadow_y => "How far down the shadow falls.",

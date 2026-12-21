@@ -163,7 +163,7 @@ fn writeShape(w: *Writer, s: Shape, defs: *usize) Writer.Error!void {
                 .right => .{ s.x + s.w, "end" },
             };
             try w.writeAll("<text xml:space=\"preserve\"");
-            try writeAttr(w, "x", anchor_x);
+            try writeAttr(w, "x", anchor_x + s.firstLineShift());
             try writeAttr(w, "y", s.y);
             try writeAttr(w, "font-size", s.font_size);
             try w.writeAll(" font-family=\"");
@@ -191,7 +191,7 @@ fn writeShape(w: *Writer, s: Shape, defs: *usize) Writer.Error!void {
         var first = true;
         while (lines.next()) |line| {
             try w.writeAll("<tspan");
-            try writeAttr(w, "x", anchor_x);
+            try writeAttr(w, "x", if (first) anchor_x + s.firstLineShift() else anchor_x);
             try writeAttr(w, "dy", if (first) 0 else s.font_size * line_height);
             try w.writeAll(">");
             try writeEscaped(w, std.mem.trimEnd(u8, line, "\r"));
@@ -550,7 +550,7 @@ test "a design file exports nested layers at absolute positions and skips only h
     ++ "\tbye</tspan></text>\n</svg>\n", svg);
 }
 
-test "clipping frames, vectors, shadows, pictures and fonts export as SVG draws them" {
+test "clipping frames, vectors, shadows, pictures, fonts and indents export as SVG draws them" {
     const storage = @import("storage.zig");
     var o = try storage.open(testing.allocator,
         \\kannwas 2
@@ -566,10 +566,12 @@ test "clipping frames, vectors, shadows, pictures and fonts export as SVG draws 
         \\    fill: #112233, shadow: #00000040, shadow-y: 2, shadow-blur: 8
         \\  }
         \\  photo = ellipse {width: 20, height: 20, image: images.dot, image-fit: .contain, stroke: #FFFFFF, stroke-width: 1}
-        \\  title = text {left: 30, width: 60, height: 20, contents: "Hi", font-family: "Roboto", font-weight: 600, letter-spacing: -0.5, fill: #000000}
+        \\  title = text {left: 30, width: 60, height: 20, contents: "Hi", font-family: "Roboto", font-weight: 600, letter-spacing: -0.5, text-indent: 4, fill: #000000}
         \\}
         \\
         \\tear = vector {left: 0, top: 100, width: 300, height: 1, path: "M0 0.5L1 0.5", stroke: #B3B3B3, stroke-width: 1, stroke-dash: 6, stroke-gap: 5}
+        \\
+        \\note = text {left: 0, top: 120, width: 80, height: 40, contents: "a\nb", text-indent: 12, align: .center}
         \\
     , null);
     defer o.deinit();
@@ -585,9 +587,10 @@ test "clipping frames, vectors, shadows, pictures and fonts export as SVG draws 
         \\<clipPath id="image-3"><ellipse cx="20" cy="30" rx="10" ry="10"/></clipPath>
         \\<image x="10" y="20" width="20" height="20" preserveAspectRatio="xMidYMid meet" clip-path="url(#image-3)" href="data:image/png;base64,iVBORw0KGgo="/>
         \\<ellipse cx="20" cy="30" rx="10" ry="10" fill="none" stroke="#ffffff" stroke-width="1"/>
-        \\<text xml:space="preserve" x="40" y="20" font-size="16" font-family="Roboto, Inter, Helvetica, Arial, sans-serif" font-weight="600" letter-spacing="-0.5" text-anchor="start" dominant-baseline="text-before-edge" fill="#000000">Hi</text>
+        \\<text xml:space="preserve" x="44" y="20" font-size="16" font-family="Roboto, Inter, Helvetica, Arial, sans-serif" font-weight="600" letter-spacing="-0.5" text-anchor="start" dominant-baseline="text-before-edge" fill="#000000">Hi</text>
         \\</g>
         \\<path d="M0 100.5L300 100.5" stroke-dasharray="6 5" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+        \\<text xml:space="preserve" x="46" y="120" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="none"><tspan x="46" dy="0">a</tspan><tspan x="40" dy="19.2">b</tspan></text>
         \\
     , body(svg));
 }
