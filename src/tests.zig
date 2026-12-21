@@ -3,6 +3,7 @@ const std = @import("std");
 const ui = @import("nanoui").ui;
 const App = @import("app.zig").App;
 const log = @import("log.zig");
+const document = @import("document.zig");
 
 test {
     _ = @import("app.zig");
@@ -1278,4 +1279,44 @@ test "the AI chat pastes images, keeps text paste, and sends images with that me
     try std.testing.expectEqual(@as(usize, 1), state.chat.images.items.len);
     state.replaceDocument(.{ .doc = .init(gpa), .source = try @import("storage.zig").newSource(gpa) }, null);
     try std.testing.expectEqual(@as(usize, 0), state.chat.images.items.len);
+}
+
+test "the inspector's mode switch draws the design in another mode and keeps edits" {
+    const storage = @import("storage.zig");
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    const text =
+        \\kannwas 2
+        \\
+        \\colors = tokens {
+        \\  paper: #FFFFFF
+        \\}
+        \\
+        \\night = mode {
+        \\  colors.paper: #0F1A2A
+        \\}
+        \\
+        \\artboard {width: 400, height: 300, background: colors.paper}
+        \\
+        \\card = frame {width: 100, height: 50, fill: colors.paper}
+        \\
+    ;
+    state.replaceDocument(try storage.open(gpa, text, null), null);
+    state.inspector_open = true;
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    try std.testing.expect(t.hasText("Mode"));
+    (try state.doc.edit(state.doc.shapes.items[0].id)).w = 120;
+
+    try t.clickText("night");
+    t.settle(0.2);
+    try std.testing.expectEqual(document.Color.hex(0x0F1A2A), state.doc.background.?);
+    try std.testing.expectEqual(document.Color.hex(0x0F1A2A), state.doc.shapes.items[0].fill.?);
+    try std.testing.expectEqual(@as(f32, 120), state.doc.shapes.items[0].w);
+    try std.testing.expect(state.dirty());
+
+    try t.clickText("Default");
+    t.settle(0.2);
+    try std.testing.expectEqual(document.Color.hex(0xFFFFFF), state.doc.shapes.items[0].fill.?);
 }

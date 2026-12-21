@@ -22,7 +22,7 @@ module.exports = grammar({
   rules: {
     source_file: $ => seq(
       optional($.header),
-      repeat(choice($.token_group, $.artboard, $.layer)),
+      repeat(choice($.token_group, $.mode, $.artboard, $.layer)),
     ),
 
     // `kannwas 2`, the first line.
@@ -41,6 +41,22 @@ module.exports = grammar({
 
     token_definition: $ => seq(
       field('name', $.identifier),
+      ':',
+      field('value', $._value),
+    ),
+
+    // `dark = mode { colors.paper: #0F1A2A }`: other values for tokens.
+    mode: $ => seq(
+      field('name', $.identifier),
+      '=',
+      'mode',
+      field('body', $.mode_block),
+    ),
+
+    mode_block: $ => seq('{', commaOptional($.mode_definition), '}'),
+
+    mode_definition: $ => seq(
+      field('token', $.reference),
       ':',
       field('value', $._value),
     ),

@@ -33,7 +33,9 @@
 //! differs: its own properties, and `child { ... }` blocks that override
 //! properties of the copied children. Token groups hold colors, numbers and
 //! strings that properties reference as `group.token`; a token may alias
-//! another token. `//` comments are kept with the item they precede.
+//! another token. `name = mode { group.token: value }` gives tokens other
+//! values in a mode, such as dark, and `mode: "name"` on the artboard draws
+//! the design in it. `//` comments are kept with the item they precede.
 //!
 //! `Source` keeps this structure beside the flat `Document` the editor edits.
 //! `write` merges the document back into it, so a save keeps the references
@@ -139,6 +141,7 @@ pub const Key = enum {
     visible,
     locked,
     background,
+    mode,
 
     pub const Type = enum { number, color, string, text_align, image_fit, boolean };
 
@@ -169,7 +172,7 @@ pub const Key = enum {
 
     pub fn valueType(k: Key) Type {
         return switch (k) {
-            .name, .contents, .font_family, .path, .image, .gradient => .string,
+            .name, .contents, .font_family, .path, .image, .gradient, .mode => .string,
             .fill, .stroke, .background, .shadow => .color,
             .@"align" => .text_align,
             .image_fit => .image_fit,
@@ -180,7 +183,7 @@ pub const Key = enum {
 
     /// Whether a layer of `kind` may set this key; null is the artboard.
     pub fn allowed(k: Key, kind: ?Kind) bool {
-        const layer = kind orelse return k == .width or k == .height or k == .background;
+        const layer = kind orelse return k == .width or k == .height or k == .background or k == .mode;
         for (fields(layer)) |f| if (f == k) return true;
         return false;
     }
@@ -293,6 +296,9 @@ const TokenEntry = struct {
 const Group = struct {
     name: []const u8,
     exported: bool = false,
+    /// A mode (`name = mode { … }`): its entries are named `group.token`
+    /// and replace those tokens' values while the design is in it.
+    mode: bool = false,
     entries: std.ArrayList(TokenEntry) = .empty,
     comments: []const []const u8 = &.{},
     trailing: []const []const u8 = &.{},
@@ -334,6 +340,8 @@ pub const Source = struct {
     /// Comments at the end of the file.
     trailing: []const []const u8 = &.{},
     entries: std.AutoHashMapUnmanaged(Id, *Entry) = .empty,
+    /// The mode the design was read in, from `mode` on the artboard.
+    active: ?*Group = null,
 
     /// An empty source, to save a document for the first time.
     pub fn create(gpa: Allocator) Allocator.Error!*Source {
@@ -363,6 +371,48 @@ pub const Source = struct {
 
     fn artboard(s: *Source) ?*Node {
         for (s.items.items) |it| if (it == .artboard) return it.artboard;
+        return null;
+    }
+
+    /// The names of the design's modes, in the order written.
+    pub fn modes(s: *Source, a: Allocator) Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (s.items.items) |it| if (it == .group and it.group.mode) try out.append(a, it.group.name);
+        return out.toOwnedSlice(a);
+    }
+
+    /// The mode the design is drawn in, "" for none.
+    pub fn activeMode(s: *const Source) []const u8 {
+        return if (s.active) |g| g.name else "";
+    }
+
+    /// Sets `mode` on the artboard to `name`, or removes it for "", so the
+    /// design is drawn in that mode once written and read again.
+    pub fn setMode(s: *Source, name: []const u8) Allocator.Error!void {
+        const a = s.arena();
+        const n = s.artboard() orelse blk: {
+            if (name.len == 0) return;
+            const n = try a.create(Node);
+            n.* = .{ .name = "artboard" };
+            try s.items.insert(a, 0, .{ .artboard = n });
+            break :blk n;
+        };
+        for (n.props.items, 0..) |*p, i| if (p.key == .mode) {
+            if (name.len == 0) {
+                _ = n.props.orderedRemove(i);
+            } else p.value = .{ .string = try a.dupe(u8, name) };
+            return;
+        };
+        if (name.len > 0) try n.props.append(a, .{ .key = .mode, .value = .{ .string = try a.dupe(u8, name) } });
+    }
+
+    /// The entry of the active mode that replaces `group.name`, if any.
+    fn override(s: *const Source, group: []const u8, name: []const u8) ?*TokenEntry {
+        const m = s.active orelse return null;
+        for (m.entries.items) |*e| {
+            const dot = std.mem.findScalar(u8, e.name, '.') orelse continue;
+            if (std.mem.eql(u8, e.name[0..dot], group) and std.mem.eql(u8, e.name[dot + 1 ..], name)) return e;
+        }
         return null;
     }
 };
@@ -505,10 +555,11 @@ const Parser = struct {
             if (src.findTop(name) != null) return p.fail(error.Malformed, t.line, name);
             _ = try p.expect(.equals);
             const kind_token = try p.expect(.ident);
-            if (std.mem.eql(u8, kind_token.text, "tokens")) {
+            const is_mode = std.mem.eql(u8, kind_token.text, "mode");
+            if (std.mem.eql(u8, kind_token.text, "tokens") or is_mode) {
                 _ = try p.expect(.l_brace);
                 const g = try p.a.create(Group);
-                g.* = .{ .name = name, .exported = exported, .comments = comments, .line = t.line };
+                g.* = .{ .name = name, .exported = exported, .mode = is_mode, .comments = comments, .line = t.line };
                 try p.parseTokens(g);
                 try src.items.append(p.a, .{ .group = g });
             } else {
@@ -519,6 +570,13 @@ const Parser = struct {
             }
         }
         src.trailing = try p.takeComments();
+    }
+
+    fn qualified(p: *Parser, t: Token) Error![]const u8 {
+        const dot = std.mem.findScalar(u8, t.text, '.') orelse return p.fail(error.Malformed, t.line, t.text);
+        if (dot == 0 or dot + 1 == t.text.len or std.mem.findScalarPos(u8, t.text, dot + 1, '.') != null)
+            return p.fail(error.Malformed, t.line, t.text);
+        return t.text;
     }
 
     fn identifier(p: *Parser, t: Token) Error![]const u8 {
@@ -599,7 +657,8 @@ const Parser = struct {
                 .ident => {},
                 else => return p.fail(error.Malformed, t.line, t.text),
             }
-            const name = try p.identifier(t);
+            // A mode names the tokens it changes by group: `colors.ink`.
+            const name = if (g.mode) try p.qualified(t) else try p.identifier(t);
             if (g.find(name) != null) return p.fail(error.Malformed, t.line, name);
             const comments = try p.takeComments();
             _ = try p.expect(.colon);
@@ -724,7 +783,7 @@ const Resolver = struct {
     fn token(r: *Resolver, group_name: []const u8, ref: Ref, line: usize) Error!Value {
         const g_name = if (ref.group.len == 0) group_name else ref.group;
         const g = if (r.src.findTop(g_name)) |it| switch (it) {
-            .group => |g| g,
+            .group => |g| if (g.mode) null else g,
             else => null,
         } else null;
         const e = (if (g) |gg| gg.find(ref.name) else null) orelse {
@@ -738,9 +797,12 @@ const Resolver = struct {
             .unresolved => {},
         }
         e.state = .resolving;
-        e.resolved = switch (e.value) {
-            .ref => |inner| try r.token(g.?.name, inner, e.line),
-            else => e.value,
+        // In a mode that changes it, the mode's value; aliases there name
+        // tokens of the same group, as in the group.
+        const own = r.src.override(g.?.name, e.name) orelse e;
+        e.resolved = switch (own.value) {
+            .ref => |inner| try r.token(g.?.name, inner, own.line),
+            else => own.value,
         };
         e.state = .resolved;
         return e.resolved;
@@ -879,7 +941,7 @@ fn defaultValue(key: Key) Value {
         .@"align" => .{ .text_align = s.text_align },
         .visible => .{ .boolean = s.visible },
         .locked => .{ .boolean = s.locked },
-        .name, .background => unreachable,
+        .name, .background, .mode => unreachable,
         inline else => |k| shapeValue(s, k, 0, 0),
     };
 }
@@ -931,7 +993,7 @@ fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
         .fade_bottom => .{ .number = s.fade_bottom },
         .fade_left => .{ .number = s.fade_left },
         .fade_right => .{ .number = s.fade_right },
-        .background => unreachable,
+        .background, .mode => unreachable,
     };
 }
 
@@ -1049,9 +1111,26 @@ pub fn read(gpa: Allocator, text: []const u8, first_line: usize, diag: ?*Diagnos
     try p.parseFile(src);
 
     var r: Resolver = .{ .src = src, .a = a, .diag = diag };
+    if (src.artboard()) |n| if (n.prop(.mode)) |pr| if (pr.value == .string and pr.value.string.len > 0) {
+        const it = src.findTop(pr.value.string);
+        if (it == null or it.? != .group or !it.?.group.mode) return r.fail(error.UnknownReference, pr.line, pr.value.string);
+        src.active = it.?.group;
+    };
     for (src.items.items) |it| switch (it) {
         .group => |g| for (g.entries.items) |e| {
-            _ = try r.token(g.name, .{ .group = g.name, .name = e.name }, e.line);
+            if (!g.mode) {
+                _ = try r.token(g.name, .{ .group = g.name, .name = e.name }, e.line);
+                continue;
+            }
+            // Each token a mode changes exists, and so does what it
+            // refers to.
+            const dot = std.mem.findScalar(u8, e.name, '.').?;
+            const target: Ref = .{ .group = e.name[0..dot], .name = e.name[dot + 1 ..] };
+            const was = try r.token("", target, e.line);
+            if (e.value == .ref) {
+                const v = try r.token(target.group, e.value.ref, e.line);
+                if (v.valueType() != was.valueType()) return r.fail(error.TypeMismatch, e.line, e.name);
+            } else if (e.value.valueType() != was.valueType()) return r.fail(error.TypeMismatch, e.line, e.name);
         },
         .artboard => |n| for (n.props.items) |pr| {
             if (!pr.key.allowed(null)) return r.fail(error.Unsupported, pr.line, pr.key.text());
@@ -1517,7 +1596,7 @@ fn printValue(w: *Io.Writer, v: Value) Io.Writer.Error!void {
 
 fn printGroup(w: *Io.Writer, g: *Group) Io.Writer.Error!void {
     try printComments(w, g.comments, 0);
-    try w.print("{s}{s} = tokens {{\n", .{ if (g.exported) "export " else "", g.name });
+    try w.print("{s}{s} = {s} {{\n", .{ if (g.exported) "export " else "", g.name, if (g.mode) "mode" else "tokens" });
     for (g.entries.items, 0..) |e, i| {
         try printComments(w, e.comments, 2);
         try w.print("  {s}: ", .{e.name});
@@ -2378,6 +2457,62 @@ test "a fill's fade keeps its token through an edit, a save and a reopen" {
     try testing.expectEqual(.{ 0.4, 0.25 }, .{ r.shape("scrim", 1).fade_top, r.shape("scrim", 1).fade_right });
 }
 
+test "a mode gives tokens its values while the artboard names it, and saves back unchanged" {
+    const text =
+        \\kannwas 2
+        \\
+        \\colors = tokens {
+        \\  paper: #FFFFFF,
+        \\  ink: #111111,
+        \\  // An alias follows the mode's value of what it names.
+        \\  text: ink
+        \\}
+        \\
+        \\// Dark: the page dark, its text light.
+        \\dark = mode {
+        \\  colors.paper: #0F1A2A,
+        \\  colors.ink: paper
+        \\}
+        \\
+        \\artboard {width: 200, height: 100, background: colors.paper, mode: "dark"}
+        \\
+        \\card = frame {
+        \\  width: 100,
+        \\  height: 50,
+        \\  fill: colors.paper
+        \\
+        \\  label = text {width: 100, height: 20, contents: "Hi", fill: colors.text}
+        \\}
+        \\
+    ;
+    var l = try Loaded.open(text, null);
+    defer l.deinit();
+    try testing.expectEqualStrings("dark", l.src.activeMode());
+    const modes = try l.src.modes(testing.allocator);
+    defer testing.allocator.free(modes);
+    try testing.expectEqual(@as(usize, 1), modes.len);
+    try testing.expectEqual(Color.hex(0x0F1A2A), l.doc.background.?);
+    try testing.expectEqual(Color.hex(0x0F1A2A), l.shape("card", 0).fill.?);
+    // colors.text aliases ink, which dark sets to paper: dark's paper.
+    try testing.expectEqual(Color.hex(0x0F1A2A), l.shape("label", 0).fill.?);
+    const same = try l.save();
+    defer testing.allocator.free(same);
+    try testing.expectEqualStrings(text["kannwas 2\n".len - 1 ..], same[std.mem.findScalar(u8, same, '\n').? ..]);
+
+    // Back to the tokens' own values, an edit kept.
+    (try l.doc.edit(l.id("card", 0))).w = 120;
+    try l.src.setMode("");
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try testing.expectEqualStrings("", r.src.activeMode());
+    try expectContains(bytes, "artboard {width: 200, height: 100, background: colors.paper}");
+    try testing.expectEqual(Color.hex(0xFFFFFF), r.shape("card", 0).fill.?);
+    try testing.expectEqual(Color.hex(0x111111), r.shape("label", 0).fill.?);
+    try testing.expectEqual(@as(f32, 120), r.shape("card", 0).w);
+}
+
 test "invalid references and unsupported constructs name their line" {
     const head = "kannwas 2\nsizes = tokens {pill: 32}\nb = frame {label = text {}}\n";
     const cases = [_]struct { src: []const u8, err: anyerror, line: usize, subject: []const u8 }{
@@ -2387,6 +2522,11 @@ test "invalid references and unsupported constructs name their line" {
         .{ .src = head ++ "x = frame {fill: pill}\n", .err = error.UnknownReference, .line = 4, .subject = "pill" },
         .{ .src = head ++ "t = tokens {\n  a: b,\n  b: a\n}\n", .err = error.CircularReference, .line = 5, .subject = "a" },
         .{ .src = head ++ "t = tokens {a: nope}\n", .err = error.UnknownReference, .line = 4, .subject = "t.nope" },
+        .{ .src = head ++ "m = mode {sizes.wide: 4}\n", .err = error.UnknownReference, .line = 4, .subject = "sizes.wide" },
+        .{ .src = head ++ "m = mode {sizes.pill: #FFFFFF}\n", .err = error.TypeMismatch, .line = 4, .subject = "sizes.pill" },
+        .{ .src = head ++ "m = mode {pill: 4}\n", .err = error.Malformed, .line = 4, .subject = "pill" },
+        .{ .src = head ++ "artboard {width: 10, height: 10, mode: \"dim\"}\n", .err = error.UnknownReference, .line = 4, .subject = "dim" },
+        .{ .src = head ++ "m = mode {sizes.pill: 4}\nx = frame {width: m.sizes}\n", .err = error.UnknownReference, .line = 5, .subject = "m.sizes" },
         .{ .src = head ++ "x = frame : nope {}\n", .err = error.UnknownReference, .line = 4, .subject = "nope" },
         .{ .src = head ++ "x = frame : sizes {}\n", .err = error.UnknownReference, .line = 4, .subject = "sizes" },
         .{ .src = head ++ "x = frame : x {}\n", .err = error.CircularReference, .line = 4, .subject = "x" },

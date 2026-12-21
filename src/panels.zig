@@ -41,6 +41,9 @@ pub const Panels = struct {
     renaming: Id = 0,
     /// A field label being dragged to change its value.
     scrub: ?Scrub = null,
+    /// The mode the user picked this frame, "" for none; the app draws
+    /// the design in it once the frame is built.
+    mode_request: ?[]const u8 = null,
 
     const Scrub = struct { field: Field, start: f32, from_x: f32 };
 
@@ -229,6 +232,11 @@ pub const Panels = struct {
             ui.text(c, "Nothing selected", .{ .size = theme.font_size, .color = theme.text });
             ui.text(c, "Select a layer to edit its position, size, fill and text.", .{ .size = theme.font_size, .color = theme.muted, .wrap = true });
             ui.textf(c, .{ .size = theme.font_size, .color = theme.muted }, "Artboard {d:.0} × {d:.0}", .{ doc.width, doc.height });
+            const modes = src.modes(c.alloc()) catch &.{};
+            if (modes.len > 0) {
+                section(c, "Mode");
+                modeRow(p, c, modes, src.activeMode());
+            }
             ui.end(c);
             p.focus = focused;
             p.endUnlessActive(c, doc);
@@ -526,6 +534,23 @@ fn alignRow(c: *ui.Context, doc: *Document, current: document.TextAlign) void {
         ui.text(c, name, .{ .size = theme.font_size, .color = if (on) .white else theme.muted, .weight = if (on) .medium else .regular });
         ui.end(c);
         if (hit.clicked and !on) setAlign(doc, a);
+    }
+}
+
+/// The design's modes, and its tokens' own values as Default: the one it
+/// is drawn in marked, the others to pick.
+fn modeRow(p: *Panels, c: *ui.Context, modes: []const []const u8, current: []const u8) void {
+    ui.row(c, .{ .width = .fill, .padding = .all(2), .gap = 2, .radius = theme.radius, .background = theme.input_bg });
+    defer ui.end(c);
+    for (0..modes.len + 1) |i| {
+        const name = if (i == 0) "" else modes[i - 1];
+        const on = std.mem.eql(u8, name, current);
+        const seg = c.open(.{ .grow = 1, .width = .{ .px = 0 }, .height = .{ .px = theme.row_height - 4 }, .radius = theme.radius - 2, .align_items = .center, .justify = .center, .background = if (on) theme.text else null }, null);
+        const hit = c.interact(seg, .{});
+        if (hit.hovered and !on) c.node(seg).style.background = theme.hover_bg.alpha(0.5);
+        ui.text(c, if (i == 0) "Default" else name, .{ .size = theme.font_size, .color = if (on) .white else theme.muted, .weight = if (on) .medium else .regular });
+        ui.end(c);
+        if (hit.clicked and !on) p.mode_request = name;
     }
 }
 

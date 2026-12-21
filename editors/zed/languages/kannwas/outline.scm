@@ -6,6 +6,10 @@
   name: (identifier) @name
   "tokens" @context) @item
 
+(mode
+  name: (identifier) @name
+  "mode" @context) @item
+
 (artboard "artboard" @name) @item
 
 (layer

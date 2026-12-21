@@ -43,6 +43,34 @@ export sizes = tokens {pill: 32, small: 1.5e-3, tight: -2px}
         (number)))))
 
 ==================
+Modes
+==================
+
+// Dark: the page dark.
+dark = mode {
+  colors.paper: #0F1A2A,
+  colors.ink: paper
+}
+
+---
+
+(source_file
+  (comment)
+  (mode
+    (identifier)
+    (mode_block
+      (mode_definition
+        (reference
+          (identifier)
+          (identifier))
+        (color))
+      (mode_definition
+        (reference
+          (identifier)
+          (identifier))
+        (identifier)))))
+
+==================
 Artboard
 ==================
 

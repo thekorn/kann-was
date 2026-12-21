@@ -6,6 +6,7 @@
   "kannwas"
   "export"
   "tokens"
+  "mode"
   "artboard"
 ] @keyword
 
@@ -15,6 +16,7 @@
 
 ; Names that the file defines.
 (token_group name: (identifier) @namespace)
+(mode name: (identifier) @namespace)
 (token_definition name: (identifier) @constant)
 (layer name: (identifier) @variable)
 (override name: (identifier) @variable)

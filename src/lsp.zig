@@ -562,8 +562,11 @@ const Parser = struct {
             }
             p.i += 2;
             const kind = p.peek(0);
-            if (kind != null and kind.?.tag == .ident and std.mem.eql(u8, p.text(kind.?), "tokens") and !p.lineBreak(name.span.end, kind.?.span.start)) {
-                try p.an.add(kind.?.span, .{ .keyword = "tokens" }, false);
+            const group_word: ?[]const u8 = if (kind != null and kind.?.tag == .ident and !p.lineBreak(name.span.end, kind.?.span.start)) for ([_][]const u8{ "tokens", "mode" }) |w| {
+                if (std.mem.eql(u8, p.text(kind.?), w)) break w;
+            } else null else null;
+            if (group_word) |word| {
+                try p.an.add(kind.?.span, .{ .keyword = word }, false);
                 const n = try p.node(.{ .what = .group, .name = name.span, .exported = exported });
                 p.i += 1;
                 if (p.isTag(0, .l_brace)) try p.body(n);
@@ -832,6 +835,7 @@ fn keyDoc(k: Key) []const u8 {
         .visible => "Whether the layer is drawn.",
         .locked => "Whether the layer is locked against selection on the canvas.",
         .background => "Background color of the artboard.",
+        .mode => "The mode the design is drawn in, by the name of a `mode` item: its tokens take the values that mode gives them.",
     };
 }
 
@@ -842,7 +846,8 @@ fn keywordDoc(s: []const u8) ?[]const u8 {
         .{ "text", "A text layer: `contents`, `font-family`, `font-size`, `font-weight` and `align`." },
         .{ "vector", "A shape drawn by a `path`: an icon, a curve or a line." },
         .{ "tokens", "A token group: named colors, numbers and strings that properties refer to as `group.token`. A token may alias another token of the group by its bare name." },
-        .{ "artboard", "The page: `width`, `height` and `background`." },
+        .{ "artboard", "The page: `width`, `height`, `background` and the `mode` it is drawn in." },
+        .{ "mode", "A mode, such as dark: the tokens it names as `group.token` take the values it gives them while `mode` on the artboard names it." },
         .{ "export", "Marks a component or token group as public." },
         .{ "none", "No color." },
         .{ "true", "Boolean true." },
@@ -1370,7 +1375,7 @@ const Completer = struct {
     fn keys(c: *Completer, b: *Node, kind: ?Kind) Allocator.Error!void {
         const an = c.f.an;
         for (std.enums.values(Key)) |k| {
-            if (k == .background and b.what != .artboard) continue;
+            if ((k == .background or k == .mode) and b.what != .artboard) continue;
             if (b.what == .artboard and !k.allowed(null)) continue;
             if (b.what != .artboard) if (kind) |kk| if (!k.allowed(kk)) continue;
             for (b.props.items) |p| {
@@ -2176,7 +2181,7 @@ test "hovers explain token groups and keywords" {
     try testing.expectEqualStrings(keywordDoc("export").?, (try hoverOn(a, sample, "export", 0)).?);
     try testing.expectEqualStrings(keywordDoc("ellipse").?, (try hoverOn(a, sample, "ellipse", 0)).?);
     const words = "kannwas 2\nartboard {background: none}\nt = text {align: .center, visible: false}\nr = rectangle {}\n";
-    try testing.expectEqualStrings("The page: `width`, `height` and `background`.", (try hoverOn(a, words, "artboard", 0)).?);
+    try testing.expectEqualStrings("The page: `width`, `height`, `background` and the `mode` it is drawn in.", (try hoverOn(a, words, "artboard", 0)).?);
     try testing.expectEqualStrings("No color.", (try hoverOn(a, words, "none", 0)).?);
     try testing.expectEqualStrings("Center text horizontally.", (try hoverOn(a, words, ".center", 3)).?);
     try testing.expectEqualStrings("Boolean false.", (try hoverOn(a, words, "false", 0)).?);

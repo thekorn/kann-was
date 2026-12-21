@@ -70,6 +70,9 @@ pub const App = struct {
     text_buf: ui.TextBuffer = .{},
 
     pending: ?Action = null,
+    /// The mode the user picked, which the next frame draws the design in
+    /// before it shows anything (owned); "" for none.
+    next_mode: ?[]u8 = null,
     /// A system dialog is open: its loop also runs MCP calls, which wait.
     modal: bool = false,
     /// Folders the user opened or saved a design in this session, resolved
@@ -95,6 +98,7 @@ pub const App = struct {
         s.chat.deinit(s.gpa);
         if (s.path) |p| s.gpa.free(p);
         if (s.import_name) |n| s.gpa.free(n);
+        if (s.next_mode) |m| s.gpa.free(m);
         for (s.folders.items) |f| s.gpa.free(f);
         s.folders.deinit(s.gpa);
     }
@@ -154,6 +158,11 @@ pub const App = struct {
         c.theme.text = theme.text;
         c.theme.muted = theme.muted;
         c.hand_cursor = false;
+        if (s.next_mode) |m| {
+            s.next_mode = null;
+            defer s.gpa.free(m);
+            s.switchMode(m);
+        }
         const root = ui.div(c).sizeFull().clip();
         defer root.end();
         s.keys(c);
@@ -178,6 +187,12 @@ pub const App = struct {
             const panel = ui.div(c).fixed().layer(20).offset(right, 0).w(theme.inspector_width).hFull().bg(theme.panel_bg).border(theme.border).pt(64).occlude();
             s.panels.inspector(c, &s.doc, s.source);
             panel.end();
+            if (s.panels.mode_request) |m| {
+                s.panels.mode_request = null;
+                if (s.next_mode) |old| s.gpa.free(old);
+                s.next_mode = s.gpa.dupe(u8, m) catch null;
+                if (s.window) |w| w.redraw();
+            }
         }
         if (s.changes_open) {
             const top = theme.toolbar_height + 2 * theme.margin;
@@ -630,8 +645,33 @@ pub const App = struct {
         if (s.window) |w| w.redraw();
     }
 
+    /// Draws the design in mode `name`, "" for its tokens' own values: the
+    /// edits so far and the new mode are written into the source and read
+    /// back, so every token takes that mode's value. The view stays where
+    /// it is; undo starts afresh.
+    pub fn switchMode(s: *App, name: []const u8) void {
+        s.commitEdit();
+        s.panels.endSession(&s.doc);
+        var out: std.Io.Writer.Allocating = .init(s.gpa);
+        defer out.deinit();
+        s.source.setMode(name) catch |e| return s.failed(null, "Couldn't switch modes: {t}", .{e});
+        storage.save(&s.doc, s.source, &out.writer) catch |e| return s.failed(null, "Couldn't switch modes: {t}", .{e});
+        const opened = storage.open(s.gpa, out.written(), null) catch |e| return s.failed(null, "Couldn't switch modes: {t}", .{e});
+        const keep_view = s.cv;
+        const keep_fitted = s.fitted;
+        const path = if (s.path) |p| s.gpa.dupe(u8, p) catch null else null;
+        defer if (path) |p| s.gpa.free(p);
+        s.replaceDocument(opened, path);
+        s.cv = keep_view;
+        s.fitted = keep_fitted;
+        // The file on disk is still in the mode it was saved in.
+        s.saved_revision = std.math.maxInt(u64);
+        s.setStatus("Showing {s}", .{if (name.len == 0) "the default mode" else name});
+    }
+
     fn perform(s: *App, a: Action) void {
         switch (a) {
+
             .new => {
                 if (!s.confirmDiscard()) return;
                 const src = storage.newSource(s.gpa) catch |e| return s.failed(null, "Couldn't start a new design: {t}", .{e});
