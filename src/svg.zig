@@ -16,6 +16,9 @@
 //!   embedding their `data:` URL, cut to rounded corners by a `clipPath`.
 //! - Frames that clip wrap their descendants in a group with a
 //!   `clipPath`, shadows are `feDropShadow` filters.
+//! - A fill that fades is a `linearGradient` of its color, masked by a
+//!   second one when it fades both across and down; its stroke is a
+//!   separate element above it, so it doesn't fade.
 
 const std = @import("std");
 const document = @import("document.zig");
@@ -126,18 +129,24 @@ fn writeShape(w: *Writer, s: Shape, defs: *usize) Writer.Error!void {
                 defs.* += 1;
                 try writeShadow(w, s, defs.*);
             }
-            try writeOutline(w, s);
-            if (shadow) try w.print(" filter=\"url(#shadow-{d})\"", .{defs.*});
-            if (s.image.len == 0) {
-                try writeStyle(w, s);
-                return w.writeAll("/>\n");
-            }
+            const shadow_id: ?usize = if (shadow) defs.* else null;
             // Fill, picture, then the stroke above them both.
-            var fill_only = s;
-            fill_only.stroke = null;
-            try writeStyle(w, fill_only);
-            try w.writeAll("/>\n");
-            try writeImage(w, s, defs);
+            if (s.fill != null and s.fades()) {
+                defs.* += 1;
+                try writeFadedFill(w, s, defs.*, shadow_id);
+            } else {
+                try writeOutline(w, s);
+                if (shadow_id) |id| try w.print(" filter=\"url(#shadow-{d})\"", .{id});
+                if (s.image.len == 0) {
+                    try writeStyle(w, s);
+                    return w.writeAll("/>\n");
+                }
+                var fill_only = s;
+                fill_only.stroke = null;
+                try writeStyle(w, fill_only);
+                try w.writeAll("/>\n");
+            }
+            if (s.image.len > 0) try writeImage(w, s, defs);
             if (s.stroke != null and s.stroke_width > 0) {
                 var line = s;
                 line.fill = null;
@@ -247,8 +256,54 @@ fn writeStyle(w: *Writer, s: Shape) Writer.Error!void {
         try writePaint(w, "stroke", c);
         try writeAttr(w, "stroke-width", s.stroke_width);
     };
+    try writeOpacity(w, s);
+}
+
+fn writeOpacity(w: *Writer, s: Shape) Writer.Error!void {
     const opacity = std.math.clamp(s.opacity, 0, 1);
     if (opacity < 1) try writeAttr(w, "opacity", opacity);
+}
+
+/// The fill of `s`, which fades, without its stroke: the gradient
+/// `fade-{id}` of its color, across its height when the top or bottom fades
+/// and its width otherwise. When both do, the fade across the width is the
+/// mask `fade-{id}-mask`. `shadow` is the id of its shadow's filter.
+pub fn writeFadedFill(w: *Writer, s: Shape, id: usize, shadow: ?usize) Writer.Error!void {
+    const vertical = s.fade_top > 0 or s.fade_bottom > 0;
+    const both = vertical and (s.fade_left > 0 or s.fade_right > 0);
+    try writeFadeGradient(w, s, s.fill.?, vertical, id, "");
+    if (both) {
+        try writeFadeGradient(w, s, .hex(0xFFFFFF), false, id, "-x");
+        try w.print("<mask id=\"fade-{d}-mask\">", .{id});
+        try writeRect(w, s.x, s.y, s.w, s.h, 0);
+        try w.print(" fill=\"url(#fade-{d}-x)\"/></mask>\n", .{id});
+    }
+    try writeOutline(w, s);
+    if (shadow) |sid| try w.print(" filter=\"url(#shadow-{d})\"", .{sid});
+    try w.print(" fill=\"url(#fade-{d})\"", .{id});
+    if (both) try w.print(" mask=\"url(#fade-{d}-mask)\"", .{id});
+    try writeOpacity(w, s);
+    try w.writeAll("/>\n");
+}
+
+fn writeFadeGradient(w: *Writer, s: Shape, c: Color, vertical: bool, id: usize, comptime suffix: []const u8) Writer.Error!void {
+    try w.print("<linearGradient id=\"fade-{d}" ++ suffix ++ "\" gradientUnits=\"userSpaceOnUse\"", .{id});
+    try writeAttr(w, "x1", s.x);
+    try writeAttr(w, "y1", s.y);
+    try writeAttr(w, "x2", if (vertical) s.x else s.x + s.w);
+    try writeAttr(w, "y2", if (vertical) s.y + s.h else s.y);
+    try w.writeAll(">");
+    const stops = if (vertical) Shape.fadeStops(s.fade_top, s.fade_bottom) else Shape.fadeStops(s.fade_left, s.fade_right);
+    for (stops, 0..) |stop, i| {
+        if (i > 0 and std.meta.eql(stop, stops[i - 1])) continue;
+        try w.writeAll("<stop");
+        try writeAttr(w, "offset", stop.at);
+        try w.print(" stop-color=\"#{x:0>2}{x:0>2}{x:0>2}\"", .{ c.r, c.g, c.b });
+        const a = @as(f32, @floatFromInt(c.a)) / 255 * stop.opacity;
+        if (a < 1) try writeAttr(w, "stop-opacity", a);
+        try w.writeAll("/>");
+    }
+    try w.writeAll("</linearGradient>\n");
 }
 
 fn writePaint(w: *Writer, comptime name: []const u8, c: Color) Writer.Error!void {
@@ -533,6 +588,31 @@ test "clipping frames, vectors, shadows, pictures and fonts export as SVG draws 
         \\<text xml:space="preserve" x="40" y="20" font-size="16" font-family="Roboto, Inter, Helvetica, Arial, sans-serif" font-weight="600" letter-spacing="-0.5" text-anchor="start" dominant-baseline="text-before-edge" fill="#000000">Hi</text>
         \\</g>
         \\<path d="M0 100.5L300 100.5" stroke-dasharray="6 5" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+        \\
+    , body(svg));
+}
+
+test "a fill that fades is a gradient of its color, below a solid stroke" {
+    const storage = @import("storage.zig");
+    var o = try storage.open(testing.allocator,
+        \\kannwas 2
+        \\artboard {width: 400, height: 300, background: none}
+        \\scrim = frame {width: 100, height: 200, fill: #1D2A3CCC, fade-top: 0.4, stroke: #FFFFFF, stroke-width: 2}
+        \\// Both sides fade past the middle, and the bottom half fades too.
+        \\spot = ellipse {left: 200, width: 100, height: 50, fill: #000000, fade-left: 0.6, fade-right: 0.6, fade-bottom: 0.5}
+        \\
+    , null);
+    defer o.deinit();
+    const svg = try render(&o.doc);
+    defer testing.allocator.free(svg);
+    try testing.expectEqualStrings(
+        \\<linearGradient id="fade-1" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="200"><stop offset="0" stop-color="#1d2a3c" stop-opacity="0"/><stop offset="0.4" stop-color="#1d2a3c" stop-opacity="0.8"/><stop offset="1" stop-color="#1d2a3c" stop-opacity="0.8"/></linearGradient>
+        \\<rect x="0" y="0" width="100" height="200" fill="url(#fade-1)"/>
+        \\<rect x="0" y="0" width="100" height="200" fill="none" stroke="#ffffff" stroke-width="2"/>
+        \\<linearGradient id="fade-2" gradientUnits="userSpaceOnUse" x1="200" y1="0" x2="200" y2="50"><stop offset="0" stop-color="#000000"/><stop offset="0.5" stop-color="#000000"/><stop offset="1" stop-color="#000000" stop-opacity="0"/></linearGradient>
+        \\<linearGradient id="fade-2-x" gradientUnits="userSpaceOnUse" x1="200" y1="0" x2="300" y2="0"><stop offset="0" stop-color="#ffffff" stop-opacity="0"/><stop offset="0.5" stop-color="#ffffff" stop-opacity="0.833"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
+        \\<mask id="fade-2-mask"><rect x="200" y="0" width="100" height="50" fill="url(#fade-2-x)"/></mask>
+        \\<ellipse cx="250" cy="25" rx="50" ry="25" fill="url(#fade-2)" mask="url(#fade-2-mask)"/>
         \\
     , body(svg));
 }

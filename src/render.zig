@@ -20,6 +20,7 @@ const document = @import("document.zig");
 const canvas = @import("canvas.zig");
 const theme = @import("theme.zig");
 const path = @import("path.zig");
+const svg = @import("svg.zig");
 
 pub const Theme = struct {
     backdrop: ui.Color = theme.canvas_bg,
@@ -196,6 +197,11 @@ const Painter = struct {
             return;
         }
         if (fill.a == 0 and bw == 0) return;
+        if (fill.a > 0 and s.fades()) {
+            p.fadedFill(s, r, radius);
+            if (bw > 0) quad(p.layer(), r, transparent, color(s.stroke, s.opacity), bw, radius);
+            return;
+        }
         quad(p.layer(), r, fill, color(s.stroke, s.opacity), bw, radius);
     }
 
@@ -209,7 +215,40 @@ const Painter = struct {
             return;
         }
         if (fill.a == 0 and bw == 0) return;
+        if (fill.a > 0 and s.fades()) {
+            p.fadedFill(s, r, 0);
+            if (bw > 0) p.ellipse(r, transparent, color(s.stroke, s.opacity), bw);
+            return;
+        }
         p.ellipse(r, fill, color(s.stroke, s.opacity), bw);
+    }
+
+    /// The fill of `s`, which fades, over the box `r`: an SVG document of
+    /// the part that shows, as SVG export writes it, so the fade is smooth.
+    fn fadedFill(p: *Painter, s: *const document.Shape, r: ui.Rect, radius: f32) void {
+        const screen: ui.Rect = .{ .x = r.x + p.origin.x, .y = r.y + p.origin.y, .w = r.w, .h = r.h };
+        const in_view = intersect(screen, p.visible);
+        if (in_view.w <= 0 or in_view.h <= 0) return;
+        const shown = p.snapRect(in_view);
+        // The shape in screen points from its box's top left, with neither
+        // a stroke nor a shadow: they are drawn as for any other shape.
+        var at_box = s.*;
+        at_box.x = 0;
+        at_box.y = 0;
+        at_box.w = r.w;
+        at_box.h = r.h;
+        at_box.corner_radius = radius;
+        at_box.opacity = 1;
+        var out: std.Io.Writer.Allocating = .init(p.c.alloc());
+        const w = &out.writer;
+        w.print("<svg xmlns=\"http://www.w3.org/2000/svg\" preserveAspectRatio=\"none\" viewBox=\"{d} {d} {d} {d}\">", .{ shown.x - screen.x, shown.y - screen.y, shown.w, shown.h }) catch return;
+        svg.writeFadedFill(w, at_box, 1, null) catch return;
+        w.writeAll("</svg>") catch return;
+        const svg_text = out.written();
+        const key = p.c.print("kann-was-fade-{x}", .{std.hash.Wyhash.hash(0, svg_text)});
+        const holder = p.place(shown.x, shown.y);
+        defer holder.end();
+        _ = ui.svg(p.c, .{ .key = key, .bytes = svg_text, .width = shown.w, .height = shown.h, .opacity = std.math.clamp(s.opacity, 0, 1) });
     }
 
     /// The shape's shadow under the box `r`, its corners `radius` round.
@@ -237,7 +276,9 @@ const Painter = struct {
         const key = p.c.print("kann-was-image-{x}", .{std.hash.Wyhash.hash(0, s.image)});
         const size = ui.imageSize(p.c, key, bytes) orelse return false;
         const fill = color(s.fill, s.opacity);
-        if (fill.a > 0) quad(p.layer(), r, fill, transparent, 0, radius);
+        if (fill.a > 0) {
+            if (s.fades()) p.fadedFill(s, r, if (s.kind == .rect) radius else 0) else quad(p.layer(), r, fill, transparent, 0, radius);
+        }
         const ia = size.w / @max(size.h, 1);
         const ba = r.w / @max(r.h, 1e-3);
         var b = r;
@@ -665,4 +706,43 @@ test "text keeps to one line per newline, anchored in its box, as SVG export lay
     try testing.expectApproxEqAbs(@as(f32, 200), first.x + first.w, 1);
     try testing.expectApproxEqAbs(@as(f32, 200), second.x + second.w, 1);
     try testing.expectApproxEqAbs(@as(f32, 12), second.y - first.y, 0.6);
+}
+
+test "a fill fades smoothly, row by row, along the edges it fades from, under a solid stroke" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 240;
+    doc.height = 140;
+    doc.background = .hex(0xFFFFFF);
+    // Clear at its top, black from 50 down; then one clear at its left,
+    // black from 50 across, outlined in red.
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 10, .y = 20, .w = 50, .h = 100, .fill = .hex(0x000000), .fade_top = 0.5 });
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 100, .y = 20, .w = 100, .h = 50, .fill = .hex(0x000000), .fade_left = 0.5, .stroke = .hex(0xFF0000), .stroke_width = 2 });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 240, .height = 140 });
+    defer t.deinit();
+    t.settle(0.1);
+    const shot = try t.render(gpa);
+    defer shot.deinit(gpa);
+    const sc = t.scale;
+
+    // White over the first 50 points, a step darker every one of them.
+    var last: u8 = 255;
+    for (1..50) |i| {
+        const d: f32 = @floatFromInt(i);
+        const want: u24 = @intFromFloat(@round(255 * (1 - d / 50)));
+        const down = pixel(shot, sc, 35, 20 + d);
+        try testing.expect(near(down, want * 0x010101));
+        try testing.expect(down[0] < last);
+        last = down[0];
+        // Across, the same, clear of the stroke.
+        if (i > 2) try testing.expect(near(pixel(shot, sc, 100 + d, 45), want * 0x010101));
+    }
+    try testing.expect(near(pixel(shot, sc, 35, 100), 0x000000));
+    try testing.expect(near(pixel(shot, sc, 180, 45), 0x000000));
+    // The stroke doesn't fade with the fill.
+    try testing.expect(near(pixel(shot, sc, 100.5, 45), 0xFF0000));
 }

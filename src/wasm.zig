@@ -468,6 +468,7 @@ pub const Editor = struct {
             .strokeWidth = s.stroke_width,
             .opacity = s.opacity,
             .cornerRadius = s.corner_radius,
+            .fade = [4]f32{ s.fade_top, s.fade_bottom, s.fade_left, s.fade_right },
             .text = s.text,
             .fontSize = s.font_size,
             .textAlign = s.text_align,

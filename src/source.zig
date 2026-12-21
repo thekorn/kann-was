@@ -123,6 +123,10 @@ pub const Key = enum {
     shadow_x,
     shadow_y,
     shadow_blur,
+    fade_top,
+    fade_bottom,
+    fade_left,
+    fade_right,
     visible,
     locked,
     background,
@@ -175,8 +179,8 @@ pub const Key = enum {
     /// The fields a layer of `kind` has, in the order they are written.
     pub fn fields(kind: Kind) []const Key {
         return switch (kind) {
-            .rect => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
-            .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
+            .rect => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
+            .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
             .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .letter_spacing, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
             .vector => &.{ .name, .left, .top, .width, .height, .path, .fill, .stroke, .stroke_width, .stroke_dash, .stroke_gap, .opacity, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
         };
@@ -906,6 +910,10 @@ fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
         .shadow_x => .{ .number = s.shadow_x },
         .shadow_y => .{ .number = s.shadow_y },
         .shadow_blur => .{ .number = s.shadow_blur },
+        .fade_top => .{ .number = s.fade_top },
+        .fade_bottom => .{ .number = s.fade_bottom },
+        .fade_left => .{ .number = s.fade_left },
+        .fade_right => .{ .number = s.fade_right },
         .background => unreachable,
     };
 }
@@ -941,6 +949,10 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
         .shadow_x = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_x).number else 0,
         .shadow_y = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_y).number else 4,
         .shadow_blur = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_blur).number else 12,
+        .fade_top = if (Key.fade_top.allowed(e.kind)) resolved(src, c, .fade_top).number else 0,
+        .fade_bottom = if (Key.fade_bottom.allowed(e.kind)) resolved(src, c, .fade_bottom).number else 0,
+        .fade_left = if (Key.fade_left.allowed(e.kind)) resolved(src, c, .fade_left).number else 0,
+        .fade_right = if (Key.fade_right.allowed(e.kind)) resolved(src, c, .fade_right).number else 0,
         .visible = resolved(src, c, .visible).boolean,
         .locked = resolved(src, c, .locked).boolean,
     };
@@ -949,10 +961,15 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
 fn checkShape(r: *Resolver, e: *Entry, s: Shape) Error!void {
     const line = e.head.line;
     if (s.w < 0 or s.h < 0 or s.stroke_width < 0 or s.corner_radius < 0 or s.opacity < 0 or s.opacity > 1 or s.font_size <= 0 or
-        s.font_weight < 1 or s.font_weight > 1000 or s.stroke_dash < 0 or s.stroke_gap < 0 or s.shadow_blur < 0)
+        s.font_weight < 1 or s.font_weight > 1000 or s.stroke_dash < 0 or s.stroke_gap < 0 or s.shadow_blur < 0 or
+        !inUnit(s.fade_top) or !inUnit(s.fade_bottom) or !inUnit(s.fade_left) or !inUnit(s.fade_right))
         return r.fail(error.Malformed, line, e.head.name);
     if (!path_data.valid(s.path)) return r.fail(error.Malformed, line, "path");
     if (s.image.len > 0 and !isImageUrl(s.image)) return r.fail(error.Malformed, line, "image");
+}
+
+fn inUnit(v: f32) bool {
+    return v >= 0 and v <= 1;
 }
 
 /// Whether `s` is a `data:` URL of a PNG or JPEG picture, in base64.
@@ -2300,6 +2317,41 @@ test "a design saved as version 2 for the first time" {
     }
 }
 
+test "a fill's fade keeps its token through an edit, a save and a reopen" {
+    const text =
+        \\kannwas 2
+        \\sizes = tokens {fade: 0.4}
+        \\
+        \\tile = frame {
+        \\  width: 100,
+        \\  height: 200
+        \\
+        \\  scrim = frame {top: 50, width: 100, height: 150, fill: #1D2A3CCC, fade-top: sizes.fade}
+        \\}
+        \\
+        \\copy = frame : tile {left: 200}
+        \\
+    ;
+    var l = try Loaded.open(text, null);
+    defer l.deinit();
+    for (0..2) |i| {
+        const sc = l.shape("scrim", i);
+        try testing.expectEqual(.{ 0.4, 0, 0, 0 }, .{ sc.fade_top, sc.fade_bottom, sc.fade_left, sc.fade_right });
+    }
+    try testing.expectEqual(@as(f32, 0), l.shape("tile", 0).fade_top);
+    (try l.doc.edit(l.id("scrim", 1))).fade_right = 0.25;
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    // The edit lands on the instance; the component keeps its token.
+    try expectContains(bytes, "fade-top: sizes.fade}");
+    try expectContains(bytes, "scrim {fade-right: 0.25}");
+    try testing.expectEqual(.{ 0.4, 0 }, .{ r.shape("scrim", 0).fade_top, r.shape("scrim", 0).fade_right });
+    try testing.expectEqual(.{ 0.4, 0.25 }, .{ r.shape("scrim", 1).fade_top, r.shape("scrim", 1).fade_right });
+}
+
 test "invalid references and unsupported constructs name their line" {
     const head = "kannwas 2\nsizes = tokens {pill: 32}\nb = frame {label = text {}}\n";
     const cases = [_]struct { src: []const u8, err: anyerror, line: usize, subject: []const u8 }{
@@ -2325,6 +2377,9 @@ test "invalid references and unsupported constructs name their line" {
         .{ .src = head ++ "x = frame {padding: 12}\n", .err = error.Unsupported, .line = 4, .subject = "padding" },
         .{ .src = head ++ "x = frame {fill: #FFF, fill: #000}\n", .err = error.Malformed, .line = 4, .subject = "fill" },
         .{ .src = head ++ "x = frame {width: -1}\n", .err = error.Malformed, .line = 4, .subject = "x" },
+        .{ .src = head ++ "x = frame {fade-top: 1.5}\n", .err = error.Malformed, .line = 4, .subject = "x" },
+        .{ .src = head ++ "x = ellipse {fade-left: -0.1}\n", .err = error.Malformed, .line = 4, .subject = "x" },
+        .{ .src = head ++ "x = text {fade-top: 0.5}\n", .err = error.Unsupported, .line = 4, .subject = "fade-top" },
         .{ .src = head ++ "x = frame {fill: #12345}\n", .err = error.Malformed, .line = 4, .subject = "#12345" },
         .{ .src = head ++ "x = frame {name: \"open}\n", .err = error.Malformed, .line = 4, .subject = "unterminated string" },
         .{ .src = head ++ "x = asset {}\n", .err = error.Unsupported, .line = 4, .subject = "asset" },

@@ -59,6 +59,8 @@ layout(location = 2) in vec4 a_fill;
 layout(location = 3) in vec4 a_border;
 // border width, corner radius, kind, shadow sigma
 layout(location = 4) in vec4 a_params;
+// How far the fill fades in from each edge: top, bottom, left, right.
+layout(location = 5) in vec4 a_fade;
 uniform vec2 u_size;
 uniform float u_dpr;
 out vec2 v_p;
@@ -66,6 +68,7 @@ flat out vec2 v_half;
 flat out vec4 v_fill;
 flat out vec4 v_border;
 flat out vec4 v_params;
+flat out vec4 v_fade;
 void main() {
   vec2 half_size = a_rect.zw * 0.5;
   // Room for the antialiased edge, or for the blur around a shadow.
@@ -78,6 +81,7 @@ void main() {
   v_fill = a_fill;
   v_border = a_border;
   v_params = a_params;
+  v_fade = a_fade;
 }`;
 
 const shapeFS = `#version 300 es
@@ -87,6 +91,7 @@ flat in vec2 v_half;
 flat in vec4 v_fill;
 flat in vec4 v_border;
 flat in vec4 v_params;
+flat in vec4 v_fade;
 uniform float u_dpr;
 out vec4 frag;
 
@@ -120,6 +125,16 @@ float shadow_alpha(vec2 p, vec2 h, float sigma) {
   return 0.25 * (e.x - e.y) * (e.z - e.w);
 }
 
+// The fill's opacity at t across an axis whose ends fade over a and b,
+// as Shape.fadeStops in src/document.zig has it.
+float fade(float t, float a, float b) {
+  t = clamp(t, 0.0, 1.0);
+  float o = 1.0;
+  if (a > 0.0) o = min(o, t / a);
+  if (b > 0.0) o = min(o, (1.0 - t) / b);
+  return o;
+}
+
 void main() {
   float kind = v_params.z;
   if (kind == 2.0) {
@@ -131,7 +146,9 @@ void main() {
   // Coverage over one device pixel: a pixel whose center lies half a pixel
   // inside an edge on the pixel grid is fully covered.
   float coverage = clamp(0.5 - d * u_dpr, 0.0, 1.0);
-  vec4 c = vec4(v_fill.rgb * v_fill.a, v_fill.a);
+  vec2 t = (v_p + v_half) / max(2.0 * v_half, vec2(1e-4));
+  float a = v_fill.a * fade(t.y, v_fade.x, v_fade.y) * fade(t.x, v_fade.z, v_fade.w);
+  vec4 c = vec4(v_fill.rgb * a, a);
   float bw = v_params.x;
   if (bw > 0.0 && v_border.a > 0.0) {
     // The border lies inside the edge, over the fill.
@@ -163,8 +180,9 @@ void main() {
   frag = texture(u_tex, v_uv);
 }`;
 
-// Floats per shape instance: rect 4, fill 4, border 4, params 4.
-const STRIDE = 16;
+// Floats per shape instance: rect 4, fill 4, border 4, params 4, fade 4.
+const STRIDE = 20;
+const NO_FADE = [0, 0, 0, 0];
 
 export function createRenderer(canvas) {
   const gl = canvas.getContext("webgl2", { alpha: true, antialias: false, premultipliedAlpha: true });
@@ -186,7 +204,7 @@ export function createRenderer(canvas) {
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
   gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuf);
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 5; i++) {
     gl.enableVertexAttribArray(1 + i);
     gl.vertexAttribPointer(1 + i, 4, gl.FLOAT, false, STRIDE * 4, i * 16);
     gl.vertexAttribDivisor(1 + i, 1);
@@ -245,13 +263,13 @@ export function createRenderer(canvas) {
 
     // Shapes collect into a layer until a text shape, which goes above it.
     let count = 0;
-    const push = (x, y, rw, rh, fill, border, bw, radius, kind, sigma = 0) => {
+    const push = (x, y, rw, rh, fill, border, bw, radius, kind, sigma = 0, fade = NO_FADE) => {
       if (count * STRIDE + STRIDE > instances.length) {
         const grown = new Float32Array(instances.length * 2);
         grown.set(instances);
         instances = grown;
       }
-      instances.set([x, y, rw, rh, ...fill, ...border, bw, radius, kind, sigma], count * STRIDE);
+      instances.set([x, y, rw, rh, ...fill, ...border, bw, radius, kind, sigma, ...fade], count * STRIDE);
       count++;
     };
     const flush = () => {
@@ -265,10 +283,10 @@ export function createRenderer(canvas) {
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
       count = 0;
     };
-    const quad = (r, fill, border, bw, radius) =>
-      push(r.x, r.y, r.w, r.h, fill, bw > 0 ? border : CLEAR, bw, radius, KIND_BOX);
-    const ellipse = (r, fill, border, bw) =>
-      push(r.x, r.y, r.w, r.h, fill, bw > 0 ? border : CLEAR, bw, 0, KIND_ELLIPSE);
+    const quad = (r, fill, border, bw, radius, fade) =>
+      push(r.x, r.y, r.w, r.h, fill, bw > 0 ? border : CLEAR, bw, radius, KIND_BOX, 0, fade);
+    const ellipse = (r, fill, border, bw, fade) =>
+      push(r.x, r.y, r.w, r.h, fill, bw > 0 ? border : CLEAR, bw, 0, KIND_ELLIPSE, 0, fade);
 
     const used = new Set();
     const text = (s) => {
@@ -311,8 +329,8 @@ export function createRenderer(canvas) {
       const bw = p.strokeWidth(s, r);
       if (fill[3] === 0 && bw === 0) continue;
       const stroke = color(s.stroke, s.opacity);
-      if (s.kind === "rect") quad(r, fill, stroke, bw, Math.min((s.cornerRadius || 0) * p.zoom, Math.min(r.w, r.h) / 2));
-      else if (s.kind === "ellipse") ellipse(r, fill, stroke, bw);
+      if (s.kind === "rect") quad(r, fill, stroke, bw, Math.min((s.cornerRadius || 0) * p.zoom, Math.min(r.w, r.h) / 2), s.fade);
+      else if (s.kind === "ellipse") ellipse(r, fill, stroke, bw, s.fade);
     }
     flush();
 

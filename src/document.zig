@@ -40,6 +40,9 @@ pub const TextAlign = enum { left, center, right };
 /// to them (`stretch`).
 pub const ImageFit = enum { cover, contain, stretch };
 
+/// A fill's opacity `at` a fraction of the way across a shape.
+pub const FadeStop = struct { at: f32, opacity: f32 };
+
 pub const Shape = struct {
     id: Id,
     kind: Kind,
@@ -94,6 +97,14 @@ pub const Shape = struct {
     shadow_x: f32 = 0,
     shadow_y: f32 = 4,
     shadow_blur: f32 = 12,
+    /// Rect and ellipse: the fill fades in from transparent at each edge
+    /// over this fraction of the shape, 0 to 1; 0 is no fade. Edges of one
+    /// axis that overlap meet at a peak below full opacity, and the two
+    /// axes multiply. The stroke and picture don't fade.
+    fade_top: f32 = 0,
+    fade_bottom: f32 = 0,
+    fade_left: f32 = 0,
+    fade_right: f32 = 0,
     /// Hidden shapes are neither drawn nor hit.
     visible: bool = true,
     /// Locked shapes are drawn but not hit, so the canvas cannot grab them.
@@ -113,6 +124,28 @@ pub const Shape = struct {
         const dx = (px - s.x - rx) / rx;
         const dy = (py - s.y - ry) / ry;
         return dx * dx + dy * dy <= 1;
+    }
+
+    pub fn fades(s: Shape) bool {
+        return s.fade_top > 0 or s.fade_bottom > 0 or s.fade_left > 0 or s.fade_right > 0;
+    }
+
+    /// The fill's opacity across one axis, from the edge that fades over
+    /// `start` to the one that fades over `end`, as stops of a linear
+    /// gradient: opacity 1 between the fades, or a peak where they overlap.
+    pub fn fadeStops(start: f32, end: f32) [4]FadeStop {
+        const a = std.math.clamp(start, 0, 1);
+        const b = std.math.clamp(end, 0, 1);
+        if (a + b > 1) {
+            const peak: FadeStop = .{ .at = a / (a + b), .opacity = 1 / (a + b) };
+            return .{ .{ .at = 0, .opacity = 0 }, peak, peak, .{ .at = 1, .opacity = 0 } };
+        }
+        return .{
+            .{ .at = 0, .opacity = if (a > 0) 0 else 1 },
+            .{ .at = a, .opacity = 1 },
+            .{ .at = 1 - b, .opacity = 1 },
+            .{ .at = 1, .opacity = if (b > 0) 0 else 1 },
+        };
     }
 
     /// The strings a shape owns. `image` is shared (`Document.images`).
