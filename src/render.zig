@@ -534,6 +534,7 @@ fn writeVectorSvg(w: *std.Io.Writer, s: *const document.Shape, xf: path.Affine, 
         try w.writeAll(" stroke-width=\"");
         try path.writeNumber(w, s.stroke_width * scale, 3);
         try w.writeAll("\"");
+        if (s.stroke_round) try w.writeAll(svg.round_stroke);
         if (s.stroke_dash > 0 and s.stroke_gap > 0) {
             try w.writeAll(" stroke-dasharray=\"");
             try path.writeNumber(w, s.stroke_dash * scale, 3);

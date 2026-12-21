@@ -385,6 +385,7 @@ fn writeField(c: *Ctx, s: Shape, key: Key, px: f32, py: f32) Ctx.Error!void {
         .path => try c.jw.write(s.path),
         .stroke_dash => try writeNumber(c, s.stroke_dash),
         .stroke_gap => try writeNumber(c, s.stroke_gap),
+        .stroke_round => try c.jw.write(s.stroke_round),
         // The picture's type and size: its data would flood the reply.
         .image => if (s.image.len == 0) try writeNull(c) else {
             const head = s.image[0 .. std.mem.findScalar(u8, s.image, ',') orelse s.image.len];

@@ -85,6 +85,10 @@ pub const Shape = struct {
     /// lines keep to the edge, so a badge or initial drawn over the
     /// start of the text has room beside the first line in any font.
     text_indent: f32 = 0,
+    /// Vector only: the stroke's ends and corners are round, as SVG's
+    /// `stroke-linecap` and `stroke-linejoin` `round`; else its ends are
+    /// cut square at the path's ends and its corners mitred.
+    stroke_round: bool = false,
     /// Vector only: SVG path data (`path.zig`), owned by the document, in
     /// the shape's unit box: 0,0 is its top left and 1,1 its bottom right,
     /// so the path scales with the bounds. Filled with `fill` and outlined

@@ -32,6 +32,8 @@ const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
 
 pub const font_family = "Inter, Helvetica, Arial, sans-serif";
+/// The attributes of a stroke whose ends and corners are round.
+pub const round_stroke = " stroke-linecap=\"round\" stroke-linejoin=\"round\"";
 
 /// Writes `doc` as a standalone SVG document.
 pub fn write(gpa: Allocator, w: *Writer, doc: *const Document) (Writer.Error || Allocator.Error)!void {
@@ -118,6 +120,7 @@ fn writeOutline(w: *Writer, s: Shape) Writer.Error!void {
                 try writeNum(w, s.stroke_gap);
                 try w.writeAll("\"");
             }
+            if (s.stroke_round and s.stroke != null and s.stroke_width > 0) try w.writeAll(round_stroke);
         },
         .text => unreachable,
     }
@@ -582,7 +585,7 @@ test "clipping frames, vectors, shadows, pictures, fonts and indents export as S
         \\  title = text {left: 30, width: 60, height: 20, contents: "Hi", font-family: "Roboto", font-weight: 600, italic: true, letter-spacing: -0.5, text-indent: 4, fill: #000000}
         \\}
         \\
-        \\tear = vector {left: 0, top: 100, width: 300, height: 1, path: "M0 0.5L1 0.5", stroke: #B3B3B3, stroke-width: 1, stroke-dash: 6, stroke-gap: 5}
+        \\tear = vector {left: 0, top: 100, width: 300, height: 1, path: "M0 0.5L1 0.5", stroke: #B3B3B3, stroke-width: 1, stroke-dash: 6, stroke-gap: 5, stroke-round: true}
         \\
         \\note = text {left: 0, top: 120, width: 80, height: 40, contents: "a\nb", text-indent: 12, align: .center}
         \\
@@ -602,7 +605,7 @@ test "clipping frames, vectors, shadows, pictures, fonts and indents export as S
         \\<ellipse cx="20" cy="30" rx="10" ry="10" fill="none" stroke="#ffffff" stroke-width="1"/>
         \\<text xml:space="preserve" x="44" y="20" font-size="16" font-family="Roboto, Inter, Helvetica, Arial, sans-serif" font-weight="600" font-style="italic" letter-spacing="-0.5" text-anchor="start" dominant-baseline="text-before-edge" fill="#000000">Hi</text>
         \\</g>
-        \\<path d="M0 100.5L300 100.5" stroke-dasharray="6 5" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+        \\<path d="M0 100.5L300 100.5" stroke-dasharray="6 5" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke="#b3b3b3" stroke-width="1"/>
         \\<text xml:space="preserve" x="46" y="120" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="none"><tspan x="46" dy="0">a</tspan><tspan x="40" dy="19.2">b</tspan></text>
         \\
     , body(svg));

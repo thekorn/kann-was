@@ -107,6 +107,7 @@ pub const Key = enum {
     stroke_width,
     stroke_dash,
     stroke_gap,
+    stroke_round,
     opacity,
     corner_radius,
     clip,
@@ -167,7 +168,7 @@ pub const Key = enum {
             .fill, .stroke, .background, .shadow => .color,
             .@"align" => .text_align,
             .image_fit => .image_fit,
-            .visible, .locked, .clip, .italic => .boolean,
+            .visible, .locked, .clip, .italic, .stroke_round => .boolean,
             else => .number,
         };
     }
@@ -185,7 +186,7 @@ pub const Key = enum {
             .rect => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
             .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
             .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .italic, .letter_spacing, .line_height, .text_indent, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
-            .vector => &.{ .name, .left, .top, .width, .height, .path, .fill, .stroke, .stroke_width, .stroke_dash, .stroke_gap, .opacity, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
+            .vector => &.{ .name, .left, .top, .width, .height, .path, .fill, .stroke, .stroke_width, .stroke_dash, .stroke_gap, .stroke_round, .opacity, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
         };
     }
 };
@@ -909,6 +910,7 @@ fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
         .path => .{ .string = s.path },
         .stroke_dash => .{ .number = s.stroke_dash },
         .stroke_gap => .{ .number = s.stroke_gap },
+        .stroke_round => .{ .boolean = s.stroke_round },
         .image => .{ .string = s.image },
         .image_fit => .{ .image_fit = s.image_fit },
         .clip => .{ .boolean = s.clip },
@@ -951,6 +953,7 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
         .path = if (e.kind == .vector) resolved(src, c, .path).string else "",
         .stroke_dash = if (e.kind == .vector) resolved(src, c, .stroke_dash).number else 0,
         .stroke_gap = if (e.kind == .vector) resolved(src, c, .stroke_gap).number else 0,
+        .stroke_round = if (e.kind == .vector) resolved(src, c, .stroke_round).boolean else false,
         .image = if (Key.image.allowed(e.kind)) resolved(src, c, .image).string else "",
         .image_fit = if (Key.image_fit.allowed(e.kind)) resolved(src, c, .image_fit).image_fit else .cover,
         .clip = if (e.kind == .rect) resolved(src, c, .clip).boolean else false,
