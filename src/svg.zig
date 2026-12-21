@@ -319,6 +319,12 @@ fn writeSegments(w: *Writer, s: Shape, line: text_layout.Line) Writer.Error!void
         if (seg.strong) {
             try w.writeAll("<tspan");
             try writeAttr(w, "font-weight", s.strong_weight);
+            if (s.strong_family.len > 0) {
+                try w.writeAll(" font-family=\"");
+                try writeEscaped(w, s.strong_family);
+                try w.print(", {s}\"", .{font_family});
+            }
+            if (s.strong_size > 0) try writeAttr(w, "font-size", s.strong_size);
             try w.writeAll(">");
         }
         try writeEscaped(w, seg.text);
@@ -599,9 +605,11 @@ test "text: wrapped lines and strong runs become spans" {
         // Characters about 5 wide at size 10: "one two" fits 40, "three" not.
         .{ .id = 0, .kind = .text, .name = "w", .x = 0, .y = 0, .w = 40, .h = 60, .text = "one two three", .font_size = 10, .wrap = true },
         .{ .id = 0, .kind = .text, .name = "b", .x = 0, .y = 50, .w = 200, .h = 20, .text = "**Live:** <now>", .font_size = 10, .strong_weight = 700 },
+        .{ .id = 0, .kind = .text, .name = "c", .x = 0, .y = 80, .w = 200, .h = 20, .text = "**Note:** more", .font_size = 10, .strong_weight = 500, .strong_family = "Georgia", .strong_size = 9 },
     },
         \\<text xml:space="preserve" x="0" y="0" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="none"><tspan x="0" dy="0">one two</tspan><tspan x="0" dy="12">three</tspan></text>
         \\<text xml:space="preserve" x="0" y="50" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="none"><tspan font-weight="700">Live:</tspan> &lt;now&gt;</text>
+        \\<text xml:space="preserve" x="0" y="80" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="none"><tspan font-weight="500" font-family="Georgia, Inter, Helvetica, Arial, sans-serif" font-size="9">Note:</tspan> more</text>
         \\
     );
 }

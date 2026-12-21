@@ -94,6 +94,12 @@ pub const Shape = struct {
     /// Text only: above 0, `**…**` in the text marks runs drawn at this
     /// weight, the markers left out; 0 leaves `**` as it is.
     strong_weight: f32 = 0,
+    /// Text only: the font of the strong runs, when not the text's; their
+    /// baseline is the line's, as CSS sets an inline element in a font of
+    /// its own.
+    strong_family: []const u8 = "",
+    /// Text only: the size of the strong runs; 0 for the text's size.
+    strong_size: f32 = 0,
     /// Text only: how far the first line starts in from the box's left
     /// edge, as CSS's `text-indent`; negative hangs it out. The other
     /// lines keep to the edge, so a badge or initial drawn over the

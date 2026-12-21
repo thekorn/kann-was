@@ -359,7 +359,8 @@ pub fn estimate(s: *const Shape) Measure {
             const sh: *const Shape = @ptrCast(@alignCast(ctx));
             const n: f32 = @floatFromInt(std.unicode.utf8CountCodepoints(text) catch text.len);
             const weight = if (strong) sh.strong_weight else sh.font_weight;
-            const advance = sh.font_size * (0.5 + 0.06 * std.math.clamp((weight - 400) / 300, -1, 1));
+            const size = if (strong and sh.strong_size > 0) sh.strong_size else sh.font_size;
+            const advance = size * (0.5 + 0.06 * std.math.clamp((weight - 400) / 300, -1, 1));
             return n * (advance + sh.letter_spacing);
         }
     }.f };

@@ -125,6 +125,8 @@ pub const Key = enum {
     font_weight,
     italic,
     strong_weight,
+    strong_family,
+    strong_size,
     letter_spacing,
     line_height,
     text_indent,
@@ -174,7 +176,7 @@ pub const Key = enum {
 
     pub fn valueType(k: Key) Type {
         return switch (k) {
-            .name, .contents, .font_family, .path, .image, .gradient, .mode => .string,
+            .name, .contents, .font_family, .strong_family, .path, .image, .gradient, .mode => .string,
             .fill, .stroke, .background, .shadow => .color,
             .@"align" => .text_align,
             .image_fit => .image_fit,
@@ -196,7 +198,7 @@ pub const Key = enum {
         return switch (kind) {
             .rect => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .backdrop_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
             .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
-            .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .italic, .strong_weight, .letter_spacing, .line_height, .text_indent, .wrap, .text_wrap_style, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
+            .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .italic, .strong_weight, .strong_family, .strong_size, .letter_spacing, .line_height, .text_indent, .wrap, .text_wrap_style, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
             .vector => &.{ .name, .left, .top, .width, .height, .path, .fill, .stroke, .stroke_width, .stroke_dash, .stroke_gap, .stroke_round, .opacity, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
         };
     }
@@ -983,6 +985,8 @@ fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
         .wrap => .{ .boolean = s.wrap },
         .text_wrap_style => .{ .wrap_style = s.wrap_style },
         .strong_weight => .{ .number = s.strong_weight },
+        .strong_family => .{ .string = s.strong_family },
+        .strong_size => .{ .number = s.strong_size },
         .text_indent => .{ .number = s.text_indent },
         .path => .{ .string = s.path },
         .gradient => .{ .string = s.gradient },
@@ -1031,6 +1035,8 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
         .wrap = if (e.kind == .text) resolved(src, c, .wrap).boolean else false,
         .wrap_style = if (e.kind == .text) resolved(src, c, .text_wrap_style).wrap_style else .auto,
         .strong_weight = if (e.kind == .text) resolved(src, c, .strong_weight).number else 0,
+        .strong_family = if (e.kind == .text) resolved(src, c, .strong_family).string else "",
+        .strong_size = if (e.kind == .text) resolved(src, c, .strong_size).number else 0,
         .text_indent = if (e.kind == .text) resolved(src, c, .text_indent).number else 0,
         .path = if (e.kind == .vector) resolved(src, c, .path).string else "",
         .gradient = if (Key.gradient.allowed(e.kind)) resolved(src, c, .gradient).string else "",
@@ -1057,7 +1063,7 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
 fn checkShape(r: *Resolver, e: *Entry, s: Shape) Error!void {
     const line = e.head.line;
     if (s.w < 0 or s.h < 0 or s.stroke_width < 0 or s.corner_radius < 0 or s.opacity < 0 or s.opacity > 1 or s.font_size <= 0 or
-        s.font_weight < 1 or s.font_weight > 1000 or s.line_height <= 0 or s.strong_weight < 0 or s.strong_weight > 1000 or s.stroke_dash < 0 or s.stroke_gap < 0 or s.shadow_blur < 0 or s.backdrop_blur < 0 or
+        s.font_weight < 1 or s.font_weight > 1000 or s.line_height <= 0 or s.strong_weight < 0 or s.strong_weight > 1000 or s.strong_size < 0 or s.stroke_dash < 0 or s.stroke_gap < 0 or s.shadow_blur < 0 or s.backdrop_blur < 0 or
         !inUnit(s.fade_top) or !inUnit(s.fade_bottom) or !inUnit(s.fade_left) or !inUnit(s.fade_right))
         return r.fail(error.Malformed, line, e.head.name);
     if (!path_data.valid(s.path)) return r.fail(error.Malformed, line, "path");

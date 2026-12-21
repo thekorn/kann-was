@@ -384,6 +384,8 @@ fn writeField(c: *Ctx, s: Shape, key: Key, px: f32, py: f32) Ctx.Error!void {
         .wrap => try c.jw.write(s.wrap),
         .text_wrap_style => try c.jw.write(@tagName(s.wrap_style)),
         .strong_weight => try writeNumber(c, s.strong_weight),
+        .strong_family => try c.jw.write(s.strong_family),
+        .strong_size => try writeNumber(c, s.strong_size),
         .text_indent => try writeNumber(c, s.text_indent),
         .path => try c.jw.write(s.path),
         .gradient => try c.jw.write(s.gradient),

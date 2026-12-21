@@ -826,6 +826,8 @@ fn keyDoc(k: Key) []const u8 {
         .letter_spacing => "Space added after each character of a text layer.",
         .wrap => "Whether a text layer's lines break where the next word no longer fits its width, as CSS wraps text; else only at line breaks in its contents.",
         .strong_weight => "Above 0, `**…**` in a text layer's contents marks words drawn at this weight, the markers left out; 0 leaves `**` as written.",
+        .strong_family => "The font of a text layer's `**…**` words by family name, when not the text's own, as CSS sets `strong` in a font of its own. They sit on the line's baseline.",
+        .strong_size => "The size of a text layer's `**…**` words; 0 for the text's size.",
         .italic => "Whether a text layer is drawn in its font's italic face, as CSS's `font-style: italic`.",
         .line_height => "How far apart the lines of a text layer are, as a multiple of its font size, as CSS's `line-height: 1.4`: 1.2 unless set.",
         .text_indent => "How far the first line of a text layer starts in from its left edge, as CSS's `text-indent`; the other lines keep to the edge. Negative hangs the first line out.",

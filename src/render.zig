@@ -470,7 +470,12 @@ const Painter = struct {
         };
         var strong = style;
         strong.css_weight = cssWeight(s.strong_weight);
+        if (s.strong_family.len > 0) strong.family = s.strong_family;
+        if (s.strong_size > 0) strong.size = s.strong_size * p.view.zoom;
         const styles: [2]ui.TextStyle = .{ style, strong };
+        // Strong runs in a font or size of their own sit on the line's
+        // baseline, as CSS aligns an inline element.
+        const strong_dy = baselineOf(p.c, style) - baselineOf(p.c, strong);
         const Measure = struct {
             c: *ui.Context,
             styles: *const [2]ui.TextStyle,
@@ -504,11 +509,20 @@ const Painter = struct {
                 .right => anchor - line.w,
             };
             for (line.segments) |seg| {
-                const holder = p.place(p.snap(x + seg.x), p.snap(y));
+                const holder = p.place(p.snap(x + seg.x), p.snap(y + if (seg.strong) strong_dy else 0));
                 defer holder.end();
                 ui.text(p.c, seg.text, styles[@intFromBool(seg.strong)]);
             }
         }
+    }
+
+    /// How far below the top of its line `st` puts the baseline, as
+    /// `ui.text` places glyphs in their line.
+    fn baselineOf(c: *ui.Context, st: ui.TextStyle) f32 {
+        const f = c.text.font(st);
+        if (c.text.baseline_rule == .glyph_box and st.line_height != f.lineHeight())
+            return (st.line_height - f.ascent - f.descent) / 2 + f.ascent;
+        return (st.line_height - f.lineHeight()) / 2 + f.leading / 2 + f.ascent;
     }
 
     fn overlay(p: *Painter, doc: *const document.Document, fb: canvas.Feedback, th: Theme) void {
