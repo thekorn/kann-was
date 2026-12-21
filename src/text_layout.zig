@@ -85,7 +85,7 @@ pub fn layout(a: Allocator, s: Shape, width: f32, indent: f32, m: Measure) Alloc
         const first_room = width - if (pi == 0) indent else 0;
         const starts = if (!s.wrap) &.{} else switch (s.wrap_style) {
             .auto => try greedy(a, parts, width, first_room),
-            .balance => try balance(a, parts, width, first_room, scaleOf(s, width)),
+            .balance => try balance(a, s, parts, width, first_room),
             .pretty => try pretty(a, s, parts, width, first_room),
         };
         var next: usize = 0;
@@ -144,17 +144,19 @@ fn lineWidth(parts: []const Part, from: usize, to: usize) f32 {
 }
 
 /// As CSS's `text-wrap-style: balance` in Chromium: a paragraph of two to
-/// six lines keeps its number of lines, at the narrowest width that does,
-/// found by bisecting down to a pixel from 80% of its average line.
-fn balance(a: Allocator, parts: []const Part, room: f32, first_room: f32, scale: f32) Allocator.Error![]usize {
+/// six lines keeps its number of lines, broken where they come out most
+/// even (`scored`), or else at the narrowest width that keeps them, found by
+/// bisecting down to a pixel from 80% of its average line.
+fn balance(a: Allocator, s: Shape, parts: []const Part, room: f32, first_room: f32) Allocator.Error![]usize {
     const starts = try greedy(a, parts, room, first_room);
     const n = starts.len + 1;
     if (n < 2 or n > 6) return starts;
+    if (try scored(a, s, parts, room, first_room, starts, 0, true)) |even| return even;
     var sum: f32 = 0;
     for (0..n) |l| sum += lineWidth(parts, if (l == 0) 0 else starts[l - 1], if (l + 1 < n) starts[l] else parts.len);
     var lower = @round(sum / @as(f32, @floatFromInt(n)) * 0.8);
     var upper = room;
-    const epsilon = @max(1, @ceil(scale));
+    const epsilon = @max(1, @ceil(scaleOf(s, room)));
     const indent = room - first_room;
     while (lower + epsilon < upper) {
         const middle = (upper + lower) / 2;
@@ -165,25 +167,36 @@ fn balance(a: Allocator, parts: []const Part, room: f32, first_room: f32, scale:
 
 /// As CSS's `text-wrap-style: pretty` in Chromium: when the last line is
 /// one short word, or the two lines before it both end hyphenated, the
-/// last four lines are chosen together, scored as Android's line breaker does,
-/// without a lone word at the end and with as few lines as greedily.
+/// last four lines are broken anew (`scored`).
 fn pretty(a: Allocator, s: Shape, parts: []const Part, room: f32, first_room: f32) Allocator.Error![]usize {
     const starts = try greedy(a, parts, room, first_room);
     const n = starts.len + 1;
     if (n < 2) return starts;
     // Lines before the last four stay as they are.
     const k = n -| 4;
+    const last_from = starts[n - 2];
+    // Words, not atoms: a soft hyphen is no place to break for this.
+    var words: usize = 0;
+    for (parts[last_from..], last_from..) |p, i| words += @intFromBool(p.atom and (i == last_from or !parts[i - 1].hyphen));
+    const short_last = lineWidth(parts, last_from, parts.len) < room / 3 and words == 1;
+    const hyphenated = n - k >= 3 and endsHyphenated(parts, starts[n - 2]) and endsHyphenated(parts, starts[n - 3]);
+    if (!short_last and !hyphenated) return starts;
+    return try scored(a, s, parts, room, first_room, starts, k, false) orelse starts;
+}
+
+/// The greedy lines `starts` from line `k` on, broken anew where they score
+/// best, as Chromium's `ScoreLineBreaker` does after Android's line breaker:
+/// each line costs the square of the room it leaves, a hyphen and a line
+/// more, and the last break, with the hyphenated ones before it, much more,
+/// against a lone word at the end. For `balanced`, the last line counts as
+/// the others; else it's free but for a hyphen before it. Null when there
+/// are too few places to break or the best breaks change the line count.
+fn scored(a: Allocator, s: Shape, parts: []const Part, room: f32, first_room: f32, starts: []const usize, k: usize, balanced: bool) Allocator.Error!?[]usize {
+    const n = starts.len + 1;
     const from = if (k == 0) 0 else starts[k - 1];
     const lines = n - k;
-    const last_from = starts[n - 2];
-    var atoms_in_last: usize = 0;
-    for (parts[last_from..]) |p| atoms_in_last += @intFromBool(p.atom);
-    const short_last = lineWidth(parts, last_from, parts.len) < room / 3 and atoms_in_last == 1;
-    const hyphenated = lines >= 3 and endsHyphenated(parts, starts[n - 2]) and endsHyphenated(parts, starts[n - 3]);
-    if (!short_last and !hyphenated) return starts;
-
     // The candidates to break at, by the part they start a line at, with
-    // the paragraph's start and end as sentinels.
+    // the start and end as sentinels.
     const Candidate = struct { at: usize, no_break: f32, if_break: f32, penalty: f32 };
     const scale = scaleOf(s, room);
     const hyphen_penalty = room * s.font_size * scale * 2;
@@ -206,7 +219,7 @@ fn pretty(a: Allocator, s: Shape, parts: []const Part, room: f32, first_room: f3
         x += p.w;
     }
     if (last_atom) |la| try cs.append(a, .{ .at = parts.len, .no_break = x, .if_break = atom_x + parts[la].fit, .penalty = 0 });
-    if (cs.items.len < 5) return starts;
+    if (cs.items.len < 5) return null;
     // Increase the penalties of the last break, and the hyphenated ones
     // before it, to avoid a lone word at the end.
     var c = cs.items.len - 1;
@@ -226,12 +239,11 @@ fn pretty(a: Allocator, s: Shape, parts: []const Part, room: f32, first_room: f3
         var best = std.math.floatMax(f32);
         var best_prev: usize = 0;
         for (0..e) |st| {
-            const line = k + scores[st].line;
-            const avail = if (line == 0) first_room else room;
+            const avail = if (k + scores[st].line == 0) first_room else room;
             const delta = cs.items[st].no_break - (cs.items[e].if_break - avail);
             var width_score: f32 = 0;
             var extra: f32 = 0;
-            if (delta < 0) width_score = 1e12 else if (is_last) {
+            if (delta < 0) width_score = 1e12 else if (is_last and !balanced) {
                 extra = 4 * cs.items[st].penalty;
             } else width_score = delta * delta / scale;
             const score = scores[st].score + width_score + extra;
@@ -242,7 +254,7 @@ fn pretty(a: Allocator, s: Shape, parts: []const Part, room: f32, first_room: f3
         }
         scores[e] = .{ .score = best + cs.items[e].penalty + line_penalty, .prev = best_prev, .line = scores[best_prev].line + 1 };
     }
-    if (scores[cs.items.len - 1].line != lines) return starts;
+    if (scores[cs.items.len - 1].line != lines) return null;
     var out = try a.alloc(usize, n - 1);
     @memcpy(out[0 .. k -| 1], starts[0 .. k -| 1]);
     if (k > 0) out[k - 1] = from;
@@ -455,6 +467,10 @@ test "balance evens out a heading's lines and pretty keeps a word from ending al
     s = .{ .id = 0, .kind = .text, .name = "", .x = 0, .y = 0, .w = 9, .h = 0, .text = "the of to in at by a", .wrap = true, .wrap_style = .pretty };
     out.clearRetainingCapacity();
     try testing.expectEqualStrings("the of|to in at|by a", try texts(try layout(a, s, 9, 0, m), &out, a));
+    // A word that could break at a soft hyphen is still one word.
+    s.text = "the of to in at by a" ++ shy ++ "b";
+    out.clearRetainingCapacity();
+    try testing.expectEqualStrings("the of|to in at|by ab", try texts(try layout(a, s, 9, 0, m), &out, a));
     // A last line a third full or more stays.
     s.text = "the of to in at by words";
     out.clearRetainingCapacity();
