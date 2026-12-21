@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-lockup-on-dark.svg">
+    <img src="assets/logo-lockup.svg" alt="kann-was logo" width="480">
+  </picture>
+</p>
+
 # kann-was
 
 A design tool built with Zig and NanoUI.

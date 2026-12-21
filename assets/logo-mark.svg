@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<title>kann-was · kann was?! mark</title>
+<g id="speech-bubble">
+  <g fill="#000000" stroke="#000000" stroke-width="60" stroke-linejoin="round"><ellipse cx="512" cy="468" rx="412" ry="372"/><path d="M232 720C226 800 196 868 150 930C246 916 334 878 398 818Z"/></g>
+  <g fill="#FFC83D"><ellipse cx="512" cy="468" rx="412" ry="372"/><path d="M232 720C226 800 196 868 150 930C246 916 334 878 398 818Z"/></g>
+</g>
+<g id="question-mark">
+  <path d="M262 372C262 236 544 210 548 362C551 462 424 470 424 584" fill="none" stroke="#000000" stroke-width="114" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="424" cy="718" r="66" fill="#000000"/>
+</g>
+<g id="pencil" transform="translate(688 508) rotate(12)">
+    <path d="M-56 100V-236Q-56 -272 -20 -272H20Q56 -272 56 -236V100Z" fill="#000000"/>
+    <path d="M18 -214V62" stroke="#FFC83D" stroke-width="16" stroke-linecap="round"/>
+    <path d="M-56 100H56L0 242Z" fill="#FFE3A8" stroke="#000000" stroke-width="24" stroke-linejoin="round"/>
+    <path d="M-22 186H22L0 242Z" fill="#000000" stroke="#000000" stroke-width="24" stroke-linejoin="round"/>
+  </g>
+</svg>
