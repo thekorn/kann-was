@@ -17,6 +17,8 @@
 //!   embedding their `data:` URL, cut to rounded corners by a `clipPath`.
 //! - Frames that clip wrap their descendants in a group with a
 //!   `clipPath`, shadows are `feDropShadow` filters.
+//! - A frame's backdrop blur draws what lies under it again, blurred by an
+//!   `feGaussianBlur` and cut to the frame, before the frame.
 //! - A fill that fades is a `linearGradient` of its color, masked by a
 //!   second one when it fades both across and down; its stroke is a
 //!   separate element above it, so it doesn't fade.
@@ -52,30 +54,53 @@ pub fn write(gpa: Allocator, w: *Writer, doc: *const Document) (Writer.Error || 
     try w.writeAll(" ");
     try writeNum(w, doc.height);
     try w.writeAll("\">\n");
+    var defs: usize = 0;
+    try writeScene(gpa, w, doc, clips, shown, doc.shapes.items.len, &defs);
+    try w.writeAll("</svg>\n");
+}
+
+/// The background and the shapes below index `end`, in paint order.
+fn writeScene(gpa: Allocator, w: *Writer, doc: *const Document, clips: []const ?Clip, shown: []const bool, end: usize, defs: *usize) (Writer.Error || Allocator.Error)!void {
     if (doc.background) |bg| {
         try w.writeAll("<rect width=\"100%\" height=\"100%\"");
         try writePaint(w, "fill", bg);
         try w.writeAll("/>\n");
     }
-    var defs: usize = 0;
     // The clip of the open group, if one is open.
     var open: ?Clip = null;
-    for (doc.shapes.items, clips, shown) |s, clip, show| {
+    for (doc.shapes.items[0..end], clips[0..end], shown[0..end], 0..) |s, clip, show, i| {
         if (!show) continue;
         if (!std.meta.eql(open, clip)) {
             if (open != null) try w.writeAll("</g>\n");
             open = clip;
             if (clip) |c| {
-                defs += 1;
-                try w.print("<clipPath id=\"clip-{d}\">", .{defs});
+                defs.* += 1;
+                try w.print("<clipPath id=\"clip-{d}\">", .{defs.*});
                 try writeRect(w, c.x, c.y, c.w, c.h, c.radius);
-                try w.print("/></clipPath>\n<g clip-path=\"url(#clip-{d})\">\n", .{defs});
+                try w.print("/></clipPath>\n<g clip-path=\"url(#clip-{d})\">\n", .{defs.*});
             }
         }
-        try writeShape(gpa, w, s, &defs);
+        if (s.backdrop_blur > 0 and s.kind == .rect) {
+            // What lies under the frame, drawn again blurred and cut to
+            // it, as CSS's backdrop-filter shows it.
+            defs.* += 1;
+            const id = defs.*;
+            try w.print("<clipPath id=\"backdrop-{d}-clip\">", .{id});
+            try writeRect(w, s.x, s.y, s.w, s.h, s.corner_radius);
+            try w.print("/></clipPath>\n<filter id=\"backdrop-{d}\" filterUnits=\"userSpaceOnUse\"", .{id});
+            try writeAttr(w, "x", s.x - 3 * s.backdrop_blur);
+            try writeAttr(w, "y", s.y - 3 * s.backdrop_blur);
+            try writeAttr(w, "width", s.w + 6 * s.backdrop_blur);
+            try writeAttr(w, "height", s.h + 6 * s.backdrop_blur);
+            try w.writeAll("><feGaussianBlur");
+            try writeAttr(w, "stdDeviation", s.backdrop_blur);
+            try w.print(" edgeMode=\"duplicate\"/></filter>\n<g clip-path=\"url(#backdrop-{d}-clip)\"><g filter=\"url(#backdrop-{d})\">\n", .{ id, id });
+            try writeScene(gpa, w, doc, clips, shown, i, defs);
+            try w.writeAll("</g></g>\n");
+        }
+        try writeShape(gpa, w, s, defs);
     }
     if (open != null) try w.writeAll("</g>\n");
-    try w.writeAll("</svg>\n");
 }
 
 /// Returns `doc` as an SVG document owned by the caller.
@@ -571,6 +596,22 @@ test "gradients export as SVG gradients over the fill, the stroke above them" {
         \\<radialGradient id="gradient-2" gradientUnits="userSpaceOnUse" cx="60" cy="70" r="50" gradientTransform="matrix(1 0 0 0.2 0 56)"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></radialGradient>
         \\<rect x="10" y="20" width="100" height="50" fill="url(#gradient-2)"/>
         \\<rect x="10" y="20" width="100" height="50" fill="none" stroke="#000000" stroke-width="1"/>
+        \\
+    );
+}
+
+test "a backdrop blur draws what lies under the frame again, blurred and cut to it" {
+    try expectBody(&.{
+        .{ .id = 0, .kind = .ellipse, .name = "e", .x = 0, .y = 0, .w = 10, .h = 10, .fill = .hex(0x000000) },
+        .{ .id = 0, .kind = .rect, .name = "glass", .x = 5, .y = 0, .w = 10, .h = 10, .fill = .{ .r = 255, .g = 255, .b = 255, .a = 128 }, .corner_radius = 2, .backdrop_blur = 1 },
+    },
+        \\<ellipse cx="5" cy="5" rx="5" ry="5" fill="#000000"/>
+        \\<clipPath id="backdrop-1-clip"><rect x="5" y="0" width="10" height="10" rx="2"/></clipPath>
+        \\<filter id="backdrop-1" filterUnits="userSpaceOnUse" x="2" y="-3" width="16" height="16"><feGaussianBlur stdDeviation="1" edgeMode="duplicate"/></filter>
+        \\<g clip-path="url(#backdrop-1-clip)"><g filter="url(#backdrop-1)">
+        \\<ellipse cx="5" cy="5" rx="5" ry="5" fill="#000000"/>
+        \\</g></g>
+        \\<rect x="5" y="0" width="10" height="10" rx="2" fill="#ffffff" fill-opacity="0.502"/>
         \\
     );
 }

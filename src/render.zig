@@ -191,6 +191,13 @@ const Painter = struct {
         const bw = p.strokeWidth(s, r);
         const radius = @min(s.corner_radius * p.view.zoom, @min(r.w, r.h) / 2);
         p.shadow(s, r, radius);
+        if (s.backdrop_blur > 0) {
+            // A pane that blurs what was painted under it, as CSS's
+            // backdrop-filter, below the frame's own fill.
+            const pane = p.place(r.x + p.origin.x, r.y + p.origin.y).w(r.w).h(r.h).rounded(radius)
+                .glass(.{ .style = .frost, .blur = s.backdrop_blur * p.view.zoom });
+            pane.end();
+        }
         if (s.image.len > 0 and p.image(s, r, radius)) {
             // The stroke goes above the picture, in a layer of its own.
             quad(p.layer(), r, transparent, color(s.stroke, s.opacity), bw, radius);
@@ -898,4 +905,38 @@ test "a gradient runs smoothly over its fill, as CSS draws it" {
     try testing.expect(near(pixel(shot, sc, 160, 21), 0xFF0000));
     try testing.expect(near(pixel(shot, sc, 160, 70), 0x800080));
     try testing.expect(near(pixel(shot, sc, 160, 119), 0x0000FF));
+}
+
+test "a frame's backdrop blur blurs what lies under it, and only there" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 240;
+    doc.height = 140;
+    doc.background = .hex(0xFFFFFF);
+    // A black bar ending at x 60, half under a clear frame that blurs.
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 10, .y = 20, .w = 50, .h = 100, .fill = .hex(0x000000) });
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 40, .y = 40, .w = 60, .h = 60, .backdrop_blur = 6 });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 240, .height = 140 });
+    defer t.deinit();
+    t.settle(0.1);
+    const shot = try t.render(gpa);
+    defer shot.deinit(gpa);
+    const sc = t.scale;
+
+    // Outside the frame the bar's edge stays sharp.
+    try testing.expect(near(pixel(shot, sc, 58, 30), 0x000000));
+    try testing.expect(near(pixel(shot, sc, 62, 30), 0xFFFFFF));
+    // Inside it, the edge is a gray ramp on both sides.
+    const dark = pixel(shot, sc, 58, 70);
+    const light = pixel(shot, sc, 62, 70);
+    try testing.expect(dark[0] > 40 and dark[0] < 200);
+    try testing.expect(light[0] > 40 and light[0] < 220);
+    try testing.expect(light[0] > dark[0]);
+    // Far from the edge, inside, the colors stay.
+    try testing.expect(near(pixel(shot, sc, 44, 70), 0x000000));
+    try testing.expect(near(pixel(shot, sc, 96, 70), 0xFFFFFF));
 }

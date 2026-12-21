@@ -92,6 +92,10 @@ pub const Shape = struct {
     /// lines keep to the edge, so a badge or initial drawn over the
     /// start of the text has room beside the first line in any font.
     text_indent: f32 = 0,
+    /// Rect only: how much what lies under the frame is blurred where it
+    /// shows through, as CSS's `backdrop-filter: blur()`: the standard
+    /// deviation of the blur, in design units; 0 for none.
+    backdrop_blur: f32 = 0,
     /// Rect and ellipse only: CSS gradients drawn over the fill
     /// (`gradient.zig`), owned by the document; "" for none.
     gradient: []const u8 = "",

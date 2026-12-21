@@ -131,6 +131,7 @@ pub const Key = enum {
     shadow_x,
     shadow_y,
     shadow_blur,
+    backdrop_blur,
     fade_top,
     fade_bottom,
     fade_left,
@@ -187,7 +188,7 @@ pub const Key = enum {
     /// The fields a layer of `kind` has, in the order they are written.
     pub fn fields(kind: Kind) []const Key {
         return switch (kind) {
-            .rect => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
+            .rect => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .backdrop_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
             .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
             .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .italic, .strong_weight, .letter_spacing, .line_height, .text_indent, .wrap, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
             .vector => &.{ .name, .left, .top, .width, .height, .path, .fill, .stroke, .stroke_width, .stroke_dash, .stroke_gap, .stroke_round, .opacity, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
@@ -925,6 +926,7 @@ fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
         .shadow_x => .{ .number = s.shadow_x },
         .shadow_y => .{ .number = s.shadow_y },
         .shadow_blur => .{ .number = s.shadow_blur },
+        .backdrop_blur => .{ .number = s.backdrop_blur },
         .fade_top => .{ .number = s.fade_top },
         .fade_bottom => .{ .number = s.fade_bottom },
         .fade_left => .{ .number = s.fade_left },
@@ -971,6 +973,7 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
         .shadow_x = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_x).number else 0,
         .shadow_y = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_y).number else 4,
         .shadow_blur = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_blur).number else 12,
+        .backdrop_blur = if (e.kind == .rect) resolved(src, c, .backdrop_blur).number else 0,
         .fade_top = if (Key.fade_top.allowed(e.kind)) resolved(src, c, .fade_top).number else 0,
         .fade_bottom = if (Key.fade_bottom.allowed(e.kind)) resolved(src, c, .fade_bottom).number else 0,
         .fade_left = if (Key.fade_left.allowed(e.kind)) resolved(src, c, .fade_left).number else 0,
@@ -983,7 +986,7 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
 fn checkShape(r: *Resolver, e: *Entry, s: Shape) Error!void {
     const line = e.head.line;
     if (s.w < 0 or s.h < 0 or s.stroke_width < 0 or s.corner_radius < 0 or s.opacity < 0 or s.opacity > 1 or s.font_size <= 0 or
-        s.font_weight < 1 or s.font_weight > 1000 or s.line_height <= 0 or s.strong_weight < 0 or s.strong_weight > 1000 or s.stroke_dash < 0 or s.stroke_gap < 0 or s.shadow_blur < 0 or
+        s.font_weight < 1 or s.font_weight > 1000 or s.line_height <= 0 or s.strong_weight < 0 or s.strong_weight > 1000 or s.stroke_dash < 0 or s.stroke_gap < 0 or s.shadow_blur < 0 or s.backdrop_blur < 0 or
         !inUnit(s.fade_top) or !inUnit(s.fade_bottom) or !inUnit(s.fade_left) or !inUnit(s.fade_right))
         return r.fail(error.Malformed, line, e.head.name);
     if (!path_data.valid(s.path)) return r.fail(error.Malformed, line, "path");
