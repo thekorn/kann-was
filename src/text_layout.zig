@@ -45,41 +45,225 @@ pub fn layout(a: Allocator, s: Shape, width: f32, indent: f32, m: Measure) Alloc
         }
     } else try runs.append(a, .{ .text = s.text, .strong = false });
 
-    var lines: std.ArrayList(Line) = .empty;
-    var b: Builder = .{ .a = a, .m = m, .lines = &lines };
+    // The paragraphs, between `\n`s: their spaces and atoms, the words
+    // with what follows them up to where a line may break.
+    var paras: std.ArrayList(std.ArrayList(Part)) = .empty;
+    try paras.append(a, .empty);
+    var b: Builder = .{ .a = a, .m = m, .lines = undefined };
     for (runs.items) |run| {
-        var paras = std.mem.splitScalar(u8, run.text, '\n');
+        var it = std.mem.splitScalar(u8, run.text, '\n');
         var first = true;
-        while (paras.next()) |para| : (first = false) {
-            if (!first) try b.endLine(false);
+        while (it.next()) |para| : (first = false) {
+            if (!first) try paras.append(a, .empty);
+            const parts = &paras.items[paras.items.len - 1];
             var rest = para;
             while (rest.len > 0) {
                 // Spaces join what comes before them: a line can't break
                 // in front of them.
                 const spaces = rest.len - std.mem.trimStart(u8, rest, " ").len;
-                if (spaces > 0) {
-                    try b.parts.append(a, .{ .text = rest[0..spaces], .strong = run.strong });
-                    b.width += try b.measure(rest[0..spaces], run.strong, false);
-                    rest = rest[spaces..];
-                    continue;
-                }
-                const n = atomLength(rest);
-                const atom = rest[0..n];
+                const n = if (spaces > 0) spaces else atomLength(rest);
+                const text = rest[0..n];
                 rest = rest[n..];
-                if (s.wrap and b.parts.items.len > 0) {
-                    const room = width - if (lines.items.len == 0) indent else 0;
-                    const content = std.mem.trimEnd(u8, atom, " \r");
-                    // Broken at a soft hyphen, the line ends in a hyphen.
-                    const hyphen = std.mem.endsWith(u8, content, shy);
-                    if (b.width + try b.measure(content, run.strong, hyphen) > room + 0.01) try b.endLine(true);
-                }
-                try b.parts.append(a, .{ .text = atom, .strong = run.strong });
-                b.width += try b.measure(atom, run.strong, false);
+                const content = std.mem.trimEnd(u8, text, " \r");
+                // Broken at a soft hyphen, the line ends in a hyphen.
+                const hyphen = spaces == 0 and std.mem.endsWith(u8, content, shy);
+                try parts.append(a, .{
+                    .run = .{ .text = text, .strong = run.strong },
+                    .atom = spaces == 0,
+                    .hyphen = hyphen,
+                    .w = try b.measure(text, run.strong, false),
+                    .fit = if (spaces == 0) try b.measure(content, run.strong, hyphen) else 0,
+                });
             }
         }
     }
-    try b.endLine(false);
+
+    var lines: std.ArrayList(Line) = .empty;
+    b.lines = &lines;
+    for (paras.items, 0..) |para, pi| {
+        const parts = para.items;
+        const first_room = width - if (pi == 0) indent else 0;
+        const starts = if (!s.wrap) &.{} else switch (s.wrap_style) {
+            .auto => try greedy(a, parts, width, first_room),
+            .balance => try balance(a, parts, width, first_room, scaleOf(s, width)),
+            .pretty => try pretty(a, s, parts, width, first_room),
+        };
+        var next: usize = 0;
+        for (parts, 0..) |part, i| {
+            if (next < starts.len and starts[next] == i) {
+                try b.endLine(true);
+                next += 1;
+            }
+            try b.parts.append(a, part.run);
+        }
+        try b.endLine(false);
+    }
     return lines.toOwnedSlice(a);
+}
+
+/// A paragraph's spaces or atom, and its width as drawn: `fit` is how much
+/// of the line an atom fills when the line ends after it, without its
+/// spaces, with the hyphen of a soft hyphen it ends in.
+const Part = struct { run: Run, atom: bool, hyphen: bool, w: f32, fit: f32 };
+
+/// The units of `width` per unit of the shape's own width, as the canvas
+/// zooms it: the scores and steps below are in CSS pixels.
+fn scaleOf(s: Shape, width: f32) f32 {
+    return if (s.w > 0 and width > 0) width / s.w else 1;
+}
+
+/// Where lines start, by part, when each takes all the atoms that fit, the
+/// first `first_room` wide and the others `room`, as CSS wraps text.
+fn greedy(a: Allocator, parts: []const Part, room: f32, first_room: f32) Allocator.Error![]usize {
+    var starts: std.ArrayList(usize) = .empty;
+    var w: f32 = 0;
+    var empty = true;
+    for (parts, 0..) |p, i| {
+        if (p.atom and !empty) {
+            const r = if (starts.items.len == 0) first_room else room;
+            if (w + p.fit > r + 0.01) {
+                try starts.append(a, i);
+                w = 0;
+            }
+        }
+        empty = false;
+        w += p.w;
+    }
+    return starts.toOwnedSlice(a);
+}
+
+/// How wide the line from part `from` up to `to` is drawn, ending in the
+/// last atom's `fit`.
+fn lineWidth(parts: []const Part, from: usize, to: usize) f32 {
+    var w: f32 = 0;
+    var end: usize = to;
+    while (end > from and !parts[end - 1].atom) end -= 1;
+    if (end == from) return 0;
+    for (parts[from .. end - 1]) |p| w += p.w;
+    return w + parts[end - 1].fit;
+}
+
+/// As CSS's `text-wrap-style: balance` in Chromium: a paragraph of two to
+/// six lines keeps its number of lines, at the narrowest width that does,
+/// found by bisecting down to a pixel from 80% of its average line.
+fn balance(a: Allocator, parts: []const Part, room: f32, first_room: f32, scale: f32) Allocator.Error![]usize {
+    const starts = try greedy(a, parts, room, first_room);
+    const n = starts.len + 1;
+    if (n < 2 or n > 6) return starts;
+    var sum: f32 = 0;
+    for (0..n) |l| sum += lineWidth(parts, if (l == 0) 0 else starts[l - 1], if (l + 1 < n) starts[l] else parts.len);
+    var lower = @round(sum / @as(f32, @floatFromInt(n)) * 0.8);
+    var upper = room;
+    const epsilon = @max(1, @ceil(scale));
+    const indent = room - first_room;
+    while (lower + epsilon < upper) {
+        const middle = (upper + lower) / 2;
+        if ((try greedy(a, parts, middle, middle - indent)).len + 1 > n) lower = middle else upper = middle;
+    }
+    return greedy(a, parts, upper, upper - indent);
+}
+
+/// As CSS's `text-wrap-style: pretty` in Chromium: when the last line is
+/// one short word, or the two lines before it both end hyphenated, the
+/// last four lines are chosen together, scored as Android's line breaker does,
+/// without a lone word at the end and with as few lines as greedily.
+fn pretty(a: Allocator, s: Shape, parts: []const Part, room: f32, first_room: f32) Allocator.Error![]usize {
+    const starts = try greedy(a, parts, room, first_room);
+    const n = starts.len + 1;
+    if (n < 2) return starts;
+    // Lines before the last four stay as they are.
+    const k = n -| 4;
+    const from = if (k == 0) 0 else starts[k - 1];
+    const lines = n - k;
+    const last_from = starts[n - 2];
+    var atoms_in_last: usize = 0;
+    for (parts[last_from..]) |p| atoms_in_last += @intFromBool(p.atom);
+    const short_last = lineWidth(parts, last_from, parts.len) < room / 3 and atoms_in_last == 1;
+    const hyphenated = lines >= 3 and endsHyphenated(parts, starts[n - 2]) and endsHyphenated(parts, starts[n - 3]);
+    if (!short_last and !hyphenated) return starts;
+
+    // The candidates to break at, by the part they start a line at, with
+    // the paragraph's start and end as sentinels.
+    const Candidate = struct { at: usize, no_break: f32, if_break: f32, penalty: f32 };
+    const scale = scaleOf(s, room);
+    const hyphen_penalty = room * s.font_size * scale * 2;
+    const line_penalty = hyphen_penalty * 2;
+    var cs: std.ArrayList(Candidate) = .empty;
+    var x: f32 = 0;
+    var atom_x: f32 = 0;
+    var last_atom: ?usize = null;
+    for (parts[from..], from..) |p, i| {
+        if (p.atom) {
+            if (last_atom) |la| try cs.append(a, .{
+                .at = i,
+                .no_break = x,
+                .if_break = atom_x + parts[la].fit,
+                .penalty = if (parts[la].hyphen) hyphen_penalty else 0,
+            }) else try cs.append(a, .{ .at = i, .no_break = 0, .if_break = 0, .penalty = 0 });
+            last_atom = i;
+            atom_x = x;
+        }
+        x += p.w;
+    }
+    if (last_atom) |la| try cs.append(a, .{ .at = parts.len, .no_break = x, .if_break = atom_x + parts[la].fit, .penalty = 0 });
+    if (cs.items.len < 5) return starts;
+    // Increase the penalties of the last break, and the hyphenated ones
+    // before it, to avoid a lone word at the end.
+    var c = cs.items.len - 1;
+    while (c > 0) {
+        c -= 1;
+        cs.items[c].penalty += 10000 * scale * scale;
+        if (!parts[cs.items[c].at - 1].hyphen) break;
+    }
+
+    // The best score of a break, the candidate starting its line, and its
+    // line number.
+    const Score = struct { score: f32, prev: usize, line: usize };
+    var scores = try a.alloc(Score, cs.items.len);
+    scores[0] = .{ .score = 0, .prev = 0, .line = 0 };
+    for (1..cs.items.len) |e| {
+        const is_last = e == cs.items.len - 1;
+        var best = std.math.floatMax(f32);
+        var best_prev: usize = 0;
+        for (0..e) |st| {
+            const line = k + scores[st].line;
+            const avail = if (line == 0) first_room else room;
+            const delta = cs.items[st].no_break - (cs.items[e].if_break - avail);
+            var width_score: f32 = 0;
+            var extra: f32 = 0;
+            if (delta < 0) width_score = 1e12 else if (is_last) {
+                extra = 4 * cs.items[st].penalty;
+            } else width_score = delta * delta / scale;
+            const score = scores[st].score + width_score + extra;
+            if (score <= best) {
+                best = score;
+                best_prev = st;
+            }
+        }
+        scores[e] = .{ .score = best + cs.items[e].penalty + line_penalty, .prev = best_prev, .line = scores[best_prev].line + 1 };
+    }
+    if (scores[cs.items.len - 1].line != lines) return starts;
+    var out = try a.alloc(usize, n - 1);
+    @memcpy(out[0 .. k -| 1], starts[0 .. k -| 1]);
+    if (k > 0) out[k - 1] = from;
+    var e = scores[cs.items.len - 1].prev;
+    var l = n - 1;
+    while (e != 0) : (e = scores[e].prev) {
+        l -= 1;
+        out[l] = cs.items[e].at;
+    }
+    return out;
+}
+
+/// Whether the line before the one starting at part `at` ends at a soft
+/// hyphen, drawing a hyphen.
+fn endsHyphenated(parts: []const Part, at: usize) bool {
+    var i = at;
+    while (i > 0) {
+        i -= 1;
+        if (parts[i].atom) return parts[i].hyphen;
+    }
+    return false;
 }
 
 const Builder = struct {
@@ -247,4 +431,32 @@ test "strong runs keep their weight across lines and leave their markers out" {
     plain.wrap = false;
     out.clearRetainingCapacity();
     try testing.expectEqualStrings("**Top story** now live", try texts(try layout(a, plain, 0, 0, m), &out, a));
+}
+
+test "balance evens out a heading's lines and pretty keeps a word from ending alone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m: Measure = .{ .ctx = undefined, .width = fixed };
+    var out: std.ArrayList(u8) = .empty;
+    // Greedily "some text that fits|a"; 11 wide is the narrowest of two lines.
+    var s: Shape = .{ .id = 0, .kind = .text, .name = "", .x = 0, .y = 0, .w = 20, .h = 0, .text = "some text that fits a", .wrap = true, .wrap_style = .balance };
+    try testing.expectEqualStrings("some text|that fits a", try texts(try layout(a, s, 20, 0, m), &out, a));
+    // Zoomed twice, the same lines.
+    out.clearRetainingCapacity();
+    try testing.expectEqualStrings("some text|that fits a", try texts(try layout(a, s, 40, 0, .{ .ctx = undefined, .width = struct {
+        fn f(_: *const anyopaque, text: []const u8, _: bool) f32 {
+            return @floatFromInt(text.len * 2);
+        }
+    }.f }), &out, a));
+
+    // Greedily "the of to|in at by|a": of the three lines with two words
+    // last, the one leaving 3 and 1 free beats 0 and 4, squared.
+    s = .{ .id = 0, .kind = .text, .name = "", .x = 0, .y = 0, .w = 9, .h = 0, .text = "the of to in at by a", .wrap = true, .wrap_style = .pretty };
+    out.clearRetainingCapacity();
+    try testing.expectEqualStrings("the of|to in at|by a", try texts(try layout(a, s, 9, 0, m), &out, a));
+    // A last line a third full or more stays.
+    s.text = "the of to in at by words";
+    out.clearRetainingCapacity();
+    try testing.expectEqualStrings("the of to|in at by|words", try texts(try layout(a, s, 9, 0, m), &out, a));
 }

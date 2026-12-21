@@ -382,6 +382,7 @@ fn writeField(c: *Ctx, s: Shape, key: Key, px: f32, py: f32) Ctx.Error!void {
         .line_height => try writeNumber(c, s.line_height),
         .italic => try c.jw.write(s.italic),
         .wrap => try c.jw.write(s.wrap),
+        .text_wrap_style => try c.jw.write(@tagName(s.wrap_style)),
         .strong_weight => try writeNumber(c, s.strong_weight),
         .text_indent => try writeNumber(c, s.text_indent),
         .path => try c.jw.write(s.path),

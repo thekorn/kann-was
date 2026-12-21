@@ -40,6 +40,11 @@ pub const TextAlign = enum { left, center, right };
 /// to them (`stretch`).
 pub const ImageFit = enum { cover, contain, stretch };
 
+/// How wrapped lines are chosen, as CSS's `text-wrap-style`: greedily
+/// (`auto`), evened out over a few lines (`balance`, for headings), or with
+/// a short last line avoided (`pretty`, for paragraphs), as Chromium does.
+pub const WrapStyle = enum { auto, balance, pretty };
+
 /// A fill's opacity `at` a fraction of the way across a shape.
 pub const FadeStop = struct { at: f32, opacity: f32 };
 
@@ -84,6 +89,8 @@ pub const Shape = struct {
     /// box's width, as CSS wraps text (`text_layout.zig`); else only at
     /// `\n`.
     wrap: bool = false,
+    /// Text only, when it wraps: how its lines are chosen (`text_layout.zig`).
+    wrap_style: WrapStyle = .auto,
     /// Text only: above 0, `**…**` in the text marks runs drawn at this
     /// weight, the markers left out; 0 leaves `**` as it is.
     strong_weight: f32 = 0,

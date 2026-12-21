@@ -134,7 +134,12 @@ const Literal = union(enum) {
             .color => .color,
             .number => .number,
             .string => .string,
-            .enum_literal => |s| if (std.meta.stringToEnum(document.ImageFit, s[@min(1, s.len)..]) != null) .image_fit else .text_align,
+            .enum_literal => |s| if (std.meta.stringToEnum(document.ImageFit, s[@min(1, s.len)..]) != null)
+                .image_fit
+            else if (std.meta.stringToEnum(document.WrapStyle, s[@min(1, s.len)..]) != null)
+                .wrap_style
+            else
+                .text_align,
             .boolean => .boolean,
         };
     }
@@ -787,6 +792,7 @@ fn typeText(t: Key.Type) []const u8 {
         .string => "string",
         .text_align => "alignment",
         .image_fit => "image fit",
+        .wrap_style => "wrap style",
         .boolean => "true or false",
     };
 }
@@ -831,6 +837,7 @@ fn keyDoc(k: Key) []const u8 {
         .fade_bottom => "How far up from the bottom the fill fades in from transparent, as a fraction of the height from 0 to 1.",
         .fade_left => "How far in from the left the fill fades in from transparent, as a fraction of the width from 0 to 1.",
         .fade_right => "How far in from the right the fill fades in from transparent, as a fraction of the width from 0 to 1.",
+        .text_wrap_style => "How a wrapping text layer chooses its line breaks, as CSS's `text-wrap-style`: `.auto` fills each line in turn; `.balance` evens out the lines of a short text, for headings; `.pretty` avoids a lone word on the last line, for paragraphs.",
         .@"align" => "Horizontal alignment of a text layer: `.left`, `.center` or `.right`.",
         .visible => "Whether the layer is drawn.",
         .locked => "Whether the layer is locked against selection on the canvas.",
@@ -858,6 +865,9 @@ fn keywordDoc(s: []const u8) ?[]const u8 {
         .{ ".cover", "Fill the whole layer with the picture, cutting off what doesn't fit." },
         .{ ".contain", "Show the whole picture, leaving room on two sides." },
         .{ ".stretch", "Stretch the picture to the layer." },
+        .{ ".auto", "Fill each line in turn, breaking where the next word no longer fits." },
+        .{ ".balance", "Even out the lines' widths, as for headings of up to six lines." },
+        .{ ".pretty", "Avoid a lone short word on the last line, as for paragraphs." },
     };
     for (docs) |d| if (std.mem.eql(u8, d[0], s)) return d[1];
     return null;
@@ -1406,6 +1416,8 @@ const Completer = struct {
                 try c.word(w, item_kind.enum_member, "alignment", keywordDoc(w)),
             .image_fit => for ([_][]const u8{ ".cover", ".contain", ".stretch" }) |w|
                 try c.word(w, item_kind.enum_member, "image fit", keywordDoc(w)),
+            .wrap_style => for ([_][]const u8{ ".auto", ".balance", ".pretty" }) |w|
+                try c.word(w, item_kind.enum_member, "wrap style", keywordDoc(w)),
             .number, .string => {},
         };
         // Literals sort after the tokens.
