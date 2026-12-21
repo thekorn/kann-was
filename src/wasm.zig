@@ -474,6 +474,8 @@ pub const Editor = struct {
             .text = s.text,
             .fontSize = s.font_size,
             .lineHeight = s.line_height,
+            .wrap = s.wrap,
+            .strongWeight = s.strong_weight,
             .textAlign = s.text_align,
             .visible = s.visible,
             // Visible, in frames that are too.

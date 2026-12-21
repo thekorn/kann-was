@@ -119,9 +119,11 @@ pub const Key = enum {
     font_size,
     font_weight,
     italic,
+    strong_weight,
     letter_spacing,
     line_height,
     text_indent,
+    wrap,
     @"align",
     shadow,
     shadow_x,
@@ -168,7 +170,7 @@ pub const Key = enum {
             .fill, .stroke, .background, .shadow => .color,
             .@"align" => .text_align,
             .image_fit => .image_fit,
-            .visible, .locked, .clip, .italic, .stroke_round => .boolean,
+            .visible, .locked, .clip, .italic, .stroke_round, .wrap => .boolean,
             else => .number,
         };
     }
@@ -185,7 +187,7 @@ pub const Key = enum {
         return switch (kind) {
             .rect => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
             .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .stroke, .stroke_width, .opacity, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
-            .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .italic, .letter_spacing, .line_height, .text_indent, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
+            .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .italic, .strong_weight, .letter_spacing, .line_height, .text_indent, .wrap, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
             .vector => &.{ .name, .left, .top, .width, .height, .path, .fill, .stroke, .stroke_width, .stroke_dash, .stroke_gap, .stroke_round, .opacity, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
         };
     }
@@ -906,6 +908,8 @@ fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
         .letter_spacing => .{ .number = s.letter_spacing },
         .line_height => .{ .number = s.line_height },
         .italic => .{ .boolean = s.italic },
+        .wrap => .{ .boolean = s.wrap },
+        .strong_weight => .{ .number = s.strong_weight },
         .text_indent => .{ .number = s.text_indent },
         .path => .{ .string = s.path },
         .stroke_dash => .{ .number = s.stroke_dash },
@@ -949,6 +953,8 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
         .letter_spacing = if (e.kind == .text) resolved(src, c, .letter_spacing).number else 0,
         .line_height = if (e.kind == .text) resolved(src, c, .line_height).number else 1.2,
         .italic = if (e.kind == .text) resolved(src, c, .italic).boolean else false,
+        .wrap = if (e.kind == .text) resolved(src, c, .wrap).boolean else false,
+        .strong_weight = if (e.kind == .text) resolved(src, c, .strong_weight).number else 0,
         .text_indent = if (e.kind == .text) resolved(src, c, .text_indent).number else 0,
         .path = if (e.kind == .vector) resolved(src, c, .path).string else "",
         .stroke_dash = if (e.kind == .vector) resolved(src, c, .stroke_dash).number else 0,

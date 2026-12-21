@@ -74,20 +74,27 @@ pub const Shape = struct {
     /// Text only: space added after each character.
     letter_spacing: f32 = 0,
     /// Text only: how far apart lines are, as a multiple of `font_size`,
-    /// as CSS's unitless `line-height`; each line's extra room goes half
+    /// as CSS's `line-height: 1.4`; each line's extra room goes half
     /// above, half below its glyphs.
     line_height: f32 = 1.2,
     /// Text only: drawn in the family's italic face, as CSS's
     /// `font-style: italic`.
     italic: bool = false,
+    /// Text only: lines break where the next word no longer fits the
+    /// box's width, as CSS wraps text (`text_layout.zig`); else only at
+    /// `\n`.
+    wrap: bool = false,
+    /// Text only: above 0, `**…**` in the text marks runs drawn at this
+    /// weight, the markers left out; 0 leaves `**` as it is.
+    strong_weight: f32 = 0,
     /// Text only: how far the first line starts in from the box's left
     /// edge, as CSS's `text-indent`; negative hangs it out. The other
     /// lines keep to the edge, so a badge or initial drawn over the
     /// start of the text has room beside the first line in any font.
     text_indent: f32 = 0,
-    /// Vector only: the stroke's ends and corners are round, as SVG's
-    /// `stroke-linecap` and `stroke-linejoin` `round`; else its ends are
-    /// cut square at the path's ends and its corners mitred.
+    /// Vector only: the stroke's ends and corners are round, as
+    /// `stroke-linecap` and `stroke-linejoin` `round` make them in SVG;
+    /// else its ends are cut square and its corners pointed.
     stroke_round: bool = false,
     /// Vector only: SVG path data (`path.zig`), owned by the document, in
     /// the shape's unit box: 0,0 is its top left and 1,1 its bottom right,

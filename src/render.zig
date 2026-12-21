@@ -21,6 +21,7 @@ const canvas = @import("canvas.zig");
 const theme = @import("theme.zig");
 const path = @import("path.zig");
 const svg = @import("svg.zig");
+const text_layout = @import("text_layout.zig");
 
 pub const Theme = struct {
     backdrop: ui.Color = theme.canvas_bg,
@@ -375,44 +376,57 @@ const Painter = struct {
         if (size < min_text_size or s.text.len == 0) return;
         const r = upright(p.view.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h }));
         p.cv = null;
-        // As SVG export lays it out: no wrapping, a line per `\n`, lines
+        // As SVG export lays it out (`text_layout.zig`): a line per `\n`
+        // and, when it wraps, where words no longer fit; lines
         // `line_height` × size apart from the box's top, each anchored at
         // the left, middle or right of the box, the first moved by its
-        // indent.
+        // indent, and strong runs in their own weight.
         const style: ui.TextStyle = .{
             .size = size,
             .color = if (s.fill) |f| color(f, s.opacity) else th.text.alpha(th.text.a * s.opacity),
             .line_height = size * s.line_height,
             .family = if (s.font_family.len > 0) s.font_family else null,
-            .css_weight = @intFromFloat(std.math.clamp(@round(s.font_weight), 1, 1000)),
+            .css_weight = cssWeight(s.font_weight),
             .italic = s.italic,
             .tracking = s.letter_spacing * p.view.zoom,
             // As CSS does once letters are spaced.
             .ligatures = s.letter_spacing == 0,
         };
+        var strong = style;
+        strong.css_weight = cssWeight(s.strong_weight);
+        const styles: [2]ui.TextStyle = .{ style, strong };
+        const Measure = struct {
+            c: *ui.Context,
+            styles: *const [2]ui.TextStyle,
+            fn width(ctx: *const anyopaque, text: []const u8, is_strong: bool) f32 {
+                const m: *const @This() = @ptrCast(@alignCast(ctx));
+                return ui.measureText(m.c, text, m.styles[@intFromBool(is_strong)], null).w;
+            }
+        };
+        const m: Measure = .{ .c = p.c, .styles = &styles };
+        const lines = text_layout.layout(p.c.alloc(), s.*, r.w, s.text_indent * p.view.zoom, .{ .ctx = &m, .width = Measure.width }) catch return;
         const anchor = switch (s.text_align) {
             .left => r.x,
             .center => r.x + r.w / 2,
             .right => r.x + r.w,
         };
-        var lines = std.mem.splitScalar(u8, s.text, '\n');
         var y = r.y;
         var shift = s.firstLineShift() * p.view.zoom;
-        while (lines.next()) |raw| : ({
-            y += style.line_height;
-            shift = 0;
-        }) {
-            const line = std.mem.trimEnd(u8, raw, "\r");
-            if (line.len == 0) continue;
-            const w = ui.measureText(p.c, line, style, null).w;
+        for (lines) |line| {
+            defer {
+                y += style.line_height;
+                shift = 0;
+            }
             const x = shift + switch (s.text_align) {
                 .left => anchor,
-                .center => anchor - w / 2,
-                .right => anchor - w,
+                .center => anchor - line.w / 2,
+                .right => anchor - line.w,
             };
-            const holder = p.place(p.snap(x), p.snap(y));
-            defer holder.end();
-            ui.text(p.c, line, style);
+            for (line.segments) |seg| {
+                const holder = p.place(p.snap(x + seg.x), p.snap(y));
+                defer holder.end();
+                ui.text(p.c, seg.text, styles[@intFromBool(seg.strong)]);
+            }
         }
     }
 
@@ -544,6 +558,10 @@ fn writeVectorSvg(w: *std.Io.Writer, s: *const document.Shape, xf: path.Affine, 
         }
     }
     try w.writeAll("/></svg>");
+}
+
+fn cssWeight(w: f32) u16 {
+    return @intFromFloat(std.math.clamp(@round(w), 1, 1000));
 }
 
 fn writeSvgPaint(w: *std.Io.Writer, comptime name: []const u8, c: ?document.Color) !void {
@@ -780,4 +798,30 @@ test "a text indent moves only the first line, by half when centered, in any fon
     try testing.expectApproxEqAbs(@as(f32, 330), mid.x + mid.w / 2, 1);
     const end = t.findText("end").?;
     try testing.expectApproxEqAbs(@as(f32, 400), end.x + end.w, 1);
+}
+
+test "wrapped text breaks where words no longer fit, strong words in their weight" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    // Far too narrow for both words on one line.
+    _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 10, .y = 10, .w = 60, .h = 40, .text = "Wrapping words", .font_size = 10, .wrap = true });
+    // The strong word starts the line, the rest follows it on the same line.
+    _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 10, .y = 60, .w = 200, .h = 12, .text = "**Topic** message", .font_size = 10, .strong_weight = 700 });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 240, .height = 120 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    const first = t.findText("Wrapping").?;
+    const second = t.findText("words").?;
+    try testing.expectApproxEqAbs(first.x, second.x, 1);
+    try testing.expectApproxEqAbs(@as(f32, 12), second.y - first.y, 0.6);
+    const topic = t.findText("Topic").?;
+    const message = t.findText(" message").?;
+    try testing.expectApproxEqAbs(topic.y, message.y, 0.6);
+    try testing.expectApproxEqAbs(topic.x + topic.w, message.x, 1);
+    try testing.expect(t.findText("**Topic** message") == null);
 }

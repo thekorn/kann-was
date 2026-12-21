@@ -529,11 +529,14 @@ function layoutText(measure, s, p, fontFamily, lineHeight) {
   measure.font = `${size * p.dpr}px ${fontFamily}`;
   const out = [];
   out.size = size;
-  const raw = s.text.split("\n");
+  // Strong runs are drawn in the text's own weight here, their markers left out.
+  const plain = s.strongWeight > 0 ? s.text.replaceAll("**", "") : s.text;
+  const width = (t) => measure.measureText(t).width / p.dpr;
+  const raw = s.wrap ? wrapLines(plain, r.w, width) : plain.split("\n");
   for (let i = 0; i < raw.length; i++) {
     const text = raw[i].replace(/\r$/, "");
     if (!text) continue;
-    const w = measure.measureText(text).width / p.dpr;
+    const w = width(text);
     const x = p.snap(align === "center" ? anchor - w / 2 : align === "right" ? anchor - w : anchor);
     const y = p.snap(r.y + i * lh);
     // The line's extra height goes half above, half below the glyphs.
@@ -541,6 +544,24 @@ function layoutText(measure, s, p, fontFamily, lineHeight) {
     out.push({ text, x, y, w, h: lh, baseline });
   }
   return out.length ? out : null;
+}
+
+// Lines of `text` `maxWidth` wide, as text_layout.zig breaks them: at each
+// "\n", and before a word that no longer fits, after spaces or after a
+// hyphen inside a word. A wrapped line's last spaces are dropped.
+function wrapLines(text, maxWidth, width) {
+  const lines = [];
+  for (const para of text.split("\n")) {
+    let line = "";
+    for (const atom of para.match(/ +|[^ -]*-(?=[A-Za-z])| *[^ ]+ */g) || []) {
+      if (line && /\S/.test(line) && width(line + atom.trimEnd()) > maxWidth + 0.01) {
+        lines.push(line.trimEnd());
+        line = atom.trimStart();
+      } else line += atom;
+    }
+    lines.push(line);
+  }
+  return lines;
 }
 
 // A font's ascent and descent per pixel of size. Browsers round these to

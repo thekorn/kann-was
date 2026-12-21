@@ -24,6 +24,7 @@
 const std = @import("std");
 const document = @import("document.zig");
 const path = @import("path.zig");
+const text_layout = @import("text_layout.zig");
 const Document = document.Document;
 const Shape = document.Shape;
 const Color = document.Color;
@@ -70,7 +71,7 @@ pub fn write(gpa: Allocator, w: *Writer, doc: *const Document) (Writer.Error || 
                 try w.print("/></clipPath>\n<g clip-path=\"url(#clip-{d})\">\n", .{defs});
             }
         }
-        try writeShape(w, s, &defs);
+        try writeShape(gpa, w, s, &defs);
     }
     if (open != null) try w.writeAll("</g>\n");
     try w.writeAll("</svg>\n");
@@ -126,7 +127,7 @@ fn writeOutline(w: *Writer, s: Shape) Writer.Error!void {
     }
 }
 
-fn writeShape(w: *Writer, s: Shape, defs: *usize) Writer.Error!void {
+fn writeShape(gpa: Allocator, w: *Writer, s: Shape, defs: *usize) (Writer.Error || Allocator.Error)!void {
     switch (s.kind) {
         .rect, .ellipse, .vector => {
             const shadow = s.shadow != null and s.shadow.?.a > 0;
@@ -187,27 +188,42 @@ fn writeShape(w: *Writer, s: Shape, defs: *usize) Writer.Error!void {
     }
     try writeStyle(w, s);
     try w.writeAll(">");
-    if (std.mem.findScalar(u8, s.text, '\n') == null) {
-        try writeEscaped(w, s.text);
+    // Lines broken as the canvas breaks them, but with widths estimated:
+    // no font is at hand here.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const lines = try text_layout.layout(arena.allocator(), s, s.w, s.text_indent, text_layout.estimate(&s));
+    if (lines.len == 1) {
+        try writeSegments(w, s, lines[0]);
     } else {
         const anchor_x = switch (s.text_align) {
             .left => s.x,
             .center => s.x + s.w / 2,
             .right => s.x + s.w,
         };
-        var lines = std.mem.splitScalar(u8, s.text, '\n');
-        var first = true;
-        while (lines.next()) |line| {
+        for (lines, 0..) |line, i| {
             try w.writeAll("<tspan");
-            try writeAttr(w, "x", if (first) anchor_x + s.firstLineShift() else anchor_x);
-            try writeAttr(w, "dy", if (first) 0 else s.font_size * s.line_height);
+            try writeAttr(w, "x", if (i == 0) anchor_x + s.firstLineShift() else anchor_x);
+            try writeAttr(w, "dy", if (i == 0) 0 else s.font_size * s.line_height);
             try w.writeAll(">");
-            try writeEscaped(w, std.mem.trimEnd(u8, line, "\r"));
+            try writeSegments(w, s, line);
             try w.writeAll("</tspan>");
-            first = false;
         }
     }
     try w.writeAll("</text>\n");
+}
+
+/// A line's text, its strong runs in spans of their weight.
+fn writeSegments(w: *Writer, s: Shape, line: text_layout.Line) Writer.Error!void {
+    for (line.segments) |seg| {
+        if (seg.strong) {
+            try w.writeAll("<tspan");
+            try writeAttr(w, "font-weight", s.strong_weight);
+            try w.writeAll(">");
+        }
+        try writeEscaped(w, seg.text);
+        if (seg.strong) try w.writeAll("</tspan>");
+    }
 }
 
 /// A filter casting the shape's shadow, sized to hold all of it.
@@ -465,6 +481,18 @@ test "text: newlines become lines a line height apart at the same anchor" {
     },
         \\<text xml:space="preserve" x="25" y="0" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="none"><tspan x="25" dy="0">a</tspan><tspan x="25" dy="12"></tspan><tspan x="25" dy="12">b  c</tspan></text>
         \\<text xml:space="preserve" x="0" y="101" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="none"><tspan x="0" dy="0">a</tspan><tspan x="0" dy="14">b</tspan></text>
+        \\
+    );
+}
+
+test "text: wrapped lines and strong runs become spans" {
+    try expectBody(&.{
+        // Characters about 5 wide at size 10: "one two" fits 40, "three" not.
+        .{ .id = 0, .kind = .text, .name = "w", .x = 0, .y = 0, .w = 40, .h = 60, .text = "one two three", .font_size = 10, .wrap = true },
+        .{ .id = 0, .kind = .text, .name = "b", .x = 0, .y = 50, .w = 200, .h = 20, .text = "**Live:** <now>", .font_size = 10, .strong_weight = 700 },
+    },
+        \\<text xml:space="preserve" x="0" y="0" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="none"><tspan x="0" dy="0">one two</tspan><tspan x="0" dy="12">three</tspan></text>
+        \\<text xml:space="preserve" x="0" y="50" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="none"><tspan font-weight="700">Live:</tspan> &lt;now&gt;</text>
         \\
     );
 }

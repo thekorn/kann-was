@@ -13,6 +13,7 @@ test {
     _ = @import("storage.zig");
     _ = @import("source.zig");
     _ = @import("svg.zig");
+    _ = @import("text_layout.zig");
     _ = @import("panels.zig");
     _ = @import("wasm.zig");
     _ = @import("lsp.zig");
