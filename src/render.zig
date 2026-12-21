@@ -449,9 +449,14 @@ const Painter = struct {
         const Measure = struct {
             c: *ui.Context,
             styles: *const [2]ui.TextStyle,
+            /// The exact width: `ui.measureText` rounds a box's width up
+            /// to the pixel, which, word by word, would wrap lines early,
+            /// and at each zoom differently.
             fn width(ctx: *const anyopaque, text: []const u8, is_strong: bool) f32 {
                 const m: *const @This() = @ptrCast(@alignCast(ctx));
-                return ui.measureText(m.c, text, m.styles[@intFromBool(is_strong)], null).w;
+                const st = m.styles[@intFromBool(is_strong)];
+                if (!m.c.text_warmed) _ = ui.measureText(m.c, " ", st, null);
+                return m.c.text.width(text, st);
             }
         };
         const m: Measure = .{ .c = p.c, .styles = &styles };
@@ -875,6 +880,26 @@ test "wrapped text breaks where words no longer fit, strong words in their weigh
     try testing.expectApproxEqAbs(topic.y, message.y, 0.6);
     try testing.expectApproxEqAbs(topic.x + topic.w, message.x, 1);
     try testing.expect(t.findText("**Topic** message") == null);
+}
+
+test "wrapped text fits a box exactly as wide as its words, as a browser does" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    const words = "Fill the line to its very end";
+    const id = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 10, .y = 10, .w = 400, .h = 30, .text = words, .font_size = 10.3, .wrap = true });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 420, .height = 60 });
+    defer t.deinit();
+    t.settle(0.1);
+    // Each word's width rounded up to the pixel, summed, is wider than the
+    // line: the words still fit on it.
+    const style: ui.TextStyle = .{ .size = 10.3, .line_height = 10.3 * 1.2 };
+    (try doc.edit(id)).w = t.ctx.text.width(words, style);
+    t.settle(0.1);
+    try testing.expect(t.findText(words) != null);
 }
 
 test "a gradient runs smoothly over its fill, as CSS draws it" {
