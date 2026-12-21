@@ -2,8 +2,10 @@
 //! stdio bridge `kann-was-mcp`.
 //!
 //! Each editor started with `--mcp` listens on `<dir>/<pid>.sock`, where
-//! `<dir>` is `$XDG_RUNTIME_DIR/kann-was`, else `$TMPDIR/kann-was-<uid>`,
-//! else `/tmp/kann-was-<uid>`. The directory is private: it must be a real
+//! `<dir>` is `$XDG_RUNTIME_DIR/kann-was`, else `/tmp/kann-was-<uid>`.
+//! `$TMPDIR` is ignored: on macOS a login shell sets it to a per-user folder
+//! while Nix shells unset it, so the editor and the bridge could disagree.
+//! The directory is private: it must be a real
 //! directory owned by this user that nobody else can enter, so only this
 //! user's processes can connect.
 const std = @import("std");
@@ -21,7 +23,6 @@ pub const Error = error{ NameTooLong, CreateDirFailed, UnsafeDirectory };
 /// The environment variables that choose the directory.
 pub const Env = struct {
     runtime_dir: ?[]const u8 = null,
-    tmp_dir: ?[]const u8 = null,
 };
 
 /// Creates the private socket directory if needed and returns its path in
@@ -32,7 +33,7 @@ pub fn privateDir(buf: *[max_path:0]u8, env: Env) Error![:0]const u8 {
     const path = if (nonEmpty(env.runtime_dir)) |d|
         std.mem.printSentinel(buf, "{s}/kann-was", .{trimSlash(d)}, 0)
     else
-        std.mem.printSentinel(buf, "{s}/kann-was-{d}", .{ trimSlash(nonEmpty(env.tmp_dir) orelse "/tmp"), uid }, 0);
+        std.mem.printSentinel(buf, "/tmp/kann-was-{d}", .{uid}, 0);
     const dir = path catch return error.NameTooLong;
     switch (std.posix.errno(c.mkdir(dir.ptr, 0o700))) {
         .SUCCESS, .EXIST => {},
@@ -103,7 +104,7 @@ test "the private directory is created for this user only and a shared one is re
     const root = root_buf[0..root_len];
 
     var buf: [max_path:0]u8 = undefined;
-    const dir = try privateDir(&buf, .{ .runtime_dir = root, .tmp_dir = "/elsewhere" });
+    const dir = try privateDir(&buf, .{ .runtime_dir = root });
     try std.testing.expect(std.mem.endsWith(u8, dir, "/kann-was"));
     try std.testing.expectEqual(0o700, lstat(dir).?.mode & 0o777);
     // A second editor reuses it.
@@ -112,9 +113,10 @@ test "the private directory is created for this user only and a shared one is re
     try std.testing.expectEqual(0, c.chmod(dir.ptr, 0o755));
     try std.testing.expectError(error.UnsafeDirectory, privateDir(&buf, .{ .runtime_dir = root }));
 
-    // Without XDG_RUNTIME_DIR the directory is per user under TMPDIR.
-    const fallback = try privateDir(&buf, .{ .tmp_dir = root });
-    try std.testing.expect(std.mem.find(u8, fallback, "/kann-was-") != null);
+    // Without XDG_RUNTIME_DIR the directory is per user under /tmp.
+    const fallback = try privateDir(&buf, .{});
+    var want_buf: [max_path]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "/tmp/kann-was-{d}", .{c.getuid()}), fallback);
 
     var sock_buf: [max_path:0]u8 = undefined;
     const sock = try socketPath(&sock_buf, fallback, 99);

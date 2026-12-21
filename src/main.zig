@@ -81,7 +81,6 @@ fn run(init: nanoui.Init) !void {
 fn startMcp(gpa: std.mem.Allocator, state: *App, minimal: anytype) ?*mcp_desktop.Server {
     const server = mcp_desktop.Server.start(gpa, state, .{
         .runtime_dir = env(minimal, "XDG_RUNTIME_DIR"),
-        .tmp_dir = env(minimal, "TMPDIR"),
     }) catch |e| {
         std.log.err("MCP access couldn't start: {t}", .{e});
         state.setStatus("MCP access couldn't start: {t}", .{e});

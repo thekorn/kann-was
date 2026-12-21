@@ -48,7 +48,7 @@ pub fn main(init: std.process.Init) !void {
         .io = io,
         .gpa = gpa,
         .socket = socket,
-        .env = .{ .runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR"), .tmp_dir = init.environ_map.get("TMPDIR") },
+        .env = .{ .runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR") },
         .out = &stdout.interface,
     };
     defer bridge.disconnect();

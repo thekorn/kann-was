@@ -190,7 +190,7 @@ kann-was --mcp design.kannwas      # or KANN_WAS_MCP=1 kann-was design.kannwas
 just run-app --mcp design.kannwas  # from a checkout
 ```
 
-The status bar then says "MCP access is on", and the editor prints the socket path. It listens on a Unix socket, `<pid>.sock` in `$XDG_RUNTIME_DIR/kann-was` (otherwise `$TMPDIR/kann-was-<uid>` or `/tmp/kann-was-<uid>`). The editor refuses a directory another user could enter, and the socket is readable only by you. No network port is opened. Closing the editor removes the socket, and so do Ctrl+C, `kill` and logging out.
+The status bar then says "MCP access is on", and the editor prints the socket path. It listens on a Unix socket, `<pid>.sock` in `$XDG_RUNTIME_DIR/kann-was` (otherwise `/tmp/kann-was-<uid>`). The editor refuses a directory another user could enter, and the socket is readable only by you. No network port is opened. Closing the editor removes the socket, and so do Ctrl+C, `kill` and logging out.
 
 Agents connect through `kann-was-mcp`, a stdio MCP server that `zig build` puts next to `kann-was` and the Nix package installs too. It finds the one running editor by itself and reconnects if you restart it. Add it to your client once:
 
