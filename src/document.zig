@@ -92,6 +92,9 @@ pub const Shape = struct {
     /// lines keep to the edge, so a badge or initial drawn over the
     /// start of the text has room beside the first line in any font.
     text_indent: f32 = 0,
+    /// Rect and ellipse only: CSS gradients drawn over the fill
+    /// (`gradient.zig`), owned by the document; "" for none.
+    gradient: []const u8 = "",
     /// Vector only: the stroke's ends and corners are round, as
     /// `stroke-linecap` and `stroke-linejoin` `round` make them in SVG;
     /// else its ends are cut square and its corners pointed.
@@ -183,7 +186,7 @@ pub const Shape = struct {
     }
 
     /// The strings a shape owns. `image` is shared (`Document.images`).
-    pub const strings = [_][]const u8{ "name", "text", "font_family", "path" };
+    pub const strings = [_][]const u8{ "name", "text", "font_family", "path", "gradient" };
 
     fn clone(s: Shape, gpa: Allocator) Allocator.Error!Shape {
         var c = s;

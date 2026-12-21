@@ -196,6 +196,14 @@ const Painter = struct {
             quad(p.layer(), r, transparent, color(s.stroke, s.opacity), bw, radius);
             return;
         }
+        if (s.gradient.len > 0) {
+            if (fill.a > 0) {
+                if (s.fades()) p.fadedFill(s, r, radius) else quad(p.layer(), r, fill, transparent, 0, radius);
+            }
+            p.gradients(s, r);
+            if (bw > 0) quad(p.layer(), r, transparent, color(s.stroke, s.opacity), bw, radius);
+            return;
+        }
         if (fill.a == 0 and bw == 0) return;
         if (fill.a > 0 and s.fades()) {
             p.fadedFill(s, r, radius);
@@ -212,6 +220,14 @@ const Painter = struct {
         p.shadow(s, r, @min(r.w, r.h) / 2);
         if (s.image.len > 0 and p.image(s, r, @min(r.w, r.h) / 2)) {
             p.ellipse(r, transparent, color(s.stroke, s.opacity), bw);
+            return;
+        }
+        if (s.gradient.len > 0) {
+            if (fill.a > 0) {
+                if (s.fades()) p.fadedFill(s, r, 0) else p.ellipse(r, fill, transparent, 0);
+            }
+            p.gradients(s, r);
+            if (bw > 0) p.ellipse(r, transparent, color(s.stroke, s.opacity), bw);
             return;
         }
         if (fill.a == 0 and bw == 0) return;
@@ -251,6 +267,33 @@ const Painter = struct {
         _ = ui.svg(p.c, .{ .key = key, .bytes = svg_text, .width = shown.w, .height = shown.h, .opacity = std.math.clamp(s.opacity, 0, 1) });
     }
 
+    /// The gradients of `s` over the box `r`: an SVG document of the part
+    /// that shows, in design units, as SVG export writes them.
+    fn gradients(p: *Painter, s: *const document.Shape, r: ui.Rect) void {
+        const screen: ui.Rect = .{ .x = r.x + p.origin.x, .y = r.y + p.origin.y, .w = r.w, .h = r.h };
+        const in_view = intersect(screen, p.visible);
+        if (in_view.w <= 0 or in_view.h <= 0) return;
+        const shown = p.snapRect(in_view);
+        // Units per screen point across and down the box.
+        const kx = s.w / @max(r.w, 1e-3);
+        const ky = s.h / @max(r.h, 1e-3);
+        var at_box = s.*;
+        at_box.x = 0;
+        at_box.y = 0;
+        at_box.opacity = 1;
+        var out: std.Io.Writer.Allocating = .init(p.c.alloc());
+        const w = &out.writer;
+        w.print("<svg xmlns=\"http://www.w3.org/2000/svg\" preserveAspectRatio=\"none\" viewBox=\"{d} {d} {d} {d}\">", .{ (shown.x - screen.x) * kx, (shown.y - screen.y) * ky, shown.w * kx, shown.h * ky }) catch return;
+        var defs: usize = 0;
+        svg.writeGradients(p.c.alloc(), w, at_box, &defs) catch return;
+        w.writeAll("</svg>") catch return;
+        const svg_text = out.written();
+        const key = p.c.print("kann-was-gradient-{x}", .{std.hash.Wyhash.hash(0, svg_text)});
+        const holder = p.place(shown.x, shown.y);
+        defer holder.end();
+        _ = ui.svg(p.c, .{ .key = key, .bytes = svg_text, .width = shown.w, .height = shown.h, .opacity = std.math.clamp(s.opacity, 0, 1) });
+    }
+
     /// The shape's shadow under the box `r`, its corners `radius` round.
     fn shadow(p: *Painter, s: *const document.Shape, r: ui.Rect, radius: f32) void {
         const sc = color(s.shadow, s.opacity);
@@ -279,6 +322,7 @@ const Painter = struct {
         if (fill.a > 0) {
             if (s.fades()) p.fadedFill(s, r, if (s.kind == .rect) radius else 0) else quad(p.layer(), r, fill, transparent, 0, radius);
         }
+        if (s.gradient.len > 0) p.gradients(s, r);
         const ia = size.w / @max(size.h, 1);
         const ba = r.w / @max(r.h, 1e-3);
         var b = r;
@@ -824,4 +868,34 @@ test "wrapped text breaks where words no longer fit, strong words in their weigh
     try testing.expectApproxEqAbs(topic.y, message.y, 0.6);
     try testing.expectApproxEqAbs(topic.x + topic.w, message.x, 1);
     try testing.expect(t.findText("**Topic** message") == null);
+}
+
+test "a gradient runs smoothly over its fill, as CSS draws it" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 240;
+    doc.height = 140;
+    doc.background = .hex(0xFFFFFF);
+    // Black to white, left to right, with no fill under it.
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 10, .y = 20, .w = 100, .h = 40, .gradient = "linear-gradient(90deg, #000000, #FFFFFF)" });
+    // Red under a gradient that is clear at its top and blue at its bottom.
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 130, .y = 20, .w = 60, .h = 100, .fill = .hex(0xFF0000), .gradient = "linear-gradient(transparent, #0000FF)" });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 240, .height = 140 });
+    defer t.deinit();
+    t.settle(0.1);
+    const shot = try t.render(gpa);
+    defer shot.deinit(gpa);
+    const sc = t.scale;
+
+    try testing.expect(near(pixel(shot, sc, 35, 40), 0x404040));
+    try testing.expect(near(pixel(shot, sc, 60, 40), 0x808080));
+    try testing.expect(near(pixel(shot, sc, 85, 40), 0xBFBFBF));
+    // Red fading to blue, not through black: half way, half of each.
+    try testing.expect(near(pixel(shot, sc, 160, 21), 0xFF0000));
+    try testing.expect(near(pixel(shot, sc, 160, 70), 0x800080));
+    try testing.expect(near(pixel(shot, sc, 160, 119), 0x0000FF));
 }

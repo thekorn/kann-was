@@ -800,6 +800,7 @@ fn keyDoc(k: Key) []const u8 {
         .stroke => "Outline color, or `none`.",
         .stroke_width => "Outline width.",
         .stroke_dash => "Length of the dashes of a vector's dashed outline; with `stroke-gap`. 0 for a solid line.",
+        .gradient => "CSS gradients a frame or ellipse draws over its fill, the first listed on top: `linear-gradient(…)` and `radial-gradient(…)`, separated by commas.",
         .stroke_round => "Whether a vector's stroke has round ends and corners, as `stroke-linecap` and `stroke-linejoin` `round` make them in SVG; else its ends are square and its corners pointed.",
         .stroke_gap => "Length of the gaps between the dashes of a vector's outline; with `stroke-dash`.",
         .opacity => "Opacity of the whole layer, from 0 to 1.",

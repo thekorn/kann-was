@@ -25,6 +25,7 @@ const std = @import("std");
 const document = @import("document.zig");
 const path = @import("path.zig");
 const text_layout = @import("text_layout.zig");
+const gradient = @import("gradient.zig");
 const Document = document.Document;
 const Shape = document.Shape;
 const Color = document.Color;
@@ -136,8 +137,21 @@ fn writeShape(gpa: Allocator, w: *Writer, s: Shape, defs: *usize) (Writer.Error 
                 try writeShadow(w, s, defs.*);
             }
             const shadow_id: ?usize = if (shadow) defs.* else null;
-            // Fill, picture, then the stroke above them both.
-            if (s.fill != null and s.fades()) {
+            // Fill, gradients, picture, then the stroke above them all.
+            if (s.gradient.len > 0) {
+                var under = s;
+                under.stroke = null;
+                if (s.fill != null and s.fades()) {
+                    defs.* += 1;
+                    try writeFadedFill(w, under, defs.*, shadow_id);
+                } else if (s.fill != null) {
+                    try writeOutline(w, under);
+                    if (shadow_id) |id| try w.print(" filter=\"url(#shadow-{d})\"", .{id});
+                    try writeStyle(w, under);
+                    try w.writeAll("/>\n");
+                }
+                try writeGradients(gpa, w, s, defs);
+            } else if (s.fill != null and s.fades()) {
                 defs.* += 1;
                 try writeFadedFill(w, s, defs.*, shadow_id);
             } else {
@@ -211,6 +225,56 @@ fn writeShape(gpa: Allocator, w: *Writer, s: Shape, defs: *usize) (Writer.Error 
         }
     }
     try w.writeAll("</text>\n");
+}
+
+/// The shape's gradients, bottom first, each its outline filled with a
+/// `gradient-{id}`, the shape's opacity on each.
+pub fn writeGradients(gpa: Allocator, w: *Writer, s: Shape, defs: *usize) (Writer.Error || Allocator.Error)!void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    // Loading checks the gradient; one that fails draws nothing.
+    const layers = gradient.parse(arena.allocator(), s.gradient, s.w, s.h) catch |e| switch (e) {
+        error.InvalidGradient => return,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    for (layers) |g| {
+        defs.* += 1;
+        if (g.radial) {
+            try w.print("<radialGradient id=\"gradient-{d}\" gradientUnits=\"userSpaceOnUse\"", .{defs.*});
+            try writeAttr(w, "cx", s.x + g.cx);
+            try writeAttr(w, "cy", s.y + g.cy);
+            try writeAttr(w, "r", g.rx);
+            if (g.ry != g.rx) {
+                // Squeezed upright about its middle into an ellipse.
+                try w.writeAll(" gradientTransform=\"matrix(1 0 0 ");
+                try writeNum(w, g.ry / g.rx);
+                try w.writeAll(" 0 ");
+                try writeNum(w, (s.y + g.cy) * (1 - g.ry / g.rx));
+                try w.writeAll(")\"");
+            }
+        } else {
+            try w.print("<linearGradient id=\"gradient-{d}\" gradientUnits=\"userSpaceOnUse\"", .{defs.*});
+            try writeAttr(w, "x1", s.x + g.x1);
+            try writeAttr(w, "y1", s.y + g.y1);
+            try writeAttr(w, "x2", s.x + g.x2);
+            try writeAttr(w, "y2", s.y + g.y2);
+        }
+        try w.writeAll(">");
+        for (g.stops) |stop| {
+            try w.writeAll("<stop");
+            try writeAttr(w, "offset", stop.at);
+            try w.print(" stop-color=\"#{x:0>2}{x:0>2}{x:0>2}\"", .{ stop.color.r, stop.color.g, stop.color.b });
+            if (stop.color.a < 255) try writeAttr(w, "stop-opacity", @as(f32, @floatFromInt(stop.color.a)) / 255);
+            try w.writeAll("/>");
+        }
+        try w.writeAll(if (g.radial) "</radialGradient>\n" else "</linearGradient>\n");
+        var outline = s;
+        outline.stroke = null;
+        try writeOutline(w, outline);
+        try w.print(" fill=\"url(#gradient-{d})\"", .{defs.*});
+        try writeOpacity(w, s);
+        try w.writeAll("/>\n");
+    }
 }
 
 /// A line's text, its strong runs in spans of their weight.
@@ -493,6 +557,20 @@ test "text: wrapped lines and strong runs become spans" {
     },
         \\<text xml:space="preserve" x="0" y="0" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="none"><tspan x="0" dy="0">one two</tspan><tspan x="0" dy="12">three</tspan></text>
         \\<text xml:space="preserve" x="0" y="50" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="none"><tspan font-weight="700">Live:</tspan> &lt;now&gt;</text>
+        \\
+    );
+}
+
+test "gradients export as SVG gradients over the fill, the stroke above them" {
+    try expectBody(&.{
+        .{ .id = 0, .kind = .rect, .name = "g", .x = 10, .y = 20, .w = 100, .h = 50, .fill = .hex(0xFF0000), .stroke = .hex(0x000000), .stroke_width = 1, .gradient = "radial-gradient(50% 20% at 50% 100%, #FFFFFF, transparent), linear-gradient(90deg, #000 20%, #00F)" },
+    },
+        \\<rect x="10" y="20" width="100" height="50" fill="#ff0000"/>
+        \\<linearGradient id="gradient-1" gradientUnits="userSpaceOnUse" x1="10" y1="45" x2="110" y2="45"><stop offset="0.2" stop-color="#000000"/><stop offset="1" stop-color="#0000ff"/></linearGradient>
+        \\<rect x="10" y="20" width="100" height="50" fill="url(#gradient-1)"/>
+        \\<radialGradient id="gradient-2" gradientUnits="userSpaceOnUse" cx="60" cy="70" r="50" gradientTransform="matrix(1 0 0 0.2 0 56)"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></radialGradient>
+        \\<rect x="10" y="20" width="100" height="50" fill="url(#gradient-2)"/>
+        \\<rect x="10" y="20" width="100" height="50" fill="none" stroke="#000000" stroke-width="1"/>
         \\
     );
 }
