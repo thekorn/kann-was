@@ -306,8 +306,8 @@ pub const Canvas = struct {
             .marquee => |g| {
                 const box = c.rectToDoc(Rect.fromPoints(g.start, pos));
                 if (!g.additive) doc.clearSelection();
-                for (doc.shapes.items) |s| {
-                    if (grabbable(s) and box.intersects(shapeRect(s))) try doc.addToSelection(s.id);
+                for (doc.shapes.items, 0..) |s, i| {
+                    if (grabbable(s) and box.intersects(shapeRect(s)) and doc.shownIndex(i)) try doc.addToSelection(s.id);
                 }
             },
             .draw => |*g| {
@@ -430,7 +430,7 @@ pub const Canvas = struct {
         while (i > 0) {
             i -= 1;
             const s = doc.shapes.items[i];
-            if (grabbable(s) and hits(s.kind, shapeRect(s), p, slop)) return s.id;
+            if (grabbable(s) and hits(s.kind, shapeRect(s), p, slop) and doc.shownIndex(i)) return s.id;
         }
         return null;
     }
@@ -461,7 +461,8 @@ pub const Canvas = struct {
 
 // Geometry helpers ---------------------------------------------------------
 
-/// Hidden and locked shapes cannot be hit or marquee-selected.
+/// Hidden and locked shapes cannot be hit or marquee-selected, nor can
+/// shapes in a hidden frame (`Document.shownIndex`).
 fn grabbable(s: document.Shape) bool {
     return s.visible and !s.locked;
 }

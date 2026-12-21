@@ -5,7 +5,8 @@
 //! - Colors become `#rrggbb`; alpha below 255 becomes fill-opacity or
 //!   stroke-opacity. A null fill becomes `fill="none"` (SVG defaults to
 //!   black), and a stroke is written only when it has a color and a width.
-//! - Shape opacity below 1 becomes `opacity`. Hidden shapes are skipped.
+//! - Shape opacity below 1 becomes `opacity`. Hidden shapes are skipped,
+//!   and so is everything in a hidden frame.
 //! - Corner radius is clamped to half the shorter side, as SVG does for rx.
 //! - Text hangs from the top of its bounds (dominant-baseline
 //!   text-before-edge), is anchored at the left, center or right of `w`,
@@ -37,6 +38,8 @@ pub const line_height = 1.2;
 pub fn write(gpa: Allocator, w: *Writer, doc: *const Document) (Writer.Error || Allocator.Error)!void {
     const clips = try doc.clips(gpa);
     defer gpa.free(clips);
+    const shown = try doc.shown(gpa);
+    defer gpa.free(shown);
     try w.writeAll("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"");
     try writeNum(w, doc.width);
     try w.writeAll("\" height=\"");
@@ -54,8 +57,8 @@ pub fn write(gpa: Allocator, w: *Writer, doc: *const Document) (Writer.Error || 
     var defs: usize = 0;
     // The clip of the open group, if one is open.
     var open: ?Clip = null;
-    for (doc.shapes.items, clips) |s, clip| {
-        if (!s.visible) continue;
+    for (doc.shapes.items, clips, shown) |s, clip, show| {
+        if (!show) continue;
         if (!std.meta.eql(open, clip)) {
             if (open != null) try w.writeAll("</g>\n");
             open = clip;
@@ -506,7 +509,7 @@ test "non-finite numbers write 0 and out-of-range styles are clamped" {
     );
 }
 
-test "a design file exports nested layers at absolute positions and skips only hidden layers" {
+test "a design file exports nested layers at absolute positions and skips hidden layers and what is in them" {
     const storage = @import("storage.zig");
     // A hidden frame hides only itself: visibility is per layer, as on the canvas.
     var o = try storage.open(testing.allocator,
@@ -525,13 +528,18 @@ test "a design file exports nested layers at absolute positions and skips only h
         \\}
         \\
         \\panel = frame {
-        \\  left: 150, top: 100, width: 200, height: 150, fill: colors.glass, visible: false
+        \\  left: 150, top: 100, width: 200, height: 150, fill: colors.glass
         \\  dot = ellipse {left: 10, top: 10, width: 20, height: 10, fill: colors.ink}
         \\  gone = ellipse {left: 50, top: 10, width: 20, height: 10, fill: colors.ink, visible: false}
         \\  copy = frame : chip {
         \\    left: 20, top: 100, opacity: 0.5
         \\    label {contents: "Say \"hi\"\n\tbye"}
         \\  }
+        \\}
+        \\
+        \\veil = frame {
+        \\  left: 0, top: 0, width: 50, height: 50, fill: colors.ink, visible: false
+        \\  inside = ellipse {width: 20, height: 20, fill: colors.ink}
         \\}
         \\
     , null);
@@ -544,6 +552,7 @@ test "a design file exports nested layers at absolute positions and skips only h
         \\<rect width="100%" height="100%" fill="#f5f1ea" fill-opacity="0.502"/>
         \\<rect x="10" y="20" width="100" height="40" rx="8" fill="#1f1b16"/>
         \\<text xml:space="preserve" x="60" y="30" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="#ffffff">&lt;Tom &amp; Jerry&gt;</text>
+        \\<rect x="150" y="100" width="200" height="150" fill="#ffffff" fill-opacity="0.502"/>
         \\<ellipse cx="170" cy="115" rx="10" ry="5" fill="#1f1b16"/>
         \\<rect x="170" y="200" width="100" height="40" rx="8" fill="#1f1b16" opacity="0.5"/>
         \\<text xml:space="preserve" x="220" y="210" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="#ffffff"><tspan x="220" dy="0">Say &quot;hi&quot;</tspan><tspan x="220" dy="19.2">

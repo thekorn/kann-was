@@ -273,13 +273,13 @@ pub const Document = struct {
         return &d.shapes.items[i];
     }
 
-    /// Topmost visible, unlocked shape under the point.
+    /// Topmost shown, unlocked shape under the point.
     pub fn hitTest(d: *const Document, x: f32, y: f32) ?Id {
         var i = d.shapes.items.len;
         while (i > 0) {
             i -= 1;
             const s = d.shapes.items[i];
-            if (s.visible and !s.locked and s.contains(x, y)) return s.id;
+            if (s.visible and !s.locked and s.contains(x, y) and d.shownIndex(i)) return s.id;
         }
         return null;
     }
@@ -328,6 +328,49 @@ pub const Document = struct {
         return c;
     }
 
+    /// Whether each shape shows, in paint order: it is visible and so is
+    /// every frame it sits in, so hiding a frame hides what is in it. The
+    /// caller owns the slice.
+    pub fn shown(d: *const Document, a: Allocator) Allocator.Error![]bool {
+        const n = d.shapes.items.len;
+        var at: std.AutoHashMapUnmanaged(Id, u32) = .empty;
+        defer at.deinit(a);
+        try at.ensureTotalCapacity(a, @intCast(n));
+        for (d.shapes.items, 0..) |s, i| at.putAssumeCapacity(s.id, @intCast(i));
+        const out = try a.alloc(bool, n);
+        errdefer a.free(out);
+        const done = try a.alloc(bool, n);
+        defer a.free(done);
+        @memset(done, false);
+        for (0..n) |i| _ = d.shownAt(&at, out, done, i);
+        return out;
+    }
+
+    fn shownAt(d: *const Document, at: *const std.AutoHashMapUnmanaged(Id, u32), out: []bool, done: []bool, i: usize) bool {
+        if (done[i]) return out[i];
+        // Set first, so a cycle of parents ends here.
+        done[i] = true;
+        const s = d.shapes.items[i];
+        out[i] = s.visible;
+        if (!s.visible) return false;
+        const pi = at.get(s.parent orelse return true) orelse return true;
+        out[i] = d.shownAt(at, out, done, pi);
+        return out[i];
+    }
+
+    /// Whether the shape at `i` shows (`shown`), for one shape.
+    pub fn shownIndex(d: *const Document, i: usize) bool {
+        var s = d.shapes.items[i];
+        var steps: usize = 0;
+        while (s.visible) : (steps += 1) {
+            const p = s.parent orelse return true;
+            // A cycle of parents ends here.
+            if (steps > d.shapes.items.len) return true;
+            s = d.shapes.items[d.indexOf(p) orelse return true];
+        }
+        return false;
+    }
+
     fn intersect(a: Clip, b: Clip) Clip {
         const x0 = @max(a.x, b.x);
         const y0 = @max(a.y, b.y);
@@ -366,11 +409,13 @@ pub const Document = struct {
         } else try d.selection.append(d.gpa, id);
     }
 
-    /// Selects every visible, unlocked shape, bottom to top.
+    /// Selects every shown, unlocked shape, bottom to top.
     pub fn selectAll(d: *Document) Allocator.Error!void {
         d.selection.clearRetainingCapacity();
-        for (d.shapes.items) |s| {
-            if (s.visible and !s.locked) try d.selection.append(d.gpa, s.id);
+        const shows = try d.shown(d.gpa);
+        defer d.gpa.free(shows);
+        for (d.shapes.items, shows) |s, show| {
+            if (show and !s.locked) try d.selection.append(d.gpa, s.id);
         }
     }
 

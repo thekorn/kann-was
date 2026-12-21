@@ -59,8 +59,10 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     p.artboard(doc, th);
     // Out of memory: nothing is clipped this frame.
     const clips = doc.clips(c.alloc()) catch &.{};
+    // Out of memory: shapes in hidden frames show this frame.
+    const shown = doc.shown(c.alloc()) catch &.{};
     for (doc.shapes.items, 0..) |*s, i| {
-        if (!s.visible) continue;
+        if (!s.visible or (i < shown.len and !shown[i])) continue;
         p.clipTo(if (i < clips.len) clips[i] else null);
         switch (s.kind) {
             .rect => p.rectShape(s),

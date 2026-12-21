@@ -319,7 +319,7 @@ export function createRenderer(canvas) {
 
     const shapes = state.shapes || [];
     for (const s of shapes) {
-      if (s.visible === false) continue;
+      if (s.visible === false || s.shown === false) continue;
       if (s.kind === "text") {
         if (fb.editText == null || fb.editText !== s.id) text(s);
         continue;

@@ -455,7 +455,9 @@ pub const Editor = struct {
         try j.write(.{ .width = d.width, .height = d.height, .background = rgba(d.background) });
         try j.objectField("shapes");
         try j.beginArray();
-        for (d.shapes.items) |s| try j.write(.{
+        const shown = d.shown(e.gpa) catch return error.WriteFailed;
+        defer e.gpa.free(shown);
+        for (d.shapes.items, shown) |s, show| try j.write(.{
             .id = s.id,
             .kind = s.kind,
             .name = s.name,
@@ -473,6 +475,8 @@ pub const Editor = struct {
             .fontSize = s.font_size,
             .textAlign = s.text_align,
             .visible = s.visible,
+            // Visible, in frames that are too.
+            .shown = show,
             .locked = s.locked,
         });
         try j.endArray();
