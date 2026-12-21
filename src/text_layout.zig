@@ -1,8 +1,9 @@
 //! Lays out a text layer's lines, as the canvas, SVG export and the web
 //! editor draw them: a line per `\n`, and with `wrap` more lines where the
 //! next word no longer fits the box, breaking after spaces and after a
-//! hyphen inside a word, as CSS does. The first line has `text_indent` less
-//! room. With `strong_weight` set, `**…**` marks runs drawn at that weight,
+//! hyphen inside a word, as CSS does, and at a soft hyphen (U+00AD, HTML's
+//! `&shy;`), drawn as `-` only where a line breaks at it. The first line has
+//! `text_indent` less room. With `strong_weight` set, `**…**` marks runs drawn at that weight,
 //! the markers left out, so a sentence can hold a bold word.
 //!
 //! Widths come from the caller's `Measure`, in whatever units it measures
@@ -28,6 +29,9 @@ pub const Measure = struct {
 
 /// The runs of `s.text`: its markup taken out when `strong_weight` is set.
 const Run = struct { text: []const u8, strong: bool };
+
+/// A soft hyphen: where a word may break, with a hyphen drawn if it does.
+const shy = "\u{AD}";
 
 /// The lines of text shape `s` in a box `width` wide, the first indented
 /// by `indent`, allocated with `a`.
@@ -55,7 +59,7 @@ pub fn layout(a: Allocator, s: Shape, width: f32, indent: f32, m: Measure) Alloc
                 const spaces = rest.len - std.mem.trimStart(u8, rest, " ").len;
                 if (spaces > 0) {
                     try b.parts.append(a, .{ .text = rest[0..spaces], .strong = run.strong });
-                    b.width += m.of(rest[0..spaces], run.strong);
+                    b.width += try b.measure(rest[0..spaces], run.strong, false);
                     rest = rest[spaces..];
                     continue;
                 }
@@ -65,10 +69,12 @@ pub fn layout(a: Allocator, s: Shape, width: f32, indent: f32, m: Measure) Alloc
                 if (s.wrap and b.parts.items.len > 0) {
                     const room = width - if (lines.items.len == 0) indent else 0;
                     const content = std.mem.trimEnd(u8, atom, " \r");
-                    if (b.width + m.of(content, run.strong) > room + 0.01) try b.endLine(true);
+                    // Broken at a soft hyphen, the line ends in a hyphen.
+                    const hyphen = std.mem.endsWith(u8, content, shy);
+                    if (b.width + try b.measure(content, run.strong, hyphen) > room + 0.01) try b.endLine(true);
                 }
                 try b.parts.append(a, .{ .text = atom, .strong = run.strong });
-                b.width += m.of(atom, run.strong);
+                b.width += try b.measure(atom, run.strong, false);
             }
         }
     }
@@ -83,6 +89,13 @@ const Builder = struct {
     parts: std.ArrayList(Run) = .empty,
     /// Of the parts so far, trailing spaces included.
     width: f32 = 0,
+
+    /// The width of `text` as drawn: without its soft hyphens, and with a
+    /// hyphen after it when `hyphen`.
+    fn measure(b: *Builder, text: []const u8, strong: bool, hyphen: bool) Allocator.Error!f32 {
+        if (!hyphen and std.mem.find(u8, text, shy) == null) return b.m.of(text, strong);
+        return b.m.of(try drawn(b.a, text, hyphen), strong);
+    }
 
     /// Ends the line with the parts so far, joined into segments of one
     /// weight; `soft` when it breaks to wrap, which drops its last spaces.
@@ -106,6 +119,10 @@ const Builder = struct {
             last.text = std.mem.trimEnd(u8, last.text, if (soft) " \r" else "\r");
             if (last.text.len == 0) segments.items.len -= 1;
         }
+        for (segments.items, 0..) |*sg, i| {
+            const hyphen = soft and i + 1 == segments.items.len and std.mem.endsWith(u8, sg.text, shy);
+            if (hyphen or std.mem.find(u8, sg.text, shy) != null) sg.text = try drawn(b.a, sg.text, hyphen);
+        }
         var x: f32 = 0;
         for (segments.items) |*sg| {
             sg.x = x;
@@ -116,12 +133,22 @@ const Builder = struct {
     }
 };
 
+/// `text` without its soft hyphens, ending in a hyphen when `hyphen`.
+fn drawn(a: Allocator, text: []const u8, hyphen: bool) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitSequence(u8, text, shy);
+    while (it.next()) |part| try out.appendSlice(a, part);
+    if (hyphen) try out.append(a, '-');
+    return out.toOwnedSlice(a);
+}
+
 /// Bytes of `t`, which starts with a word, up to the next place a line
 /// may break: the word with the spaces after it, or the word up to a
-/// hyphen followed by a letter.
+/// hyphen followed by a letter or a soft hyphen.
 fn atomLength(t: []const u8) usize {
     var i: usize = 0;
     while (i < t.len and t[i] != ' ') : (i += 1) {
+        if (std.mem.startsWith(u8, t[i..], shy) and i + shy.len < t.len and t[i + shy.len] != ' ') return i + shy.len;
         if (t[i] == '-' and i > 0 and i + 1 < t.len and std.ascii.isAlphabetic(t[i + 1])) return i + 1;
     }
     while (i < t.len and t[i] == ' ') i += 1;
@@ -183,6 +210,22 @@ test "wrapped lines break after spaces and hyphens, the first one indented" {
     const kept = try layout(a, nowrap, 3, 0, m);
     try testing.expectEqualStrings("ab cd ||ef", try texts(kept, &out, a));
     try testing.expectEqual(@as(f32, 6), kept[0].w);
+}
+
+test "a soft hyphen breaks a word with a hyphen, and is drawn as nothing elsewhere" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m: Measure = .{ .ctx = undefined, .width = fixed };
+    var out: std.ArrayList(u8) = .empty;
+    // "every-" is 6 wide with its hyphen, all that fits.
+    const s: Shape = .{ .id = 0, .kind = .text, .name = "", .x = 0, .y = 0, .w = 6, .h = 0, .text = "every" ++ shy ++ "body", .wrap = true };
+    const lines = try layout(a, s, 6, 0, m);
+    try testing.expectEqualStrings("every-|body", try texts(lines, &out, a));
+    try testing.expectEqual(@as(f32, 6), lines[0].w);
+    // Room for it all: no hyphen at all.
+    out.clearRetainingCapacity();
+    try testing.expectEqualStrings("everybody", try texts(try layout(a, s, 9, 0, m), &out, a));
 }
 
 test "strong runs keep their weight across lines and leave their markers out" {

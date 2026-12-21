@@ -547,19 +547,23 @@ function layoutText(measure, s, p, fontFamily, lineHeight) {
 }
 
 // Lines of `text` `maxWidth` wide, as text_layout.zig breaks them: at each
-// "\n", and before a word that no longer fits, after spaces or after a
-// hyphen inside a word. A wrapped line's last spaces are dropped.
+// "\n", and before a word that no longer fits, after spaces, after a hyphen
+// inside a word, or at a soft hyphen, drawn as "-" where a line breaks at it.
+// A wrapped line's last spaces are dropped.
 function wrapLines(text, maxWidth, width) {
   const lines = [];
+  const shown = (t) => t.replaceAll("\u00ad", "");
   for (const para of text.split("\n")) {
     let line = "";
-    for (const atom of para.match(/ +|[^ -]*-(?=[A-Za-z])| *[^ ]+ */g) || []) {
-      if (line && /\S/.test(line) && width(line + atom.trimEnd()) > maxWidth + 0.01) {
-        lines.push(line.trimEnd());
+    for (const atom of para.match(/ +|[^ \u00ad-]*(?:-(?=[A-Za-z])|\u00ad(?=[^ ]))| *[^ ]+ */g) || []) {
+      const content = atom.trimEnd();
+      const drawn = content.endsWith("\u00ad") ? shown(content) + "-" : shown(content);
+      if (line && /\S/.test(line) && width(shown(line) + drawn) > maxWidth + 0.01) {
+        lines.push(line.trimEnd().endsWith("\u00ad") ? shown(line.trimEnd()) + "-" : shown(line.trimEnd()));
         line = atom.trimStart();
       } else line += atom;
     }
-    lines.push(line);
+    lines.push(shown(line));
   }
   return lines;
 }
