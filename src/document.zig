@@ -130,7 +130,8 @@ pub const Shape = struct {
     /// Rect and ellipse: the fill fades in from transparent at each edge
     /// over this fraction of the shape, 0 to 1; 0 is no fade. Edges of one
     /// axis that overlap meet at a peak below full opacity, and the two
-    /// axes multiply. The stroke and picture don't fade.
+    /// axes multiply. The stroke and picture don't fade; a backdrop blur
+    /// fades with the fill, as a CSS mask-image fades a backdrop-filter.
     fade_top: f32 = 0,
     fade_bottom: f32 = 0,
     fade_left: f32 = 0,

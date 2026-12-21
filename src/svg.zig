@@ -18,7 +18,8 @@
 //! - Frames that clip wrap their descendants in a group with a
 //!   `clipPath`, shadows are `feDropShadow` filters.
 //! - A frame's backdrop blur draws what lies under it again, blurred by an
-//!   `feGaussianBlur` and cut to the frame, before the frame.
+//!   `feGaussianBlur` and cut to the frame, before the frame; where the
+//!   frame fades, a mask fades the blur too.
 //! - A fill that fades is a `linearGradient` of its color, masked by a
 //!   second one when it fades both across and down; its stroke is a
 //!   separate element above it, so it doesn't fade.
@@ -94,9 +95,19 @@ fn writeScene(gpa: Allocator, w: *Writer, doc: *const Document, clips: []const ?
             try writeAttr(w, "height", s.h + 6 * s.backdrop_blur);
             try w.writeAll("><feGaussianBlur");
             try writeAttr(w, "stdDeviation", s.backdrop_blur);
-            try w.print(" edgeMode=\"duplicate\"/></filter>\n<g clip-path=\"url(#backdrop-{d}-clip)\"><g filter=\"url(#backdrop-{d})\">\n", .{ id, id });
+            try w.writeAll(" edgeMode=\"duplicate\"/></filter>\n");
+            // A frame that fades fades its blur too, as a CSS mask-image does.
+            const vertical = s.fade_top > 0 or s.fade_bottom > 0;
+            const across = s.fade_left > 0 or s.fade_right > 0;
+            if (vertical) try writeFadeMask(w, s, id, true, "-blur");
+            if (across) try writeFadeMask(w, s, id, false, "-blur-x");
+            try w.print("<g clip-path=\"url(#backdrop-{d}-clip)\"", .{id});
+            if (vertical) try w.print(" mask=\"url(#fade-{d}-blur-mask)\"", .{id});
+            try w.writeAll(">");
+            if (across) try w.print("<g mask=\"url(#fade-{d}-blur-x-mask)\">", .{id});
+            try w.print("<g filter=\"url(#backdrop-{d})\">\n", .{id});
             try writeScene(gpa, w, doc, clips, shown, i, defs);
-            try w.writeAll("</g></g>\n");
+            try w.writeAll(if (across) "</g></g></g>\n" else "</g></g>\n");
         }
         try writeShape(gpa, w, s, defs);
     }
@@ -399,6 +410,15 @@ pub fn writeFadedFill(w: *Writer, s: Shape, id: usize, shadow: ?usize) Writer.Er
     try w.writeAll("/>\n");
 }
 
+/// The mask `fade-{id}{suffix}-mask`: white where `s` is solid, fading out
+/// at its edges as its fill does, across its height or its width.
+fn writeFadeMask(w: *Writer, s: Shape, id: usize, vertical: bool, comptime suffix: []const u8) Writer.Error!void {
+    try writeFadeGradient(w, s, .hex(0xFFFFFF), vertical, id, suffix);
+    try w.print("<mask id=\"fade-{d}" ++ suffix ++ "-mask\">", .{id});
+    try writeRect(w, s.x, s.y, s.w, s.h, 0);
+    try w.print(" fill=\"url(#fade-{d}" ++ suffix ++ ")\"/></mask>\n", .{id});
+}
+
 fn writeFadeGradient(w: *Writer, s: Shape, c: Color, vertical: bool, id: usize, comptime suffix: []const u8) Writer.Error!void {
     try w.print("<linearGradient id=\"fade-{d}" ++ suffix ++ "\" gradientUnits=\"userSpaceOnUse\"", .{id});
     try writeAttr(w, "x1", s.x);
@@ -612,6 +632,24 @@ test "a backdrop blur draws what lies under the frame again, blurred and cut to 
         \\<ellipse cx="5" cy="5" rx="5" ry="5" fill="#000000"/>
         \\</g></g>
         \\<rect x="5" y="0" width="10" height="10" rx="2" fill="#ffffff" fill-opacity="0.502"/>
+        \\
+    );
+}
+
+test "a backdrop blur fades where its frame fades, through a mask" {
+    try expectBody(&.{
+        .{ .id = 0, .kind = .ellipse, .name = "e", .x = 0, .y = 0, .w = 10, .h = 10, .fill = .hex(0x000000) },
+        .{ .id = 0, .kind = .rect, .name = "fade", .x = 0, .y = 0, .w = 10, .h = 10, .backdrop_blur = 1, .fade_top = 0.5 },
+    },
+        \\<ellipse cx="5" cy="5" rx="5" ry="5" fill="#000000"/>
+        \\<clipPath id="backdrop-1-clip"><rect x="0" y="0" width="10" height="10"/></clipPath>
+        \\<filter id="backdrop-1" filterUnits="userSpaceOnUse" x="-3" y="-3" width="16" height="16"><feGaussianBlur stdDeviation="1" edgeMode="duplicate"/></filter>
+        \\<linearGradient id="fade-1-blur" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="10"><stop offset="0" stop-color="#ffffff" stop-opacity="0"/><stop offset="0.5" stop-color="#ffffff"/><stop offset="1" stop-color="#ffffff"/></linearGradient>
+        \\<mask id="fade-1-blur-mask"><rect x="0" y="0" width="10" height="10" fill="url(#fade-1-blur)"/></mask>
+        \\<g clip-path="url(#backdrop-1-clip)" mask="url(#fade-1-blur-mask)"><g filter="url(#backdrop-1)">
+        \\<ellipse cx="5" cy="5" rx="5" ry="5" fill="#000000"/>
+        \\</g></g>
+        \\<rect x="0" y="0" width="10" height="10" fill="none"/>
         \\
     );
 }

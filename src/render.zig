@@ -191,13 +191,7 @@ const Painter = struct {
         const bw = p.strokeWidth(s, r);
         const radius = @min(s.corner_radius * p.view.zoom, @min(r.w, r.h) / 2);
         p.shadow(s, r, radius);
-        if (s.backdrop_blur > 0) {
-            // A pane that blurs what was painted under it, as CSS's
-            // backdrop-filter, below the frame's own fill.
-            const pane = p.place(r.x + p.origin.x, r.y + p.origin.y).w(r.w).h(r.h).rounded(radius)
-                .glass(.{ .style = .frost, .blur = s.backdrop_blur * p.view.zoom });
-            pane.end();
-        }
+        if (s.backdrop_blur > 0) p.backdropBlur(s, r, radius);
         if (s.image.len > 0 and p.image(s, r, radius)) {
             // The stroke goes above the picture, in a layer of its own.
             quad(p.layer(), r, transparent, color(s.stroke, s.opacity), bw, radius);
@@ -218,6 +212,37 @@ const Painter = struct {
             return;
         }
         quad(p.layer(), r, fill, color(s.stroke, s.opacity), bw, radius);
+    }
+
+    /// Panes that blur what was painted under the frame, as CSS's
+    /// backdrop-filter, below its own fill. Where the frame fades, the
+    /// blur fades with it, as a CSS mask-image fades it: in bands, each
+    /// blurred by the fade's opacity at its middle.
+    fn backdropBlur(p: *Painter, s: *const document.Shape, r: ui.Rect, radius: f32) void {
+        const blur = s.backdrop_blur * p.view.zoom;
+        const vertical = s.fade_top > 0 or s.fade_bottom > 0;
+        const across = s.fade_left > 0 or s.fade_right > 0;
+        if (!vertical and !across) {
+            const pane = p.place(r.x + p.origin.x, r.y + p.origin.y).w(r.w).h(r.h).rounded(radius)
+                .glass(.{ .style = .frost, .blur = blur });
+            pane.end();
+            return;
+        }
+        const stops = if (vertical) document.Shape.fadeStops(s.fade_top, s.fade_bottom) else document.Shape.fadeStops(s.fade_left, s.fade_right);
+        const bands = 24;
+        const step = (if (vertical) r.h else r.w) / bands;
+        for (0..bands) |i| {
+            const at = (@as(f32, @floatFromInt(i)) + 0.5) / bands;
+            const o = fadeAt(stops, at);
+            if (o <= 0.01) continue;
+            const d = step * @as(f32, @floatFromInt(i));
+            const band = if (vertical)
+                p.place(r.x + p.origin.x, r.y + d + p.origin.y).w(r.w).h(step)
+            else
+                p.place(r.x + d + p.origin.x, r.y + p.origin.y).w(step).h(r.h);
+            const pane = band.glass(.{ .style = .frost, .blur = blur * o });
+            pane.end();
+        }
     }
 
     fn ellipseShape(p: *Painter, s: *const document.Shape) void {
@@ -616,6 +641,15 @@ fn writeVectorSvg(w: *std.Io.Writer, s: *const document.Shape, xf: path.Affine, 
     try w.writeAll("/></svg>");
 }
 
+/// The opacity of fade `stops` at `at`, 0 to 1 across the shape.
+fn fadeAt(stops: [4]document.FadeStop, at: f32) f32 {
+    for (stops[1..], 0..) |b, i| {
+        const a = stops[i];
+        if (at <= b.at) return if (b.at > a.at) a.opacity + (b.opacity - a.opacity) * (at - a.at) / (b.at - a.at) else b.opacity;
+    }
+    return stops[3].opacity;
+}
+
 fn cssWeight(w: f32) u16 {
     return @intFromFloat(std.math.clamp(@round(w), 1, 1000));
 }
@@ -932,7 +966,7 @@ test "a gradient runs smoothly over its fill, as CSS draws it" {
     try testing.expect(near(pixel(shot, sc, 160, 119), 0x0000FF));
 }
 
-test "a frame's backdrop blur blurs what lies under it, and only there" {
+test "a frame's backdrop blur blurs what lies under it, and only there, fading as its fill does" {
     const gpa = testing.allocator;
     var doc = document.Document.init(gpa);
     defer doc.deinit();
@@ -942,6 +976,10 @@ test "a frame's backdrop blur blurs what lies under it, and only there" {
     // A black bar ending at x 60, half under a clear frame that blurs.
     _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 10, .y = 20, .w = 50, .h = 100, .fill = .hex(0x000000) });
     _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 40, .y = 40, .w = 60, .h = 60, .backdrop_blur = 6 });
+    // Another bar, ending at x 170, under a frame whose blur fades in
+    // from its top: none there, all of it at its bottom.
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 120, .y = 10, .w = 50, .h = 120, .fill = .hex(0x000000) });
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 150, .y = 20, .w = 60, .h = 100, .backdrop_blur = 6, .fade_top = 1 });
 
     var s: Scene = .{ .doc = &doc, .cam = .{} };
     var t: ui.Tester = undefined;
@@ -964,4 +1002,9 @@ test "a frame's backdrop blur blurs what lies under it, and only there" {
     // Far from the edge, inside, the colors stay.
     try testing.expect(near(pixel(shot, sc, 44, 70), 0x000000));
     try testing.expect(near(pixel(shot, sc, 96, 70), 0xFFFFFF));
+    // The faded blur: sharp at the frame's top, soft at its bottom.
+    try testing.expect(near(pixel(shot, sc, 168, 22), 0x000000));
+    try testing.expect(near(pixel(shot, sc, 172, 22), 0xFFFFFF));
+    const low = pixel(shot, sc, 172, 116);
+    try testing.expect(low[0] > 40 and low[0] < 220);
 }
