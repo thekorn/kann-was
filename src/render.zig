@@ -385,6 +385,7 @@ const Painter = struct {
             .line_height = size * s.line_height,
             .family = if (s.font_family.len > 0) s.font_family else null,
             .css_weight = @intFromFloat(std.math.clamp(@round(s.font_weight), 1, 1000)),
+            .italic = s.italic,
             .tracking = s.letter_spacing * p.view.zoom,
             // As CSS does once letters are spaced.
             .ligatures = s.letter_spacing == 0,

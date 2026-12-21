@@ -177,6 +177,7 @@ fn writeShape(w: *Writer, s: Shape, defs: *usize) Writer.Error!void {
             }
             try w.print("{s}\"", .{font_family});
             if (s.font_weight != 400) try writeAttr(w, "font-weight", s.font_weight);
+            if (s.italic) try w.writeAll(" font-style=\"italic\"");
             if (s.letter_spacing != 0) try writeAttr(w, "letter-spacing", s.letter_spacing);
             try w.print(" text-anchor=\"{s}\" dominant-baseline=\"text-before-edge\"", .{anchor});
         },
@@ -578,7 +579,7 @@ test "clipping frames, vectors, shadows, pictures, fonts and indents export as S
         \\    fill: #112233, shadow: #00000040, shadow-y: 2, shadow-blur: 8
         \\  }
         \\  photo = ellipse {width: 20, height: 20, image: images.dot, image-fit: .contain, stroke: #FFFFFF, stroke-width: 1}
-        \\  title = text {left: 30, width: 60, height: 20, contents: "Hi", font-family: "Roboto", font-weight: 600, letter-spacing: -0.5, text-indent: 4, fill: #000000}
+        \\  title = text {left: 30, width: 60, height: 20, contents: "Hi", font-family: "Roboto", font-weight: 600, italic: true, letter-spacing: -0.5, text-indent: 4, fill: #000000}
         \\}
         \\
         \\tear = vector {left: 0, top: 100, width: 300, height: 1, path: "M0 0.5L1 0.5", stroke: #B3B3B3, stroke-width: 1, stroke-dash: 6, stroke-gap: 5}
@@ -599,7 +600,7 @@ test "clipping frames, vectors, shadows, pictures, fonts and indents export as S
         \\<clipPath id="image-3"><ellipse cx="20" cy="30" rx="10" ry="10"/></clipPath>
         \\<image x="10" y="20" width="20" height="20" preserveAspectRatio="xMidYMid meet" clip-path="url(#image-3)" href="data:image/png;base64,iVBORw0KGgo="/>
         \\<ellipse cx="20" cy="30" rx="10" ry="10" fill="none" stroke="#ffffff" stroke-width="1"/>
-        \\<text xml:space="preserve" x="44" y="20" font-size="16" font-family="Roboto, Inter, Helvetica, Arial, sans-serif" font-weight="600" letter-spacing="-0.5" text-anchor="start" dominant-baseline="text-before-edge" fill="#000000">Hi</text>
+        \\<text xml:space="preserve" x="44" y="20" font-size="16" font-family="Roboto, Inter, Helvetica, Arial, sans-serif" font-weight="600" font-style="italic" letter-spacing="-0.5" text-anchor="start" dominant-baseline="text-before-edge" fill="#000000">Hi</text>
         \\</g>
         \\<path d="M0 100.5L300 100.5" stroke-dasharray="6 5" fill="none" stroke="#b3b3b3" stroke-width="1"/>
         \\<text xml:space="preserve" x="46" y="120" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="none"><tspan x="46" dy="0">a</tspan><tspan x="40" dy="19.2">b</tspan></text>

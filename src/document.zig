@@ -77,6 +77,9 @@ pub const Shape = struct {
     /// as CSS's unitless `line-height`; each line's extra room goes half
     /// above, half below its glyphs.
     line_height: f32 = 1.2,
+    /// Text only: drawn in the family's italic face, as CSS's
+    /// `font-style: italic`.
+    italic: bool = false,
     /// Text only: how far the first line starts in from the box's left
     /// edge, as CSS's `text-indent`; negative hangs it out. The other
     /// lines keep to the edge, so a badge or initial drawn over the
