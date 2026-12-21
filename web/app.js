@@ -540,7 +540,7 @@ function updateTextEdit() {
   if (!shape) return;
   const { zoom, panX, panY } = state.view;
   const size = Math.min(Math.max(shape.fontSize * zoom, 8), 160);
-  const lineHeight = state.textStyle?.lineHeight ?? 1.2;
+  const lineHeight = shape.lineHeight ?? state.textStyle?.lineHeight ?? 1.2;
   textEdit.style.left = `${shape.x * zoom + panX - 4}px`;
   textEdit.style.top = `${shape.y * zoom + panY - 4}px`;
   textEdit.style.width = `${Math.max(shape.w * zoom, 60) + 11}px`;

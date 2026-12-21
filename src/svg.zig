@@ -10,8 +10,8 @@
 //! - Corner radius is clamped to half the shorter side, as SVG does for rx.
 //! - Text hangs from the top of its bounds (dominant-baseline
 //!   text-before-edge), is anchored at the left, center or right of `w`,
-//!   keeps repeated spaces, and starts a new line at 1.2 × font size for
-//!   every '\n'. Its font family comes first in `font-family`, ahead of
+//!   keeps repeated spaces, and starts a new line at its line height ×
+//!   font size for every '\n'. Its font family comes first in `font-family`, ahead of
 //!   the editor's fallbacks.
 //! - Vectors become `path`s at absolute coordinates, images `image`s
 //!   embedding their `data:` URL, cut to rounded corners by a `clipPath`.
@@ -32,7 +32,6 @@ const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
 
 pub const font_family = "Inter, Helvetica, Arial, sans-serif";
-pub const line_height = 1.2;
 
 /// Writes `doc` as a standalone SVG document.
 pub fn write(gpa: Allocator, w: *Writer, doc: *const Document) (Writer.Error || Allocator.Error)!void {
@@ -167,7 +166,9 @@ fn writeShape(w: *Writer, s: Shape, defs: *usize) Writer.Error!void {
             };
             try w.writeAll("<text xml:space=\"preserve\"");
             try writeAttr(w, "x", anchor_x + s.firstLineShift());
-            try writeAttr(w, "y", s.y);
+            // The glyphs sit where they do at 1.2, moved by half of the
+            // extra room a larger line height adds, as CSS centers them.
+            try writeAttr(w, "y", s.y + (s.line_height - 1.2) * s.font_size / 2);
             try writeAttr(w, "font-size", s.font_size);
             try w.writeAll(" font-family=\"");
             if (s.font_family.len > 0) {
@@ -195,7 +196,7 @@ fn writeShape(w: *Writer, s: Shape, defs: *usize) Writer.Error!void {
         while (lines.next()) |line| {
             try w.writeAll("<tspan");
             try writeAttr(w, "x", if (first) anchor_x + s.firstLineShift() else anchor_x);
-            try writeAttr(w, "dy", if (first) 0 else s.font_size * line_height);
+            try writeAttr(w, "dy", if (first) 0 else s.font_size * s.line_height);
             try w.writeAll(">");
             try writeEscaped(w, std.mem.trimEnd(u8, line, "\r"));
             try w.writeAll("</tspan>");
@@ -453,11 +454,13 @@ test "text: color, size, alignment anchors within the box" {
     );
 }
 
-test "text: newlines become lines 1.2 em apart at the same anchor" {
+test "text: newlines become lines a line height apart at the same anchor" {
     try expectBody(&.{
         .{ .id = 0, .kind = .text, .name = "t", .x = 0, .y = 0, .w = 50, .h = 60, .text = "a\r\n\nb  c", .font_size = 10, .text_align = .center },
+        .{ .id = 0, .kind = .text, .name = "u", .x = 0, .y = 100, .w = 50, .h = 60, .text = "a\nb", .font_size = 10, .line_height = 1.4 },
     },
         \\<text xml:space="preserve" x="25" y="0" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="none"><tspan x="25" dy="0">a</tspan><tspan x="25" dy="12"></tspan><tspan x="25" dy="12">b  c</tspan></text>
+        \\<text xml:space="preserve" x="0" y="101" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="none"><tspan x="0" dy="0">a</tspan><tspan x="0" dy="14">b</tspan></text>
         \\
     );
 }

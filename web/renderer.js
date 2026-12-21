@@ -518,7 +518,7 @@ function layoutText(measure, s, p, fontFamily, lineHeight) {
   const size = (s.fontSize ?? 16) * p.zoom;
   if (size < minTextSize || !s.text) return null;
   const r = p.toScreen(s);
-  const lh = size * lineHeight;
+  const lh = size * (s.lineHeight ?? lineHeight);
   const align = s.textAlign ?? s.align ?? "left";
   const anchor = align === "center" ? r.x + r.w / 2 : align === "right" ? r.x + r.w : r.x;
   const metrics = fontMetrics(measure, fontFamily);

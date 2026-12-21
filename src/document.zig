@@ -73,6 +73,10 @@ pub const Shape = struct {
     font_weight: f32 = 400,
     /// Text only: space added after each character.
     letter_spacing: f32 = 0,
+    /// Text only: how far apart lines are, as a multiple of `font_size`,
+    /// as CSS's unitless `line-height`; each line's extra room goes half
+    /// above, half below its glyphs.
+    line_height: f32 = 1.2,
     /// Text only: how far the first line starts in from the box's left
     /// edge, as CSS's `text-indent`; negative hangs it out. The other
     /// lines keep to the edge, so a badge or initial drawn over the

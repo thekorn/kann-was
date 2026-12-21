@@ -42,9 +42,6 @@ const label_size = 11;
 /// an unreadable smudge.
 const min_text_size = 1;
 
-/// Space between text lines as a multiple of font size, as in SVG export.
-const line_height = 1.2;
-
 /// Paints `doc` as `view` shows it, with the hover, selection, handles and
 /// marquee from `fb`. Fills its parent; wrap it in whatever takes the
 /// pointer. The text shape in `fb.edit_text` is left out, for the editor's
@@ -385,7 +382,7 @@ const Painter = struct {
         const style: ui.TextStyle = .{
             .size = size,
             .color = if (s.fill) |f| color(f, s.opacity) else th.text.alpha(th.text.a * s.opacity),
-            .line_height = size * line_height,
+            .line_height = size * s.line_height,
             .family = if (s.font_family.len > 0) s.font_family else null,
             .css_weight = @intFromFloat(std.math.clamp(@round(s.font_weight), 1, 1000)),
             .tracking = s.letter_spacing * p.view.zoom,
@@ -696,6 +693,8 @@ test "text keeps to one line per newline, anchored in its box, as SVG export lay
     _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 20, .y = 10, .w = 20, .h = 24, .text = "Design anything.", .font_size = 20, .text_align = .center });
     // Right aligned at x 200, the second line 1.2 × 10 below the first.
     _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 100, .y = 60, .w = 100, .h = 30, .text = "first\r\nsecond", .font_size = 10, .text_align = .right });
+    // Lines 1.5 × 10 apart, as CSS's `line-height: 1.5`.
+    _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 10, .y = 60, .w = 80, .h = 30, .text = "upper\nlower", .font_size = 10, .line_height = 1.5 });
 
     var s: Scene = .{ .doc = &doc, .cam = .{} };
     var t: ui.Tester = undefined;
@@ -713,6 +712,7 @@ test "text keeps to one line per newline, anchored in its box, as SVG export lay
     try testing.expectApproxEqAbs(@as(f32, 200), first.x + first.w, 1);
     try testing.expectApproxEqAbs(@as(f32, 200), second.x + second.w, 1);
     try testing.expectApproxEqAbs(@as(f32, 12), second.y - first.y, 0.6);
+    try testing.expectApproxEqAbs(@as(f32, 15), t.findText("lower").?.y - t.findText("upper").?.y, 0.6);
 }
 
 test "a fill fades smoothly, row by row, along the edges it fades from, under a solid stroke" {
