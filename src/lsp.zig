@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
     var out_buf: [64 * 1024]u8 = undefined;
     var in = Io.File.stdin().readerStreaming(init.io, &in_buf);
     var out = Io.File.stdout().writerStreaming(init.io, &out_buf);
-    var server: Server = .{ .gpa = init.gpa };
+    var server: Server = .{ .gpa = init.gpa, .io = init.io };
     defer server.deinit();
     const code = try server.serve(&in.interface, &out.interface);
     std.process.exit(code);
@@ -159,6 +159,11 @@ pub const Analysis = struct {
     items: std.ArrayList(*Node) = .empty,
     props: std.ArrayList(*Prop) = .empty,
     occurrences: std.ArrayList(Occurrence) = .empty,
+    /// The aliases of `import "…" as Alias`.
+    aliases: std.ArrayList([]const u8) = .empty,
+    /// Whether an `import "…"` without an alias brings in names this
+    /// analysis cannot see.
+    open_import: bool = false,
 
     /// Analyzes `text`, allocating everything in `a`, which should be an
     /// arena. It never fails on bad input.
@@ -242,6 +247,26 @@ pub const Analysis = struct {
     }
 
     // ---- lookups
+
+    /// Whether `name`, a component or token group not declared here, may
+    /// come from an imported file, which this analysis does not read:
+    /// `Alias.name`, or any name once an import brings names in unqualified.
+    fn imported(an: *const Analysis, name: []const u8) bool {
+        if (std.mem.findScalar(u8, name, '.')) |dot| {
+            for (an.aliases.items) |al| if (std.mem.eql(u8, al, name[0..dot])) return true;
+            return false;
+        }
+        return an.open_import;
+    }
+
+    /// Whether override `o` sits in an instance of an imported component.
+    fn inImported(an: *const Analysis, o: *Node) bool {
+        var cur: ?*Node = o.parent;
+        while (cur) |n| : (cur = n.parent) {
+            if (n.base) |b| if (an.top(an.slice(b), .layer) == null and an.imported(an.slice(b))) return true;
+        }
+        return false;
+    }
 
     fn top(an: *const Analysis, name: []const u8, what: What) ?*Node {
         for (an.items.items) |n| if (n.what == what and std.mem.eql(u8, an.slice(n.name), name)) return n;
@@ -371,13 +396,13 @@ pub const Analysis = struct {
                     const name = an.slice(b);
                     if (an.top(name, .layer)) |base|
                         try an.add(b, .{ .layer = base }, false)
-                    else
+                    else if (!an.imported(name))
                         try an.add(b, .{ .unknown = try an.a.print("No component named `{s}`", .{name}) }, false);
                 }
             },
             .override => if (an.overridden(n, 0)) |l|
                 try an.add(n.name, .{ .layer = l }, false)
-            else
+            else if (!an.inImported(n))
                 try an.add(n.name, .{ .unknown = try an.a.print("No child layer named `{s}` to override here", .{an.slice(n.name)}) }, false),
         }
         for (n.props.items) |p| {
@@ -406,6 +431,8 @@ pub const Analysis = struct {
                 const group_span: Span = .{ .start = v.span.start, .end = v.span.start + @as(u32, @intCast(dot)) };
                 const name_span: Span = .{ .start = group_span.end + 1, .end = v.span.end };
                 if (dot + 1 == s.len) return an.add(v.span, .{ .unknown = try an.a.print("Name a token of `{s}` after the dot", .{s[0..dot]}) }, false);
+                // `Alias.group.token`, or a group an import brings in.
+                if (an.imported(s) or (an.top(s[0..dot], .group) == null and an.imported(s[0..dot]))) return;
                 const g = an.top(s[0..dot], .group) orelse
                     return an.add(v.span, .{ .unknown = try an.a.print("No token group named `{s}`", .{s[0..dot]}) }, false);
                 try an.add(group_span, .{ .group = g }, false);
@@ -544,6 +571,16 @@ const Parser = struct {
         while (p.peek(0)) |t| {
             if (t.tag != .ident) {
                 p.i += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, p.text(t), "import") and p.isTag(1, .string)) {
+                try p.an.add(t.span, .{ .keyword = "import" }, false);
+                p.i += 2;
+                if (p.isTag(0, .ident) and std.mem.eql(u8, p.text(p.peek(0).?), "as") and p.isTag(1, .ident)) {
+                    try p.an.add(p.peek(0).?.span, .{ .keyword = "as" }, false);
+                    try p.an.aliases.append(p.an.a, p.text(p.peek(1).?));
+                    p.i += 2;
+                } else p.an.open_import = true;
                 continue;
             }
             if (std.mem.eql(u8, p.text(t), "artboard") and p.isTag(1, .l_brace)) {
@@ -862,7 +899,9 @@ fn keywordDoc(s: []const u8) ?[]const u8 {
         .{ "tokens", "A token group: named colors, numbers and strings that properties refer to as `group.token`. A token may alias another token of the group by its bare name." },
         .{ "artboard", "The page: `width`, `height`, `background` and the `mode` it is drawn in." },
         .{ "mode", "A mode, such as dark: the tokens it names as `group.token` take the values it gives them while `mode` on the artboard names it." },
-        .{ "export", "Marks a component or token group as public." },
+        .{ "export", "Marks a component, token group or mode as public: files that import this one can use it." },
+        .{ "import", "Brings in another `.kannwas` file, by its path relative to this one. With `as Alias`, use its exported names as `Alias.name`; without, by their own names." },
+        .{ "as", "Names an imported file: its exports are then `Alias.component` and `Alias.group.token`." },
         .{ "none", "No color." },
         .{ "true", "Boolean true." },
         .{ "false", "Boolean false." },
@@ -948,6 +987,9 @@ fn printSwatch(a: Allocator, w: *Io.Writer, c: Color, size: u32) (Allocator.Erro
 pub const Features = struct {
     an: *Analysis,
     uri: []const u8,
+    /// Reads the files a design imports, for diagnostics; without it a
+    /// design that imports files is checked only by the analysis.
+    io: ?Io = null,
 
     fn a(f: Features) Allocator {
         return f.an.a;
@@ -1319,7 +1361,12 @@ pub const Features = struct {
         // The editor's own reader knows every rule; it reports the first
         // problem it finds.
         var diag: storage.Diagnostics = .{};
-        if (storage.open(gpa, an.text, &diag)) |opened| {
+        const read = if (an.aliases.items.len > 0 or an.open_import) blk: {
+            const io = f.io orelse return out.items;
+            const path = try filePath(f.a(), f.uri) orelse return out.items;
+            break :blk storage.openAt(io, gpa, an.text, path, &diag);
+        } else storage.open(gpa, an.text, &diag);
+        if (read) |opened| {
             var doc = opened.doc;
             doc.deinit();
             opened.source.destroy();
@@ -1348,11 +1395,29 @@ pub const Features = struct {
                 error.TypeMismatch => try w.print("`{s}` has the wrong kind of value", .{subject}),
                 else => try storage.printReason(w, err, &diag),
             }
-            try out.append(f.a(), .{ .range = an.range(span), .severity = 1, .message = aw.written() });
+            if (diag.file().len > 0) try w.print(" in {s}", .{diag.file()});
+            try out.append(f.a(), .{ .range = an.range(if (diag.file().len > 0) an.lineSpan(0) else span), .severity = 1, .message = aw.written() });
         }
         return out.items;
     }
 };
+
+/// The path of a `file://` URI, or null for another scheme.
+fn filePath(a: Allocator, uri: []const u8) Allocator.Error!?[]const u8 {
+    const prefix = "file://";
+    if (!std.mem.startsWith(u8, uri, prefix)) return null;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = prefix.len;
+    while (i < uri.len) : (i += 1) {
+        if (uri[i] == '%' and i + 2 < uri.len) if (std.fmt.parseInt(u8, uri[i + 1 .. i + 3], 16)) |c| {
+            try out.append(a, c);
+            i += 2;
+            continue;
+        } else |_| {};
+        try out.append(a, uri[i]);
+    }
+    return out.items;
+}
 
 /// Collects completion items for one request.
 const Completer = struct {
@@ -1494,6 +1559,8 @@ const Completer = struct {
 
 pub const Server = struct {
     gpa: Allocator,
+    /// Reads the files open designs import; see `Features.io`.
+    io: ?Io = null,
     /// Open documents by URI, both owned.
     docs: std.StringHashMapUnmanaged([]u8) = .empty,
     shut_down: bool = false,
@@ -1663,7 +1730,7 @@ pub const Server = struct {
 
     fn publish(s: *Server, a: Allocator, w: *Io.Writer, uri: []const u8) !void {
         var an: Analysis = try .init(a, s.docs.get(uri).?);
-        const f: Features = .{ .an = &an, .uri = uri };
+        const f: Features = .{ .an = &an, .uri = uri, .io = s.io };
         try s.send(w, .{ .jsonrpc = "2.0", .method = "textDocument/publishDiagnostics", .params = .{ .uri = uri, .diagnostics = try f.diagnostics(s.gpa) } });
     }
 };
@@ -2260,6 +2327,38 @@ test "hovers explain properties, tokens, layers and colors" {
 
     // A reference to nothing says why.
     try testing.expectEqualStrings("No component named `nobody`.", (try hoverOn(a, "kannwas 2\nx = frame : nobody {}", "nobody", 0)).?);
+}
+
+test "diagnostics take names from imported files, which the editor's reader then checks" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    // Relative to the current directory, which a client never sends.
+    const uri = "file://examples/dialog.kannwas";
+
+    // The example: names from both imports, overrides into imported children.
+    const dialog = try Io.Dir.cwd().readFileAlloc(io, "examples/dialog.kannwas", a, .unlimited);
+    var an: Analysis = try .init(a, dialog);
+    try testing.expectEqual(0, (try (Features{ .an = &an, .uri = uri, .io = io }).diagnostics(testing.allocator)).len);
+
+    // The analysis can't see into imports, so the editor's reader names
+    // what isn't there.
+    const text =
+        \\kannwas 2
+        \\import "library/button.kannwas" as Button
+        \\x = frame : Button.big {}
+        \\y = frame {fill: shades.ink}
+    ;
+    an = try .init(a, text);
+    var d = try (Features{ .an = &an, .uri = uri, .io = io }).diagnostics(testing.allocator);
+    try testing.expectEqual(1, d.len);
+    try testing.expectEqualStrings("No token group named `shades`", d[0].message);
+    an = try .init(a, text[0 .. std.mem.find(u8, text, "\ny = ").? + 1]);
+    d = try (Features{ .an = &an, .uri = uri, .io = io }).diagnostics(testing.allocator);
+    try testing.expectEqual(1, d.len);
+    try testing.expectEqualStrings("Unknown reference `Button.big`", d[0].message);
+    try testing.expectEqual(2, d[0].range.start.line);
 }
 
 test "diagnostics name unknown references, missing values and kinds" {
