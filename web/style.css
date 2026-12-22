@@ -114,14 +114,17 @@ input, textarea { font: inherit; color: var(--text); user-select: text; -webkit-
   min-width: 0;
   height: 32px;
   padding: 0 8px;
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 10px;
   background: var(--panel-bg);
   box-shadow: var(--edge), var(--shadow-sm);
   overflow: hidden;
 }
-#file-name { max-width: 100%; color: var(--tab-text); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#page-name { margin-left: 6px; padding: 0 0 0 7px; border-left: 1px solid var(--border); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 50%; }
+#page-name:hover { color: var(--text); }
+#file-name { min-width: 0; max-width: 100%; color: var(--tab-text); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* Above the inspector, as on the desktop. */
 #actions { right: var(--margin); top: var(--margin); width: 228px; z-index: 40; }
@@ -242,7 +245,13 @@ body.layers-open #tools { left: calc(var(--layers-width) + 2 * var(--margin)); }
 .search input::placeholder, .field input::placeholder, .field textarea::placeholder { color: var(--muted); }
 
 #layers { list-style: none; margin: 0; padding: 0 8px; flex: 1; min-height: 0; overflow-y: auto; }
-#layers li {
+/* Pages sit above the layers and scroll on their own past about six. */
+#pages { list-style: none; margin: 0; padding: 0 8px 6px; flex: none; max-height: calc(6.5 * var(--row-height)); overflow-y: auto; }
+#pages li.selected .name { font-weight: 500; }
+.panel-header .icon-button { width: 24px; height: 24px; margin-right: -6px; }
+.panel-header .icon-button svg { width: 14px; height: 14px; }
+.layers-header { border-top: 1px solid var(--border); }
+:is(#layers, #pages) li {
   height: var(--row-height);
   display: flex;
   align-items: center;
@@ -252,26 +261,26 @@ body.layers-open #tools { left: calc(var(--layers-width) + 2 * var(--margin)); }
   margin-bottom: 1px;
   position: relative;
 }
-#layers li:hover { background: var(--hover-bg); }
-#layers li.selected { background: var(--accent-soft); }
-#layers li.dragging { opacity: 0.6; }
-#layers li.hidden-layer .name, #layers li.hidden-layer .kind { opacity: 0.45; }
-#layers li.drop-above::before, #layers li.drop-below::after {
+:is(#layers, #pages) li:hover { background: var(--hover-bg); }
+:is(#layers, #pages) li.selected { background: var(--accent-soft); }
+:is(#layers, #pages) li.dragging { opacity: 0.6; }
+:is(#layers, #pages) li.hidden-layer .name, :is(#layers, #pages) li.hidden-layer .kind { opacity: 0.45; }
+:is(#layers, #pages) li.drop-above::before, :is(#layers, #pages) li.drop-below::after {
   content: ""; position: absolute; left: 4px; right: 4px; height: 2px; border-radius: 1px; background: var(--accent);
 }
-#layers li.drop-above::before { top: -1px; }
-#layers li.drop-below::after { bottom: -1px; }
-#layers .kind { width: 16px; height: 16px; flex: none; display: grid; place-items: center; color: var(--muted); }
-#layers .kind svg { width: 16px; height: 16px; stroke-width: 1.5; }
-#layers li.selected .kind { color: var(--text); }
-#layers .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#layers li.selected .name { font-weight: 500; }
-#layers .toggle { width: 20px; height: 20px; border-radius: 4px; color: var(--muted); display: grid; place-items: center; visibility: hidden; flex: none; }
-#layers .toggle svg { width: 12px; height: 12px; }
-#layers .toggle:hover { color: var(--text); background: rgba(61, 77, 94, 0.08); }
-#layers li:hover .toggle, #layers .toggle.on { visibility: visible; }
-#layers li:hover .toggle:not(.on):not(:hover) { opacity: 0.6; }
-#layers .rename { flex: 1; min-width: 0; background: none; border: 0; outline: 0; padding: 0; }
+:is(#layers, #pages) li.drop-above::before { top: -1px; }
+:is(#layers, #pages) li.drop-below::after { bottom: -1px; }
+:is(#layers, #pages) .kind { width: 16px; height: 16px; flex: none; display: grid; place-items: center; color: var(--muted); }
+:is(#layers, #pages) .kind svg { width: 16px; height: 16px; stroke-width: 1.5; }
+:is(#layers, #pages) li.selected .kind { color: var(--text); }
+:is(#layers, #pages) .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+:is(#layers, #pages) li.selected .name { font-weight: 500; }
+:is(#layers, #pages) .toggle { width: 20px; height: 20px; border-radius: 4px; color: var(--muted); display: grid; place-items: center; visibility: hidden; flex: none; }
+:is(#layers, #pages) .toggle svg { width: 12px; height: 12px; }
+:is(#layers, #pages) .toggle:hover { color: var(--text); background: rgba(61, 77, 94, 0.08); }
+:is(#layers, #pages) li:hover .toggle, :is(#layers, #pages) .toggle.on { visibility: visible; }
+:is(#layers, #pages) li:hover .toggle:not(.on):not(:hover) { opacity: 0.6; }
+:is(#layers, #pages) .rename { flex: 1; min-width: 0; background: none; border: 0; outline: 0; padding: 0; }
 .empty { padding: 16px 6px; display: flex; flex-direction: column; gap: 4px; }
 .empty p { margin: 0; color: var(--muted); }
 .empty p:first-child { color: var(--text); }

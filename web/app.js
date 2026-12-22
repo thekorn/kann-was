@@ -131,6 +131,7 @@ function frame() {
   renderer.render(state);
   canvasEl.style.cursor = panTool && !pressing ? "grab" : cursors[state.feedback.cursor] ?? state.feedback.cursor ?? "default";
   updateBars();
+  updatePages();
   updateLayers();
   updateInspector();
   updateSelectionBar();
@@ -208,6 +209,7 @@ function toggleLayers() {
   if (!layersOpen) {
     searchEl.value = "";
     layersKey = "";
+    pagesKey = "";
     if (document.activeElement && $("#layers-panel").contains(document.activeElement)) document.activeElement.blur();
   }
   $("#layers-panel").hidden = !layersOpen;
@@ -345,6 +347,7 @@ async function openFile(file) {
   }
   fileName = file.name;
   layersKey = "";
+  pagesKey = "";
   refit();
   setStatus(`Opened ${file.name}`);
 }
@@ -588,7 +591,7 @@ function wireTextEdit() {
 // ---- layers ------------------------------------------------------------------
 
 let layersKey = "";
-let renamingId = null;
+let renaming = false;
 let dragId = null;
 
 // Layers whose name holds the search text, top of the paint order first.
@@ -604,7 +607,7 @@ function listedLayers() {
 function updateLayers() {
   if (!layersOpen) return;
   const key = JSON.stringify([state.shapes.map((s) => [s.id, s.name, s.kind, s.visible, s.locked]), state.selection, searchEl.value]);
-  if (key === layersKey || renamingId !== null) return;
+  if (key === layersKey || renaming) return;
   layersKey = key;
   $("#layer-count").textContent = String(state.shapes.length);
   layersEl.replaceChildren();
@@ -664,7 +667,7 @@ function layerRow(s, selected) {
     const mode = e.metaKey || e.ctrlKey ? "toggle" : e.shiftKey ? "range" : "replace";
     editor.select(s.id, mode);
   });
-  li.addEventListener("dblclick", () => startRename(li, s));
+  li.addEventListener("dblclick", () => startRename(li, s.name, "Layer name", (name) => editor.update(s.id, { name })));
 
   li.addEventListener("dragstart", (e) => {
     dragId = s.id;
@@ -704,11 +707,13 @@ function clearDropMarks() {
   for (const x of layersEl.querySelectorAll(".drop-above, .drop-below")) x.classList.remove("drop-above", "drop-below");
 }
 
-function startRename(li, s) {
-  renamingId = s.id;
+// Renames in place: Enter or leaving the field keeps the new name, Escape
+// the old one. `apply` gets a changed, non-empty name.
+function startRename(li, current, label, apply) {
+  renaming = true;
   const input = el("input", "rename");
-  input.value = s.name;
-  input.setAttribute("aria-label", "Layer name");
+  input.value = current;
+  input.setAttribute("aria-label", label);
   li.draggable = false;
   li.querySelector(".name").replaceWith(input);
   input.focus();
@@ -717,10 +722,11 @@ function startRename(li, s) {
   const finish = (keep) => {
     if (done) return;
     done = true;
-    renamingId = null;
+    renaming = false;
     layersKey = "";
+    pagesKey = "";
     const name = input.value.trim();
-    if (keep && name && name !== s.name) editor.update(s.id, { name });
+    if (keep && name && name !== current) apply(name);
     schedule();
   };
   input.addEventListener("keydown", (e) => {
@@ -728,6 +734,118 @@ function startRename(li, s) {
     if (e.key === "Escape") { e.preventDefault(); finish(false); input.blur(); }
   });
   input.addEventListener("blur", () => finish(true));
+}
+
+// ---- pages -------------------------------------------------------------------
+
+let pagesKey = "";
+let dragPage = null;
+
+// After the page in view changed: back to where it was left, or fitted
+// when it was never shown.
+function enteredPage(hadView) {
+  layersKey = "";
+  searchEl.value = "";
+  if (hadView) unfit();
+  else refit();
+}
+
+function showPage(i) {
+  if (i === state.page) return;
+  commitText();
+  endSession();
+  enteredPage(editor.showPage(i));
+  setStatus(`Showing ${state.pages[i].name}`);
+}
+
+function addPage() {
+  commitText();
+  endSession();
+  editor.addPage();
+  enteredPage(false);
+  const s = editor.state();
+  setStatus(`Added ${s.pages[s.page].name}`);
+}
+
+function removePage(i) {
+  const name = state.pages[i].name;
+  if (!confirm(`Delete ${name} and its layers?`)) return;
+  commitText();
+  endSession();
+  const active = i === state.page;
+  const hadView = editor.removePage(i);
+  if (active) enteredPage(hadView);
+  setStatus(`Deleted ${name}`);
+}
+
+function renamePage(i, name) {
+  try {
+    editor.renamePage(i, name);
+  } catch (e) {
+    setStatus(e.message);
+  }
+}
+
+function updatePages() {
+  const many = state.pages.length > 1;
+  const pageName = $("#page-name");
+  pageName.hidden = !many;
+  pageName.textContent = state.pages[state.page].name;
+  if (!layersOpen) return;
+  const key = JSON.stringify([state.pages, state.page]);
+  if (key === pagesKey || renaming) return;
+  pagesKey = key;
+  $("#pages").replaceChildren(...state.pages.map((p, i) => pageRow(p, i, many)));
+}
+
+function pageRow(p, i, removable) {
+  const li = el("li");
+  li.draggable = true;
+  li.classList.toggle("selected", i === state.page);
+  li.innerHTML = '<span class="kind"><svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg></span><span class="name"></span>';
+  li.querySelector(".name").textContent = p.name;
+  li.title = p.name;
+  if (removable) {
+    const del = el("button", "toggle");
+    del.title = "Delete page";
+    del.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>';
+    del.addEventListener("mousedown", (e) => e.preventDefault());
+    del.addEventListener("click", (e) => { e.stopPropagation(); removePage(i); });
+    li.append(del);
+  }
+  li.addEventListener("click", (e) => { if (e.detail === 1) showPage(i); });
+  li.addEventListener("dblclick", () => startRename(li, p.name, "Page name", (name) => renamePage(i, name)));
+
+  li.addEventListener("dragstart", (e) => {
+    dragPage = i;
+    li.classList.add("dragging");
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", p.name);
+  });
+  li.addEventListener("dragend", () => {
+    dragPage = null;
+    li.classList.remove("dragging");
+    for (const x of $("#pages").querySelectorAll(".drop-above, .drop-below")) x.classList.remove("drop-above", "drop-below");
+  });
+  li.addEventListener("dragover", (e) => {
+    if (dragPage === null || dragPage === i) return;
+    e.preventDefault();
+    li.classList.remove("drop-above", "drop-below");
+    li.classList.add(dragPage > i ? "drop-above" : "drop-below");
+  });
+  li.addEventListener("dragleave", () => li.classList.remove("drop-above", "drop-below"));
+  li.addEventListener("drop", (e) => {
+    if (dragPage === null || dragPage === i) return;
+    e.preventDefault();
+    editor.movePage(dragPage, i);
+    dragPage = null;
+  });
+  return li;
+}
+
+function wirePages() {
+  $("#add-page").addEventListener("click", addPage);
+  $("#page-name").addEventListener("click", () => { if (!layersOpen) toggleLayers(); });
 }
 
 // ---- inspector ---------------------------------------------------------------
@@ -1024,6 +1142,7 @@ async function start() {
   wireCanvas();
   wireKeys();
   wireSearch();
+  wirePages();
   wireTextEdit();
   editor.onChange(schedule);
   schedule();

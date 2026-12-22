@@ -28,7 +28,7 @@
 <div class="island bar" id="document-bar">
   <button class="icon-button" data-cmd="undo" title="Undo (⌘Z)"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
   <button class="icon-button" data-cmd="redo" title="Redo (⇧⌘Z)"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
-  <div class="file-tab"><span id="file-name">Untitled</span></div>
+  <div class="file-tab"><span id="file-name">Untitled</span><button id="page-name" title="Pages (Shift+S)" hidden></button></div>
 </div>
 
 <!-- Top right: save, export and the inspector toggle. -->
@@ -50,7 +50,9 @@
 </div>
 
 <aside class="island" id="layers-panel" hidden>
-  <div class="panel-header"><span>Layers</span><span id="layer-count"></span></div>
+  <div class="panel-header"><span>Pages</span><button class="icon-button" id="add-page" title="Add page"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button></div>
+  <ul id="pages"></ul>
+  <div class="panel-header layers-header"><span>Layers</span><span id="layer-count"></span></div>
   <div class="search-inset">
     <label class="search">
       <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l5 5"/></svg>
