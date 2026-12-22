@@ -65,6 +65,7 @@ fn run(init: nanoui.Init) !void {
     defer state.deinit();
     if (ai) |*a| state.chat.client = a;
     state.git_io = git_io.io();
+    state.user_env = nonEmpty(env(minimal, "USER"));
     if (design) |path| state.openPath(path);
     if (devtools.enabled(env(minimal, devtools.env_key))) state.devtools = .{};
     state.window = try app.newWindow(.{

@@ -251,6 +251,8 @@ export button = frame {
 
 Older versions of the editor refuse files with threads and name the line, so they never drop them silently.
 
+In the desktop editor, select one layer and scroll the inspector to **Comments**. Pick what a new comment is about, the layer or one of the properties the inspector shows, type it and press Enter to start a thread. Each open thread has Reply, ✓ to resolve it and the bin to delete it. Resolved threads fold to their first comment: the chevron opens them, and ↻ reopens one. Comments are signed with git's `user.name` for the design's folder, or your login name without one, and timed in UTC. Adding, answering, resolving and deleting are each one undo step and unsaved until you save. The layer list shows how many open threads a layer has. The web editor keeps threads but doesn't show them.
+
 ## Importing Figma files
 
 The desktop editor imports Figma's `.fig` files, the ones **File → Save local copy…** writes in Figma. Choose Open… and pick the file, or start the editor with it: `kann-was Website.fig`. To try it, import `examples/figma-sample.fig`: `just run-app examples/figma-sample.fig`. It is a real Figma export from [fig2sketch](https://github.com/sketch-hq/fig2sketch)'s tests, under the MIT license in `examples/figma-sample.LICENSE`, with a component, two instances that override it, groups, image fills and vector icons. The import is a new, unsaved design: Save asks where to put the `.kw` file, and the editor never writes to the `.fig`. Opening a file over unsaved changes asks first, as for any design.

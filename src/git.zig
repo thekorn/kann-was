@@ -172,6 +172,20 @@ pub fn startTracking(io: Io, gpa: Allocator, path: []const u8, diag: ?*Diagnosti
     if (r.code != 0) return r.fail(diag);
 }
 
+/// The name git signs commits with for the design at `path`, or in the
+/// current folder for a design not saved yet: `user.name` (owned). null when
+/// git is missing or sets no name.
+pub fn userName(io: Io, gpa: Allocator, path: ?[]const u8) Error!?[]u8 {
+    const dir = if (path) |p| Location.of(p).dir else ".";
+    var r = git(io, gpa, dir, &.{ "config", "user.name" }) catch |e| return if (e == error.GitNotFound) null else e;
+    defer r.deinit(gpa);
+    // Exit 1: no name set.
+    if (r.code != 0) return null;
+    const name = std.mem.trim(u8, r.out, " \t\r\n");
+    if (name.len == 0) return null;
+    return try gpa.dupe(u8, name);
+}
+
 /// Commits exactly this design as it is on disk, with `message`, to the
 /// local repository. Every other path's index entry and file stay as they
 /// were: other staged files stay staged and are not part of the commit.

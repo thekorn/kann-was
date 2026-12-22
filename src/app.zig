@@ -65,6 +65,12 @@ pub const App = struct {
     /// The Figma file an unsaved import came from (owned), for the title
     /// and the name Save suggests. The import never writes to it.
     import_name: ?[]u8 = null,
+    /// Who signs comments: git's `user.name` for the design's folder, else
+    /// `user_env` (owned); null until asked again after the path changed.
+    author: ?[]u8 = null,
+    author_known: bool = false,
+    /// The login name from the environment ($USER), which main sets.
+    user_env: ?[]const u8 = null,
 
     /// Keep the artboard between the panels until the user pans or zooms.
     fitted: bool = true,
@@ -109,6 +115,7 @@ pub const App = struct {
         s.render_cache.deinit();
         if (s.path) |p| s.gpa.free(p);
         if (s.import_name) |n| s.gpa.free(n);
+        if (s.author) |a| s.gpa.free(a);
         if (s.next_mode) |m| s.gpa.free(m);
         for (s.folders.items) |f| s.gpa.free(f);
         s.folders.deinit(s.gpa);
@@ -222,6 +229,8 @@ pub const App = struct {
         if (slide > 0) {
             ui.key(c, "inspector-panel");
             const panel = ui.div(c).fixed().layer(20).offset(right, 0).w(theme.inspector_width).hFull().bg(theme.panel_bg).border(theme.border).pt(64).occlude();
+            s.panels.author = s.authorName();
+            s.panels.now = std.Io.Timestamp.now(s.git_io, .real).toSeconds();
             s.panels.inspector(c, &s.doc, s.source);
             panel.end();
             if (s.panels.layers_request) {
@@ -867,6 +876,22 @@ pub const App = struct {
         const copy = if (path) |p| s.gpa.dupe(u8, p) catch null else null;
         if (s.path) |old| s.gpa.free(old);
         s.path = copy;
+        // Another folder may have another git identity.
+        s.author_known = false;
+    }
+
+    /// Who signs comments, asked of git once per design folder; "" when
+    /// neither git nor the environment names anyone.
+    fn authorName(s: *App) []const u8 {
+        if (!s.author_known) {
+            s.author_known = true;
+            if (s.author) |a| s.gpa.free(a);
+            s.author = git.userName(s.git_io, s.gpa, s.path) catch null;
+            if (s.author == null) if (s.user_env) |u| {
+                s.author = s.gpa.dupe(u8, u) catch null;
+            };
+        }
+        return s.author orelse "";
     }
 
     /// Opens a file the system hands the editor, such as a design

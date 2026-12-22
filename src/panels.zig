@@ -21,7 +21,7 @@ const Shape = document.Shape;
 const Id = document.Id;
 
 /// Every text field the panels own, one buffer each.
-const Field = enum { rename, name, x, y, w, h, radius, opacity, fill, text, font_size };
+const Field = enum { rename, name, x, y, w, h, radius, opacity, fill, text, font_size, reply, comment };
 
 /// What `Panels.apply` writes.
 const Value = union(enum) { num: f32, color: ?document.Color, str: []const u8 };
@@ -58,13 +58,27 @@ pub const Panels = struct {
     /// The layer double-clicked in the list this frame: the app pans the
     /// canvas to center it. 0 for none.
     center: Id = 0,
+    /// Who signs new comments, and the time now in seconds since 1970, UTC;
+    /// the app sets both before each frame.
+    author: []const u8 = "",
+    now: i64 = 0,
+    /// What a new comment on the inspected layer is about: a property, or
+    /// null for the layer itself.
+    target: ?source.Key = null,
+    /// The thread, by its place on the inspected layer, whose reply field
+    /// is open.
+    replying: ?usize = null,
+    /// Resolved threads opened to show their comments, by layer and place.
+    expanded: std.AutoHashMapUnmanaged(ThreadKey, void) = .empty,
 
     const Scrub = struct { field: Field, start: f32, from_x: f32 };
+    const ThreadKey = struct { id: Id, index: usize };
 
     pub fn deinit(p: *Panels, gpa: std.mem.Allocator) void {
         for (&p.bufs.values) |*b| b.deinit();
         p.search.deinit();
         p.collapsed.deinit(gpa);
+        p.expanded.deinit(gpa);
         p.* = .{};
     }
 
@@ -303,6 +317,17 @@ pub const Panels = struct {
         }
 
         const show_toggles = it.hovered or !s.visible or s.locked;
+        // How many of its comment threads are open.
+        var open: usize = 0;
+        for (doc.threadsOf(id)) |t| {
+            if (!t.resolved()) open += 1;
+        }
+        if (open > 0 and !show_toggles) {
+            const badge = c.open(.{ .min_width = 18, .height = .{ .px = 16 }, .padding = .xy(5, 0), .radius = 8, .align_items = .center, .justify = .center, .background = theme.accent.alpha(0.12) }, null);
+            ui.text(c, c.print("{d}", .{open}), .{ .size = theme.title_size - 1, .weight = .medium, .color = theme.accent });
+            ui.end(c);
+            ui.tooltip(c, badge, if (open == 1) "1 open comment thread" else c.print("{d} open comment threads", .{open}), .{});
+        }
         if (show_toggles) {
             if (toggleIcon(c, if (s.locked) "lock.fill" else "lock.open", s.locked, it.hovered, if (s.locked) "Unlock" else "Lock")) {
                 if (doc.edit(id)) |shape| shape.locked = !shape.locked else |e| report(e);
@@ -373,6 +398,10 @@ pub const Panels = struct {
             };
             p.scrub = null;
             p.shown = id;
+            p.target = null;
+            p.replying = null;
+            p.bufs.getPtr(.reply).clear();
+            p.bufs.getPtr(.comment).clear();
         }
         var focused: ?Field = if (p.focus == .rename) .rename else null;
 
@@ -444,6 +473,8 @@ pub const Panels = struct {
             tokenRow(c, src, s.*, .font_size);
             alignRow(c, doc, s.text_align);
         }
+
+        if (n == 1) p.comments(c, doc, id, kind, &focused);
 
         p.focus = focused;
         p.endUnlessActive(c, doc);
@@ -580,6 +611,209 @@ pub const Panels = struct {
         } else if (p.focus == field) p.focus = null;
         if (r.changed and r.focused) return buf.text();
         return null;
+    }
+
+    // ---- comments --------------------------------------------------------
+
+    /// The layer's comment threads, then a field to start one about the
+    /// layer or one of its properties. Open threads show their comments and
+    /// a reply field; resolved ones fold to one line until opened.
+    fn comments(p: *Panels, c: *ui.Context, doc: *Document, id: Id, kind: document.Kind, focused: *?Field) void {
+        const threads = doc.threadsOf(id);
+        var open: usize = 0;
+        for (threads) |t| {
+            if (!t.resolved()) open += 1;
+        }
+        ui.row(c, .{ .width = .fill, .padding = .{ .top = 12, .bottom = 4 }, .align_items = .center });
+        ui.text(c, "Comments", .{ .size = theme.font_size, .weight = .semibold, .color = theme.text });
+        ui.spacer(c);
+        if (threads.len > 0) ui.text(c, c.print("{d} open", .{open}), .{ .size = theme.title_size, .color = theme.muted });
+        ui.end(c);
+
+        for (threads, 0..) |t, i| {
+            // A change replaces the threads this loop walks; the next frame
+            // shows the new ones.
+            if (p.thread(c, doc, id, t, i, focused)) {
+                c.animationFrame();
+                break;
+            }
+        }
+
+        // What a new comment is about: the layer, or a property it shows.
+        ui.row(c, .{ .width = .fill, .padding = .all(2), .gap = 2, .wrap_rows = 3, .radius = theme.radius, .background = theme.input_bg });
+        const keys = commentKeys(kind);
+        for (0..keys.len + 1) |k| {
+            const key: ?source.Key = if (k == 0) null else keys[k - 1];
+            const on = key == p.target;
+            const seg = c.open(.{ .grow = 1, .height = .{ .px = theme.row_height - 6 }, .padding = .xy(7, 0), .radius = theme.radius - 2, .align_items = .center, .justify = .center, .background = if (on) theme.text else null }, null);
+            const hit = c.interact(seg, .{});
+            if (hit.hovered and !on) c.node(seg).style.background = theme.hover_bg.alpha(0.5);
+            ui.text(c, if (key) |x| x.text() else "Layer", .{ .size = theme.title_size, .color = if (on) .white else theme.muted, .weight = if (on) .medium else .regular });
+            ui.end(c);
+            if (hit.clicked) p.target = key;
+        }
+        ui.end(c);
+        const about = if (p.target) |key| c.print("Comment on {s}", .{key.text()}) else "Comment on this layer";
+        if (p.commentField(c, .comment, about, focused)) |text| {
+            const property = if (p.target) |key| key.text() else "";
+            var list: std.ArrayList(document.Thread) = .empty;
+            list.appendSlice(c.alloc(), threads) catch |e| return report(e);
+            list.append(c.alloc(), .{ .property = property, .comments = p.newComment(c, text) }) catch |e| return report(e);
+            p.setThreads(doc, id, list.items);
+        }
+        ui.text(c, c.print("Signed {s}, saved in the design", .{p.signature()}), .{ .size = theme.title_size, .color = theme.muted, .wrap = true });
+    }
+
+    /// One thread as a card; returns true when the user changed it.
+    fn thread(p: *Panels, c: *ui.Context, doc: *Document, id: Id, t: document.Thread, i: usize, focused: *?Field) bool {
+        const key: ThreadKey = .{ .id = id, .index = i };
+        const shows = !t.resolved() or p.expanded.contains(key);
+        ui.keyInt(c, i);
+        ui.column(c, .{ .width = .fill, .padding = .all(8), .gap = 6, .radius = theme.radius, .border = theme.border, .background = if (t.resolved()) theme.input_bg else null });
+        defer ui.end(c);
+
+        ui.row(c, .{ .width = .fill, .gap = 4, .align_items = .center });
+        if (t.resolved()) {
+            if (iconButton(c, if (shows) "chevron.down" else "chevron.right", if (shows) "Fold" else "Show the comments", true)) {
+                if (shows) _ = p.expanded.remove(key) else p.expanded.put(doc.gpa, key, {}) catch |e| report(e);
+                c.animationFrame();
+            }
+        }
+        ui.row(c, .{ .padding = .xy(7, 3), .radius = 5, .background = theme.accent.alpha(0.1) });
+        ui.text(c, if (t.property.len > 0) t.property else "Layer", .{ .size = theme.font_size - 1, .mono = t.property.len > 0, .color = theme.accent });
+        ui.end(c);
+        if (t.resolved()) ui.text(c, "Resolved", .{ .size = theme.title_size, .color = theme.muted });
+        ui.spacer(c);
+        var changed = false;
+        if (t.resolved()) {
+            if (iconButton(c, "arrow.clockwise", "Reopen", true)) {
+                p.resolve(c, doc, id, i, false);
+                changed = true;
+            }
+        } else if (iconButton(c, "checkmark", "Resolve", true)) {
+            p.resolve(c, doc, id, i, true);
+            changed = true;
+        }
+        if (iconButton(c, "trash", "Delete thread", true)) {
+            const old = doc.threadsOf(id);
+            var list: std.ArrayList(document.Thread) = .empty;
+            list.appendSlice(c.alloc(), old[0..i]) catch |e| report(e);
+            list.appendSlice(c.alloc(), old[i + 1 ..]) catch |e| report(e);
+            p.expanded.clearRetainingCapacity();
+            p.replying = null;
+            p.setThreads(doc, id, list.items);
+            changed = true;
+        }
+        ui.end(c);
+        if (changed) return true;
+
+        if (!shows) {
+            const first = t.comments[0];
+            const more = t.comments.len - 1;
+            ui.text(c, if (more > 0) c.print("{s}: {s} · {d} more", .{ first.by, first.text, more }) else c.print("{s}: {s}", .{ first.by, first.text }), .{ .size = theme.font_size, .color = theme.muted, .truncate = .ellipsis });
+            return false;
+        }
+        for (t.comments) |m| {
+            ui.column(c, .{ .width = .fill, .gap = 2 });
+            ui.row(c, .{ .width = .fill, .gap = 6, .align_items = .center });
+            ui.text(c, m.by, .{ .size = theme.font_size, .weight = .semibold, .color = theme.text, .truncate = .ellipsis });
+            ui.text(c, shortTime(c, m.at), .{ .size = theme.title_size, .color = theme.muted });
+            ui.end(c);
+            ui.text(c, m.text, .{ .size = theme.font_size, .color = theme.text, .wrap = true });
+            ui.end(c);
+        }
+        if (t.resolved()) {
+            ui.text(c, c.print("Resolved by {s}, {s}", .{ t.resolved_by, shortTime(c, t.resolved_at) }), .{ .size = theme.title_size, .color = theme.muted, .wrap = true });
+            return false;
+        }
+        if (p.replying == i) {
+            if (p.commentField(c, .reply, "Reply", focused)) |text| {
+                const old = doc.threadsOf(id);
+                const list = c.alloc().dupe(document.Thread, old) catch |e| {
+                    report(e);
+                    return false;
+                };
+                const added = c.alloc().alloc(document.Comment, old[i].comments.len + 1) catch |e| {
+                    report(e);
+                    return false;
+                };
+                @memcpy(added[0 .. added.len - 1], old[i].comments);
+                added[added.len - 1] = p.newComment(c, text)[0];
+                list[i].comments = added;
+                p.replying = null;
+                p.setThreads(doc, id, list);
+                return true;
+            }
+        } else {
+            const b = c.open(.{ .padding = .xy(6, 3), .radius = 5 }, null);
+            const hit = c.interact(b, .{});
+            if (hit.hovered) c.node(b).style.background = theme.hover_bg;
+            ui.text(c, "Reply", .{ .size = theme.title_size, .color = if (hit.hovered) theme.text else theme.accent });
+            ui.end(c);
+            if (hit.clicked) {
+                p.replying = i;
+                const buf = p.bufs.getPtr(.reply);
+                buf.clear();
+                buf.focus();
+                c.animationFrame();
+            }
+        }
+        return false;
+    }
+
+    /// A one-line field for a comment; returns its trimmed text when the
+    /// user pressed Enter on some, and empties it.
+    fn commentField(p: *Panels, c: *ui.Context, field: Field, placeholder: []const u8, focused: *?Field) ?[]const u8 {
+        const buf = p.bufs.getPtr(field);
+        const frame = c.open(.{ .direction = .row, .width = .fill, .min_height = theme.row_height, .padding = .xy(8, 6), .align_items = .center, .radius = theme.radius, .background = theme.input_bg, .border = theme.input_bg }, null);
+        const r = ui.textField(c, buf, .{ .width = .fill, .size = theme.font_size, .bare = true, .placeholder = placeholder, .label = placeholder });
+        ui.end(c);
+        if (!r.focused) return null;
+        focused.* = field;
+        c.node(frame).style.border = theme.accent;
+        if (!r.submitted) return null;
+        const text = std.mem.trim(u8, buf.text(), " \t");
+        if (text.len == 0) return null;
+        const out = c.alloc().dupe(u8, text) catch |e| {
+            report(e);
+            return null;
+        };
+        buf.clear();
+        ui.focusId(c, 0);
+        return out;
+    }
+
+    /// One comment, signed and timed now, for this frame.
+    fn newComment(p: *Panels, c: *ui.Context, text: []const u8) []const document.Comment {
+        const out = c.alloc().alloc(document.Comment, 1) catch |e| {
+            report(e);
+            return &.{};
+        };
+        out[0] = .{ .by = p.signature(), .at = p.time(c), .text = text };
+        return out;
+    }
+
+    fn signature(p: *const Panels) []const u8 {
+        return if (p.author.len > 0) p.author else "unknown";
+    }
+
+    fn time(p: *const Panels, c: *ui.Context) []const u8 {
+        var buf: [20]u8 = undefined;
+        return c.alloc().dupe(u8, document.formatTime(&buf, p.now)) catch "1970-01-01T00:00:00Z";
+    }
+
+    fn resolve(p: *Panels, c: *ui.Context, doc: *Document, id: Id, i: usize, on: bool) void {
+        const list = c.alloc().dupe(document.Thread, doc.threadsOf(id)) catch |e| return report(e);
+        list[i].resolved_by = if (on) p.signature() else "";
+        list[i].resolved_at = if (on) p.time(c) else "";
+        if (p.replying == i) p.replying = null;
+        p.setThreads(doc, id, list);
+    }
+
+    /// Replaces layer `id`'s threads as one undo step of its own.
+    fn setThreads(p: *Panels, doc: *Document, id: Id, list: []const document.Thread) void {
+        p.endSession(doc);
+        doc.setThreads(id, list) catch |e| report(e);
     }
 
     // ---- changes ---------------------------------------------------------
@@ -911,6 +1145,26 @@ fn kindLabel(kind: document.Kind) []const u8 {
 
 // ---- values --------------------------------------------------------------
 
+/// The properties a new comment can be about: those the inspector shows
+/// for a layer of `kind`.
+fn commentKeys(kind: document.Kind) []const source.Key {
+    return switch (kind) {
+        .rect => &.{ .fill, .width, .height, .left, .top, .opacity, .corner_radius },
+        .text => &.{ .contents, .fill, .font_size, .width, .height, .left, .top, .opacity },
+        .ellipse, .vector => &.{ .fill, .width, .height, .left, .top, .opacity },
+    };
+}
+
+/// A comment's time as "Dec 21, 09:14", in UTC.
+fn shortTime(c: *ui.Context, at: []const u8) []const u8 {
+    if (!document.validTime(at)) return at;
+    const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    const month = std.fmt.parseInt(usize, at[5..7], 10) catch return at;
+    const day = std.fmt.parseInt(u8, at[8..10], 10) catch return at;
+    if (month < 1 or month > 12) return at;
+    return c.print("{s} {d}, {s}", .{ months[month - 1], day, at[11..16] });
+}
+
 fn numberSlot(s: *Shape, field: Field) *f32 {
     return switch (field) {
         .x => &s.x,
@@ -1153,6 +1407,132 @@ test "hex colors parse in short, long and alpha forms" {
     try testing.expectEqual(document.Color.hex(0x3B82F6), parseHex("3b82f6").?);
     try testing.expectEqual(document.Color{ .r = 1, .g = 2, .b = 3, .a = 0x80 }, parseHex("01020380").?);
     try testing.expectEqual(@as(?document.Color, null), parseHex("12345"));
+}
+
+const threaded =
+    \\b = frame {
+    \\  width: 220,
+    \\  height: 64,
+    \\  fill: #1F1B16
+    \\
+    \\  thread {
+    \\    comment {by: "mia", at: "2026-12-21T09:14:00Z", text: "Too tall?"}
+    \\  }
+    \\
+    \\  thread fill {
+    \\    resolved-by: "mia", resolved-at: "2026-12-22T08:30:00Z"
+    \\    comment {by: "mia", at: "2026-12-21T10:02:00Z", text: "Darker?"}
+    \\  }
+    \\}
+    \\
+;
+
+/// The last text `s` in the last frame, such as the target picker's "fill"
+/// below a thread about fill.
+fn lastText(t: *ui.Tester, s: []const u8) ?ui.Rect {
+    var found: ?ui.Rect = null;
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .text => |tx| if (std.mem.eql(u8, tx.str, s)) {
+            found = n.rect;
+        },
+        else => {},
+    };
+    return found;
+}
+
+/// The icon `name` in the inspector, right of x.
+fn inspectorIcon(t: *ui.Tester, name: []const u8) ?ui.Rect {
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .icon => |i| if (std.mem.eql(u8, i.name, name) and n.rect.x > 900 - theme.inspector_width) return n.rect,
+        else => {},
+    };
+    return null;
+}
+
+/// Scrolls the inspector to its end, where the comments are.
+fn toComments(t: *ui.Tester) void {
+    t.scroll(900 - theme.inspector_width / 2, 320, -4000);
+    t.settle(0.2);
+}
+
+test "comments are added, answered, resolved, reopened and deleted in the inspector" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.open(&t, &h, threaded);
+    defer Host.deinit(&t, &h);
+    const b = h.id("b");
+    try h.doc.select(b);
+    h.panels.author = "thekorn";
+    h.panels.now = 1_797_844_445; // 2026-12-21T09:14:05Z
+    t.settle(0.2);
+    toComments(&t);
+    try testing.expect(t.hasText("1 open"));
+    // The resolved thread is folded to its first comment.
+    try testing.expect(t.containsText("mia: Darker?"));
+    try testing.expect(!t.hasText("Darker?"));
+
+    // A reply goes at the end of its thread, signed and timed, as one step.
+    const steps = h.doc.undo_stack.items.len;
+    try t.clickText("Reply");
+    t.settle(0.1);
+    t.typeText("Let's try 48.");
+    t.key(.enter);
+    t.settle(0.2);
+    var threads = h.doc.threadsOf(b);
+    try testing.expectEqual(@as(usize, 2), threads[0].comments.len);
+    const reply = threads[0].comments[1];
+    try testing.expectEqualStrings("thekorn", reply.by);
+    try testing.expectEqualStrings("2026-12-21T09:14:05Z", reply.at);
+    try testing.expectEqualStrings("Let's try 48.", reply.text);
+    try testing.expectEqual(steps + 1, h.doc.undo_stack.items.len);
+    toComments(&t);
+    try testing.expect(t.hasText("Let's try 48."));
+
+    // Resolving takes the whole thread.
+    clickAt(&t, inspectorIcon(&t, "checkmark").?);
+    t.settle(0.2);
+    threads = h.doc.threadsOf(b);
+    try testing.expectEqualStrings("thekorn", threads[0].resolved_by);
+    try testing.expectEqualStrings("2026-12-21T09:14:05Z", threads[0].resolved_at);
+    try testing.expect(t.hasText("0 open"));
+
+    // A new comment about the fill starts a thread of its own.
+    toComments(&t);
+    clickAt(&t, lastText(&t, "fill").?);
+    t.settle(0.1);
+    try testing.expect(t.hasText("Comment on fill"));
+    try t.clickText("Comment on fill");
+    t.typeText("Coral instead?");
+    t.key(.enter);
+    t.settle(0.2);
+    threads = h.doc.threadsOf(b);
+    try testing.expectEqual(@as(usize, 3), threads.len);
+    try testing.expectEqualStrings("fill", threads[2].property);
+    try testing.expectEqualStrings("Coral instead?", threads[2].comments[0].text);
+    try testing.expect(!threads[2].resolved());
+
+    // A folded thread opens to show its comments, and reopens.
+    toComments(&t);
+    clickAt(&t, inspectorIcon(&t, "chevron.right").?);
+    t.settle(0.2);
+    try testing.expect(t.hasText("Too tall?"));
+    clickAt(&t, inspectorIcon(&t, "arrow.clockwise").?);
+    t.settle(0.2);
+    try testing.expect(!h.doc.threadsOf(b)[0].resolved());
+
+    // Deleting the first thread leaves the others; undo brings it back.
+    toComments(&t);
+    clickAt(&t, inspectorIcon(&t, "trash").?);
+    t.settle(0.2);
+    threads = h.doc.threadsOf(b);
+    try testing.expectEqual(@as(usize, 2), threads.len);
+    try testing.expectEqualStrings("Darker?", threads[0].comments[0].text);
+    _ = try h.doc.undo();
+    try testing.expectEqualStrings("Too tall?", h.doc.threadsOf(b)[0].comments[0].text);
+
+    // The layer list counts open threads.
+    t.settle(0.2);
+    try testing.expect(t.hasText("2"));
 }
 
 fn fillOf(h: *Host, name: []const u8) ?document.Color {
