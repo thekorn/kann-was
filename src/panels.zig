@@ -196,6 +196,16 @@ pub const Panels = struct {
         ui.text(c, c.print("{d}", .{doc.shapes.items.len}), .{ .size = theme.title_size, .color = theme.muted });
     }
 
+    /// Collapses (`close`) or expands frame `id` and every frame inside it,
+    /// at any depth: an Alt- or Shift-click on its chevron.
+    fn foldSubtree(p: *Panels, c: *ui.Context, doc: *Document, id: Id, close: bool) void {
+        const frames = frameIds(c.alloc(), doc) catch |e| return report(e);
+        for (frames) |f| {
+            if (f != id and !doc.isDescendant(f, id)) continue;
+            if (close) p.collapsed.put(doc.gpa, f, {}) catch |e| report(e) else _ = p.collapsed.remove(f);
+        }
+    }
+
     /// Opens every collapsed layer `id` sits in, and only those.
     fn expandAncestors(p: *Panels, doc: *Document, id: Id) void {
         var cur = (doc.find(id) orelse return).parent;
@@ -268,9 +278,13 @@ pub const Panels = struct {
                 if (hit.hovered) c.node(b).style.background = theme.text.alpha(0.08);
                 ui.icon(c, if (open) "chevron.down" else "chevron.right", .{ .size = 10, .color = if (hit.hovered) theme.text else theme.muted });
                 ui.end(c);
-                ui.tooltip(c, b, if (open) "Collapse" else "Expand", .{});
+                ui.tooltip(c, b, if (open) "Collapse (Alt-click: everything inside too)" else "Expand (Alt-click: everything inside too)", .{});
+                // Shift does what Alt does: NanoUI's GTK backend leaves Alt
+                // out of clicks, so on Linux Alt-click never arrives.
                 if (hit.clicked) {
-                    if (open) p.collapsed.put(doc.gpa, id, {}) catch |e| report(e) else _ = p.collapsed.remove(id);
+                    if (c.input.alt or c.input.shift) {
+                        p.foldSubtree(c, doc, id, open);
+                    } else if (open) p.collapsed.put(doc.gpa, id, {}) catch |e| report(e) else _ = p.collapsed.remove(id);
                     c.animationFrame(); // this frame's rows were made before the click
                 }
             } else _ = c.leaf(.{ .width = .{ .px = 16 } }, .none, null);
@@ -1691,4 +1705,36 @@ test "a flat design shows no Collapse all" {
     defer Host.deinit(&t, &h);
     try testing.expect(t.hasText("Layers"));
     try testing.expect(!t.hasText("Collapse all") and !t.hasText("Expand all"));
+}
+
+test "Alt- or Shift-clicking a chevron folds or opens that frame's whole subtree, and only it" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try openNested(&t, &h);
+    defer Host.deinit(&t, &h);
+    // Screen 28 sits right below Screen 29 once Screen 29 is folded.
+    try toggleRow(&t, "Screen 28");
+
+    t.setMods(.{ .alt = true });
+    try toggleRow(&t, "Screen 29");
+    t.setMods(.{});
+    try testing.expect(!inList(&t, "Aside 29") and inList(&t, "Screen 28"));
+    // A plain click opens Screen 29 alone: what is inside stayed folded.
+    try toggleRow(&t, "Screen 29");
+    try testing.expect(inList(&t, "Aside 29") and inList(&t, "Body 29"));
+    try testing.expect(!inList(&t, "Aside item 29") and !inList(&t, "Group 29"));
+    try testing.expect(h.panels.collapsed.contains(h.id("Row 29")));
+    // Frames outside the subtree are untouched.
+    try testing.expect(h.panels.collapsed.contains(h.id("Screen 28")));
+    try testing.expect(!h.panels.collapsed.contains(h.id("Body 27")));
+
+    // Shift-click, Alt-click where Linux drops Alt, on a folded frame
+    // opens it and everything inside.
+    try toggleRow(&t, "Screen 29");
+    t.setMods(.{ .shift = true });
+    try toggleRow(&t, "Screen 29");
+    t.setMods(.{});
+    try testing.expect(inList(&t, "Aside item 29") and inList(&t, "Leaf 29"));
+    try testing.expect(h.panels.collapsed.contains(h.id("Screen 28")));
+    try testing.expect(!h.doc.canUndo());
 }
