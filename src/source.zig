@@ -1382,7 +1382,7 @@ fn keepStrings(a: Allocator, old: ?Shape, s: Shape) Allocator.Error!Shape {
 /// How the reader gets the files a design imports.
 pub const Files = struct {
     ctx: *const anyopaque,
-    /// The design's own file name, such as "FOCUS.kw", so a file that
+    /// The design's own file name, so a file that
     /// imports it back is a cycle.
     name: []const u8,
     /// Reads the whole file at `path`, relative to the design's folder,
