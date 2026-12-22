@@ -99,7 +99,7 @@ pub const App = struct {
     pub fn deinit(s: *App) void {
         s.doc.deinit();
         s.source.destroy();
-        s.panels.deinit();
+        s.panels.deinit(s.gpa);
         s.text_buf.deinit();
         s.changes.deinit(s.gpa);
         s.chat.deinit(s.gpa);
@@ -215,6 +215,11 @@ pub const App = struct {
             const panel = ui.div(c).fixed().layer(20).offset(right, 0).w(theme.inspector_width).hFull().bg(theme.panel_bg).border(theme.border).pt(64).occlude();
             s.panels.inspector(c, &s.doc, s.source);
             panel.end();
+            if (s.panels.layers_request) {
+                s.panels.layers_request = false;
+                if (!s.layers_open) s.toggleLayers(c);
+                if (s.window) |w| w.redraw();
+            }
             if (s.panels.mode_request) |m| {
                 s.panels.mode_request = null;
                 if (s.next_mode) |old| s.gpa.free(old);
@@ -801,7 +806,7 @@ pub const App = struct {
         s.design += 1;
         s.editing = null;
         s.pressing = false;
-        s.panels.deinit();
+        s.panels.deinit(s.gpa);
         s.doc.deinit();
         s.doc = opened.doc;
         s.source.destroy();

@@ -44,12 +44,24 @@ pub const Panels = struct {
     /// The mode the user picked this frame, "" for none; the app draws
     /// the design in it once the frame is built.
     mode_request: ?[]const u8 = null,
+    /// Layers whose contents the list hides. Every other layer with
+    /// children shows them, so a new frame starts open.
+    collapsed: std.AutoHashMapUnmanaged(Id, void) = .empty,
+    /// The primary selection as the list last saw it; when another layer
+    /// becomes primary, the list reveals it once.
+    seen: Id = 0,
+    /// The layer to show at the list's next frame: its ancestors opened and
+    /// its row scrolled into view. 0 for none.
+    reveal: Id = 0,
+    /// Set by "Focus in layer view": the app opens Layers if it is closed.
+    layers_request: bool = false,
 
     const Scrub = struct { field: Field, start: f32, from_x: f32 };
 
-    pub fn deinit(p: *Panels) void {
+    pub fn deinit(p: *Panels, gpa: std.mem.Allocator) void {
         for (&p.bufs.values) |*b| b.deinit();
         p.search.deinit();
+        p.collapsed.deinit(gpa);
         p.* = .{};
     }
 
@@ -73,10 +85,23 @@ pub const Panels = struct {
 
     // ---- layers ----------------------------------------------------------
 
-    /// The layer list: top of the paint order first. Fills its parent.
+    /// The layer list: each layer under the frame it belongs to, the top of
+    /// the paint order first. Fills its parent. A layer that becomes the
+    /// primary selection anywhere but in the list is revealed once: its
+    /// ancestors open and its row scrolls into view, highlighted as
+    /// selected. Scrolling and collapsing afterwards are the user's.
     pub fn layers(p: *Panels, c: *ui.Context, doc: *Document) void {
         ui.column(c, .{ .width = .fill, .height = .fill });
         defer ui.end(c);
+
+        const primary: Id = if (doc.primarySelected()) |s| s.id else 0;
+        if (primary != p.seen) {
+            if (primary != 0) p.reveal = primary;
+            p.seen = primary;
+        }
+        if (p.reveal != 0) {
+            if (doc.indexOf(p.reveal) == null) p.reveal = 0 else p.expandAncestors(doc, p.reveal);
+        }
 
         header(c, "Layers", c.print("{d}", .{doc.shapes.items.len}));
         const inset = ui.div(c).wFull().px(theme.inset).pb(8);
@@ -89,41 +114,89 @@ pub const Panels = struct {
         filter.end();
         inset.end();
 
-        ui.scroll(c, .{ .width = .fill, .grow = 1, .padding = .xy(theme.inset - 2, 0), .gap = 1, .scrollbar = .{ .overlay = theme.muted } });
+        // A search lists the matching layers flat; otherwise the tree.
+        const query = p.search.text();
+        const rows: []const Row = if (query.len > 0)
+            matchingRows(c.alloc(), doc, query) catch &.{}
+        else
+            treeRows(c.alloc(), doc, &p.collapsed) catch &.{};
+        var nested = false;
+        if (query.len == 0) for (rows) |r| {
+            if (r.depth > 0 or r.children) nested = true;
+        };
+
+        ui.column(c, .{ .width = .fill, .grow = 1 });
         if (doc.shapes.items.len == 0) {
-            ui.column(c, .{ .width = .fill, .padding = .xy(6, 16), .gap = 4 });
+            ui.column(c, .{ .width = .fill, .padding = .xy(theme.inset + 4, 16), .gap = 4 });
             ui.text(c, "No layers yet", .{ .size = theme.font_size, .color = theme.text });
             ui.text(c, "Draw a rectangle, ellipse or text on the canvas.", .{ .size = theme.font_size, .color = theme.muted, .wrap = true });
             ui.end(c);
-        }
-        var renaming_seen = false;
-        var first: ?Id = null;
-        var i = doc.shapes.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (i >= doc.shapes.items.len) continue; // a row's action removed shapes
-            const s = doc.shapes.items[i];
-            if (std.ascii.findIgnoreCase(s.name, p.search.text()) == null) continue;
-            if (first == null) first = s.id;
-            p.layerRow(c, doc, i);
-            if (i < doc.shapes.items.len and doc.shapes.items[i].id == p.renaming) renaming_seen = true;
-        }
-        if (first) |id| {
-            if (result.submitted) {
-                doc.select(id) catch |e| report(e);
-                ui.focusId(c, 0);
-            }
-        } else if (doc.shapes.items.len > 0) {
+        } else if (rows.len == 0) {
+            ui.column(c, .{ .width = .fill, .padding = .xy(theme.inset + 4, 0) });
             ui.text(c, "No matching layers", .{ .size = theme.font_size, .color = theme.muted });
+            ui.end(c);
         }
+
+        const list_id = c.peekId(null);
+        if (p.reveal != 0) p.scrollToRow(c, list_id, rows);
+        var renaming_seen = false;
+        var list = ui.list(c, .{ .count = rows.len, .row_height = theme.row_height, .gap = row_gap, .padding = .xy(theme.inset - 2, 0) });
+        while (list.next()) |k| {
+            const r = rows[k];
+            // A row's action may have added, removed or moved layers.
+            const i = if (r.index < doc.shapes.items.len and doc.shapes.items[r.index].id == r.id) r.index else doc.indexOf(r.id) orelse {
+                _ = c.leaf(.{ .height = .{ .px = theme.row_height } }, .none, null);
+                continue;
+            };
+            p.layerRow(c, doc, i, r, nested);
+            if (r.id == p.renaming) renaming_seen = true;
+        }
+        list.end();
         ui.end(c);
         if (!renaming_seen) p.renaming = 0;
+        if (result.submitted) if (rows.len > 0) {
+            doc.select(rows[0].id) catch |e| report(e);
+            ui.focusId(c, 0);
+        };
+        // A selection made in the list needs no reveal: its row is in view.
+        p.seen = if (doc.primarySelected()) |s| s.id else 0;
 
         ui.divider(c);
         arrangeBar(c, doc);
     }
 
-    fn layerRow(p: *Panels, c: *ui.Context, doc: *Document, i: usize) void {
+    /// Opens every collapsed layer `id` sits in, and only those.
+    fn expandAncestors(p: *Panels, doc: *Document, id: Id) void {
+        var cur = (doc.find(id) orelse return).parent;
+        var steps: usize = 0;
+        while (cur) |a| : (steps += 1) {
+            if (steps > doc.shapes.items.len) break; // a cycle of parents
+            _ = p.collapsed.remove(a);
+            cur = (doc.find(a) orelse break).parent;
+        }
+    }
+
+    /// Scrolls `list` so the row of `p.reveal` shows, centered when it was
+    /// out of view, then forgets the request. A row the list does not show
+    /// (a search that leaves it out) is left alone. Waits a frame when the
+    /// list has not been laid out yet.
+    fn scrollToRow(p: *Panels, c: *ui.Context, list: u64, rows: []const Row) void {
+        const k = for (rows, 0..) |r, k| {
+            if (r.id == p.reveal) break k;
+        } else {
+            p.reveal = 0;
+            return;
+        };
+        const box = c.rects.get(list) orelse return c.animationFrame();
+        const top = @as(f32, @floatFromInt(k)) * (theme.row_height + row_gap);
+        const now = ui.scrollOffset(c, list, .y);
+        if (top < now or top + theme.row_height > now + box.h) {
+            ui.setScrollOffset(c, list, .y, @max(0, top - (box.h - theme.row_height) / 2));
+        }
+        p.reveal = 0;
+    }
+
+    fn layerRow(p: *Panels, c: *ui.Context, doc: *Document, i: usize, r: Row, nested: bool) void {
         const s = doc.shapes.items[i];
         const id = s.id;
         const selected = doc.isSelected(id);
@@ -134,7 +207,7 @@ pub const Panels = struct {
             .direction = .row,
             .width = .fill,
             .height = .{ .px = theme.row_height },
-            .padding = .xy(8, 0),
+            .padding = .{ .left = if (nested) 2 else 8, .right = 8 },
             .gap = 8,
             .align_items = .center,
             .radius = 5,
@@ -145,16 +218,36 @@ pub const Panels = struct {
         if (src.dragging) c.node(row_i).style.opacity = 0.6;
 
         // Where a dragged layer would land: a line above or below this row.
-        if (ui.dragging(c)) |d| if (it.rect) |r| if (d.payload != id and r.contains(d.point)) {
-            const above = d.point.y < r.y + r.h / 2;
-            _ = c.leaf(.{ .absolute = true, .width = .{ .px = r.w - 8 }, .height = .{ .px = 2 }, .radius = 1, .background = theme.accent, .offset = .{ .x = -4, .y = if (above) -1 else r.h - 1 } }, .none, null);
+        if (ui.dragging(c)) |d| if (it.rect) |rect| if (d.payload != id and rect.contains(d.point)) {
+            const above = d.point.y < rect.y + rect.h / 2;
+            _ = c.leaf(.{ .absolute = true, .width = .{ .px = rect.w - 8 }, .height = .{ .px = 2 }, .radius = 1, .background = theme.accent, .offset = .{ .x = -4, .y = if (above) -1 else rect.h - 1 } }, .none, null);
         };
-        if (it.rect) |r| if (ui.dropTarget(c, r)) |payload| {
-            const above = c.input.mouse.y < r.y + r.h / 2;
+        if (it.rect) |rect| if (ui.dropTarget(c, rect)) |payload| {
+            const above = c.input.mouse.y < rect.y + rect.h / 2;
             dropLayer(doc, @intCast(payload), i, above);
         };
 
-        ui.icon(c, kindIcon(s.kind), .{ .size = 13, .frame = 16, .color = (if (selected) theme.text else theme.muted).alpha(dim) });
+        if (nested) {
+            ui.row(c, .{ .gap = 2, .align_items = .center });
+            if (r.depth > 0) _ = c.leaf(.{ .width = .{ .px = indent * @as(f32, @floatFromInt(r.depth)) } }, .none, null);
+            if (r.children) {
+                const open = !p.collapsed.contains(id);
+                const b = c.open(.{ .width = .{ .px = 16 }, .height = .{ .px = 20 }, .radius = 4, .align_items = .center, .justify = .center }, null);
+                const hit = c.interact(b, .{});
+                if (hit.hovered) c.node(b).style.background = theme.text.alpha(0.08);
+                ui.icon(c, if (open) "chevron.down" else "chevron.right", .{ .size = 10, .color = if (hit.hovered) theme.text else theme.muted });
+                ui.end(c);
+                ui.tooltip(c, b, if (open) "Collapse" else "Expand", .{});
+                if (hit.clicked) {
+                    if (open) p.collapsed.put(doc.gpa, id, {}) catch |e| report(e) else _ = p.collapsed.remove(id);
+                    c.animationFrame(); // this frame's rows were made before the click
+                }
+            } else _ = c.leaf(.{ .width = .{ .px = 16 } }, .none, null);
+            ui.icon(c, kindIcon(s.kind), .{ .size = 13, .frame = 16, .color = (if (selected) theme.text else theme.muted).alpha(dim) });
+            ui.end(c);
+        } else {
+            ui.icon(c, kindIcon(s.kind), .{ .size = 13, .frame = 16, .color = (if (selected) theme.text else theme.muted).alpha(dim) });
+        }
 
         if (p.renaming == id) {
             p.renameField(c, doc, s);
@@ -249,6 +342,8 @@ pub const Panels = struct {
         ui.scroll(c, .{ .width = .fill, .grow = 1, .padding = .{ .left = 16, .right = 16, .bottom = 16 }, .gap = 7, .scrollbar = .{ .overlay = theme.muted } });
         defer ui.end(c);
 
+        if (focusButton(c)) p.focusInLayers(id);
+
         if (n == 1) {
             const name = ui.div(c).row().wFull().itemsCenter();
             ui.text(c, "Name", .{ .size = theme.font_size, .color = theme.muted });
@@ -294,6 +389,16 @@ pub const Panels = struct {
 
         p.focus = focused;
         p.endUnlessActive(c, doc);
+    }
+
+    /// Shows layer `id` in the layer list at its next frame, wherever the
+    /// list was scrolled and whichever frames around it were collapsed.
+    /// Clears a search, which could leave its row out, and asks the app to
+    /// open Layers.
+    pub fn focusInLayers(p: *Panels, id: Id) void {
+        p.reveal = id;
+        p.search.clear();
+        p.layers_request = true;
     }
 
     fn numberField(p: *Panels, c: *ui.Context, doc: *Document, field: Field, label_text: []const u8, value: f32, focused: *?Field) void {
@@ -473,6 +578,87 @@ pub const Panels = struct {
 
 // ---- layer list helpers --------------------------------------------------
 
+/// Points between rows, and how far each level of nesting moves a row in.
+const row_gap: f32 = 1;
+const indent: f32 = 14;
+
+/// One row of the layer list: a layer, how deep it is nested, and whether
+/// it has children to show or hide. `index` is its paint index when the
+/// rows were made.
+const Row = struct { id: Id, index: usize, depth: u32, children: bool };
+
+/// The layer tree as the list shows it: each layer followed by its
+/// children, siblings top of the paint order first, and nothing inside a
+/// collapsed layer. A layer whose parent is missing is at the top level. A
+/// cycle of parents, which only a damaged file has, is broken where the
+/// walk first meets it, so every layer is listed once.
+fn treeRows(a: std.mem.Allocator, doc: *const Document, collapsed: *const std.AutoHashMapUnmanaged(Id, void)) std.mem.Allocator.Error![]Row {
+    const shapes = doc.shapes.items;
+    const n = shapes.len;
+    const none = std.math.maxInt(usize);
+    var at: std.AutoHashMapUnmanaged(Id, usize) = .empty;
+    try at.ensureTotalCapacity(a, @intCast(n));
+    for (shapes, 0..) |s, i| at.putAssumeCapacity(s.id, i);
+
+    // Each layer's children as a linked list, bottom of the paint order
+    // first, so pushing them in order pops the top one first.
+    const parent = try a.alloc(usize, n);
+    const first = try a.alloc(usize, n);
+    const last = try a.alloc(usize, n);
+    const next = try a.alloc(usize, n);
+    @memset(first, none);
+    @memset(next, none);
+    for (shapes, 0..) |s, i| {
+        parent[i] = if (s.parent) |pid| at.get(pid) orelse none else none;
+        if (parent[i] == i) parent[i] = none;
+        const p = parent[i];
+        if (p == none) continue;
+        if (first[p] == none) first[p] = i else next[last[p]] = i;
+        last[p] = i;
+    }
+
+    const seen = try a.alloc(bool, n);
+    @memset(seen, false);
+    var rows: std.ArrayList(Row) = try .initCapacity(a, n);
+    const Item = struct { index: usize, depth: u32, shown: bool };
+    var stack: std.ArrayList(Item) = .empty;
+    // Real top-level layers first; then whatever only a cycle reaches.
+    for ([_]bool{ true, false }) |roots_only| {
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            if (seen[i] or (roots_only and parent[i] != none)) continue;
+            seen[i] = true;
+            try stack.append(a, .{ .index = i, .depth = 0, .shown = true });
+            while (stack.pop()) |item| {
+                const s = shapes[item.index];
+                if (item.shown) rows.appendAssumeCapacity(.{ .id = s.id, .index = item.index, .depth = item.depth, .children = first[item.index] != none });
+                const open = item.shown and !collapsed.contains(s.id);
+                var ch = first[item.index];
+                while (ch != none) : (ch = next[ch]) {
+                    if (seen[ch]) continue;
+                    seen[ch] = true;
+                    try stack.append(a, .{ .index = ch, .depth = item.depth + 1, .shown = open });
+                }
+            }
+        }
+    }
+    return rows.items;
+}
+
+/// The layers whose names contain `query`, ignoring case, top first.
+fn matchingRows(a: std.mem.Allocator, doc: *const Document, query: []const u8) std.mem.Allocator.Error![]Row {
+    var rows: std.ArrayList(Row) = .empty;
+    var i = doc.shapes.items.len;
+    while (i > 0) {
+        i -= 1;
+        const s = doc.shapes.items[i];
+        if (std.ascii.findIgnoreCase(s.name, query) != null) try rows.append(a, .{ .id = s.id, .index = i, .depth = 0, .children = false });
+    }
+    return rows.items;
+}
+
+
 fn selectFromList(c: *ui.Context, doc: *Document, id: Id) void {
     if (c.input.adding()) {
         doc.toggleSelected(id) catch |e| report(e);
@@ -600,6 +786,17 @@ fn iconButtonRotated(c: *ui.Context, name: []const u8, tip: []const u8, enabled:
     ui.end(c);
     ui.tooltip(c, b, tip, .{});
     return enabled and hit.clicked;
+}
+
+/// "Focus in layer view", the width of the inspector.
+fn focusButton(c: *ui.Context) bool {
+    const b = c.open(.{ .direction = .row, .width = .fill, .height = .{ .px = theme.row_height }, .padding = .xy(10, 0), .gap = 8, .align_items = .center, .radius = theme.radius, .background = theme.input_bg }, null);
+    const hit = c.interact(b, .{});
+    if (hit.hovered) c.node(b).style.background = theme.hover_bg;
+    ui.icon(c, "list.bullet", .{ .size = 13, .color = if (hit.hovered) theme.text else theme.muted });
+    ui.text(c, "Focus in layer view", .{ .size = theme.font_size, .color = theme.text });
+    ui.end(c);
+    return hit.clicked;
 }
 
 /// A small toggle on a layer row: bright when on, faint on the row's hover.
@@ -769,7 +966,7 @@ const Host = struct {
 
     fn deinit(t: *ui.Tester, h: *Host) void {
         t.deinit();
-        h.panels.deinit();
+        h.panels.deinit(testing.allocator);
         h.doc.deinit();
         h.source.destroy();
     }
@@ -1172,4 +1369,222 @@ test "a search that matches nothing says so, and Escape clears it" {
     t.settle(0.2);
     try testing.expect(t.hasText("Moon"));
     try testing.expect(!t.hasText("No matching layers"));
+}
+
+test "the layer tree nests children under their parent, top first, and skips collapsed contents" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    // Paint order, bottom first. 7's parent is gone; 8 and 9 are each
+    // other's parent, as only a damaged file has.
+    _ = try d.insert(.{ .id = 1, .kind = .rect, .name = "Frame", .x = 0, .y = 0, .w = 1, .h = 1 });
+    _ = try d.insert(.{ .id = 2, .kind = .rect, .name = "Back", .x = 0, .y = 0, .w = 1, .h = 1, .parent = 1 });
+    _ = try d.insert(.{ .id = 3, .kind = .rect, .name = "Top", .x = 0, .y = 0, .w = 1, .h = 1 });
+    _ = try d.insert(.{ .id = 4, .kind = .rect, .name = "Group", .x = 0, .y = 0, .w = 1, .h = 1, .parent = 1 });
+    _ = try d.insert(.{ .id = 5, .kind = .text, .name = "Label", .x = 0, .y = 0, .w = 1, .h = 1, .parent = 4 });
+    _ = try d.insert(.{ .id = 6, .kind = .rect, .name = "Front", .x = 0, .y = 0, .w = 1, .h = 1, .parent = 1 });
+    _ = try d.insert(.{ .id = 7, .kind = .rect, .name = "Orphan", .x = 0, .y = 0, .w = 1, .h = 1, .parent = 99 });
+    _ = try d.insert(.{ .id = 8, .kind = .rect, .name = "A", .x = 0, .y = 0, .w = 1, .h = 1, .parent = 9 });
+    _ = try d.insert(.{ .id = 9, .kind = .rect, .name = "B", .x = 0, .y = 0, .w = 1, .h = 1, .parent = 8 });
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var collapsed: std.AutoHashMapUnmanaged(Id, void) = .empty;
+    defer collapsed.deinit(testing.allocator);
+
+    const Want = struct { id: Id, depth: u32, children: bool };
+    const all = [_]Want{
+        .{ .id = 7, .depth = 0, .children = false },
+        .{ .id = 3, .depth = 0, .children = false },
+        .{ .id = 1, .depth = 0, .children = true },
+        .{ .id = 6, .depth = 1, .children = false },
+        .{ .id = 4, .depth = 1, .children = true },
+        .{ .id = 5, .depth = 2, .children = false },
+        .{ .id = 2, .depth = 1, .children = false },
+        // The cycle comes last, entered at its top layer.
+        .{ .id = 9, .depth = 0, .children = true },
+        .{ .id = 8, .depth = 1, .children = true },
+    };
+    var rows = try treeRows(arena.allocator(), &d, &collapsed);
+    try testing.expectEqual(all.len, rows.len);
+    for (all, rows) |w, r| {
+        try testing.expectEqual(w.id, r.id);
+        try testing.expectEqual(w.depth, r.depth);
+        try testing.expectEqual(w.children, r.children);
+        try testing.expectEqual(d.indexOf(w.id).?, r.index);
+    }
+
+    // Collapsing Group hides Label only; collapsing Frame hides everything
+    // in it, and Group stays collapsed inside.
+    try collapsed.put(testing.allocator, 4, {});
+    rows = try treeRows(arena.allocator(), &d, &collapsed);
+    try testing.expectEqual(all.len - 1, rows.len);
+    for (rows) |r| try testing.expect(r.id != 5);
+    try collapsed.put(testing.allocator, 1, {});
+    rows = try treeRows(arena.allocator(), &d, &collapsed);
+    const ids = [_]Id{ 7, 3, 1, 9, 8 };
+    try testing.expectEqual(ids.len, rows.len);
+    for (ids, rows) |id, r| try testing.expectEqual(id, r.id);
+}
+
+/// A large design for the layer tree: 30 screens, each eight layers deep
+/// at most, so the list scrolls far past its height. "Target" sits five levels
+/// down in Screen 0, the bottom of the paint order and so the end of the
+/// list; "Aside 0" beside it holds "Aside item 0".
+fn nestedDesign(h: *Host) !void {
+    var buf: [32]u8 = undefined;
+    for (0..30) |k| {
+        const screen = try h.doc.insert(.{ .id = 0, .kind = .rect, .name = try std.mem.print(&buf, "Screen {d}", .{k}), .x = 0, .y = 0, .w = 100, .h = 100 });
+        const aside = try h.doc.insert(.{ .id = 0, .kind = .rect, .name = try std.mem.print(&buf, "Aside {d}", .{k}), .x = 0, .y = 0, .w = 10, .h = 10, .parent = screen });
+        _ = try h.doc.insert(.{ .id = 0, .kind = .rect, .name = try std.mem.print(&buf, "Aside item {d}", .{k}), .x = 0, .y = 0, .w = 5, .h = 5, .parent = aside });
+        var parent = screen;
+        for ([_][]const u8{ "Body", "Group", "Card", "Row" }) |level| {
+            parent = try h.doc.insert(.{ .id = 0, .kind = .rect, .name = try std.mem.print(&buf, "{s} {d}", .{ level, k }), .x = 0, .y = 0, .w = 50, .h = 50, .parent = parent });
+        }
+        const leaf = if (k == 0) "Target" else try std.mem.print(&buf, "Leaf {d}", .{k});
+        _ = try h.doc.insert(.{ .id = 0, .kind = .text, .name = leaf, .x = 0, .y = 0, .w = 20, .h = 10, .parent = parent });
+    }
+    h.doc.clearHistory();
+}
+
+/// Opens Host on `nestedDesign` with nothing selected.
+fn openNested(t: *ui.Tester, h: *Host) !void {
+    h.* = .{ .doc = Document.init(testing.allocator), .source = try source.Source.create(testing.allocator) };
+    try nestedDesign(h);
+    try t.init(testing.allocator, .init(h, Host.view), .{ .width = 900, .height = 640 });
+    t.settle(0.2);
+}
+
+/// Whether layer `name`'s row shows whole between the search field and
+/// the arrange bar.
+fn rowInView(t: *ui.Tester, name: []const u8) bool {
+    const r = t.findText(name) orelse return false;
+    const search = t.findText("Search layers") orelse return false;
+    const bar = findIcon(t, "trash") orelse return false;
+    return r.x < theme.layers_width and r.y >= search.y + search.h and r.y + r.h <= bar.y;
+}
+
+/// Whether the layer list builds a row for `name`, in view or not.
+fn inList(t: *ui.Tester, name: []const u8) bool {
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .text => |tx| if (std.mem.eql(u8, tx.str, name) and n.rect.x < theme.layers_width) return true,
+        else => {},
+    };
+    return false;
+}
+
+/// Clicks the chevron on layer `name`'s row.
+fn toggleRow(t: *ui.Tester, name: []const u8) !void {
+    const r = t.findText(name) orelse return error.TestNoRow;
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .icon => |i| if ((std.mem.eql(u8, i.name, "chevron.down") or std.mem.eql(u8, i.name, "chevron.right")) and
+            n.rect.y < r.y + r.h and n.rect.y + n.rect.h > r.y and n.rect.x < r.x)
+        {
+            clickAt(t, n.rect);
+            t.settle(0.2);
+            return;
+        },
+        else => {},
+    };
+    return error.TestNoChevron;
+}
+
+fn listOffset(t: *ui.Tester) f32 {
+    var most: f32 = 0;
+    var it = t.ctx.scroll.valueIterator();
+    while (it.next()) |v| most = @max(most, v.*);
+    return most;
+}
+
+test "a layer selected elsewhere opens its frames and scrolls into view, other collapsed frames stay shut" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try openNested(&t, &h);
+    defer Host.deinit(&t, &h);
+
+    // The tree: Screen 29 on top, children indented under their frame.
+    try testing.expect(rowInView(&t, "Screen 29"));
+    try testing.expect(rowInView(&t, "Aside 29"));
+    try testing.expect(t.findText("Aside 29").?.x > t.findText("Screen 29").?.x);
+    try testing.expect(!inList(&t, "Target"));
+
+    // Collapse an unrelated screen, and Target's own frames, top down.
+    try toggleRow(&t, "Screen 29");
+    try testing.expect(!inList(&t, "Aside 29"));
+    h.panels.collapsed.put(testing.allocator, h.id("Screen 0"), {}) catch unreachable;
+    h.panels.collapsed.put(testing.allocator, h.id("Card 0"), {}) catch unreachable;
+    h.panels.collapsed.put(testing.allocator, h.id("Aside 0"), {}) catch unreachable;
+    t.settle(0.2);
+
+    // The canvas selects Target.
+    try h.doc.select(h.id("Target"));
+    t.settle(0.3);
+    try testing.expect(rowInView(&t, "Target"));
+    try testing.expect(rowInView(&t, "Row 0"));
+    try testing.expect(t.findText("Target").?.x > t.findText("Row 0").?.x);
+    try testing.expect(!h.panels.collapsed.contains(h.id("Screen 0")) and !h.panels.collapsed.contains(h.id("Card 0")));
+    // Only Target's ancestors opened.
+    try testing.expect(h.panels.collapsed.contains(h.id("Screen 29")) and h.panels.collapsed.contains(h.id("Aside 0")));
+    try testing.expect(!inList(&t, "Aside item 0"));
+
+    // The list scrolls freely afterwards: it does not snap back to Target.
+    const revealed = listOffset(&t);
+    const target = t.findText("Target").?;
+    t.scroll(target.x, target.y, 20000);
+    t.settle(0.5);
+    try testing.expect(listOffset(&t) < revealed);
+    try testing.expect(rowInView(&t, "Screen 29"));
+    try testing.expect(!inList(&t, "Target"));
+    t.settle(0.5);
+    try testing.expect(!inList(&t, "Target"));
+}
+
+test "Focus in layer view shows the row again after scrolling away and collapsing its frame" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try openNested(&t, &h);
+    defer Host.deinit(&t, &h);
+    try toggleRow(&t, "Screen 29");
+
+    try h.doc.select(h.id("Target"));
+    t.settle(0.3);
+    try testing.expect(rowInView(&t, "Target"));
+    // Collapse Screen 0 around it, which scrolls it out of the list, and
+    // scroll to the top.
+    try toggleRow(&t, "Screen 0");
+    try testing.expect(!inList(&t, "Target"));
+    const s0 = t.findText("Screen 0").?;
+    t.scroll(s0.x, s0.y, 20000);
+    t.settle(0.5);
+    try testing.expect(!inList(&t, "Target") and !inList(&t, "Screen 0"));
+    // A search that leaves Target out.
+    try t.clickText("Search layers");
+    t.typeText("Leaf");
+    t.settle(0.2);
+    try testing.expect(!inList(&t, "Target"));
+
+    try t.clickText("Focus in layer view");
+    t.settle(0.3);
+    try testing.expect(rowInView(&t, "Target"));
+    try testing.expect(h.panels.layers_request); // the app opens Layers
+    try testing.expectEqualStrings("", h.panels.search.text());
+    try testing.expect(h.panels.collapsed.contains(h.id("Screen 29")));
+    try testing.expectEqual(h.id("Target"), h.doc.primarySelected().?.id);
+}
+
+test "a layer clicked in the list keeps the list where it is" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try openNested(&t, &h);
+    defer Host.deinit(&t, &h);
+    const r = t.findText("Screen 28").?;
+    t.scroll(r.x, r.y, -300);
+    t.settle(0.5);
+    const before = listOffset(&t);
+    try testing.expect(before > 0);
+    // The lowest row in view, partly hidden: clicking selects without a jump.
+    const bar = findIcon(&t, "trash").?;
+    t.click(150, bar.y - 40);
+    t.settle(0.3);
+    try testing.expect(h.doc.primarySelected() != null);
+    try testing.expectEqual(before, listOffset(&t));
 }
