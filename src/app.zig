@@ -38,9 +38,12 @@ pub const App = struct {
     /// The authored structure of the design, which saving writes back.
     source: *storage.Source,
     cv: canvas.Canvas = .{},
-    /// How many lines each wrapping text lays out into, by what decides
-    /// it, for auto layout (`reflow.zig`), which runs every frame.
-    lines_cache: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// What painting the canvas keeps from frame to frame, such as text
+    /// laid out, which auto layout (`reflow.zig`) reads too.
+    render_cache: render.Cache,
+    /// The design and revision auto layout last laid out, once fonts
+    /// measure: until either changes, it would lay them out the same.
+    laid_out: ?[2]u64 = null,
     panels: panels_mod.Panels = .{},
     layers_open: bool = false,
     inspector_open: bool = false,
@@ -90,7 +93,7 @@ pub const App = struct {
     pub fn init(gpa: std.mem.Allocator, io: std.Io) !App {
         var doc = try Document.example(gpa);
         errdefer doc.deinit();
-        return .{ .gpa = gpa, .io = io, .git_io = io, .doc = doc, .source = try storage.newSource(gpa) };
+        return .{ .gpa = gpa, .io = io, .git_io = io, .doc = doc, .source = try storage.newSource(gpa), .render_cache = .init(gpa) };
     }
 
     pub fn deinit(s: *App) void {
@@ -100,7 +103,7 @@ pub const App = struct {
         s.text_buf.deinit();
         s.changes.deinit(s.gpa);
         s.chat.deinit(s.gpa);
-        s.lines_cache.deinit(s.gpa);
+        s.render_cache.deinit();
         if (s.path) |p| s.gpa.free(p);
         if (s.import_name) |n| s.gpa.free(n);
         if (s.next_mode) |m| s.gpa.free(m);
@@ -163,29 +166,15 @@ pub const App = struct {
             c: *ui.Context,
             fn layout(ctx: *const anyopaque, a: std.mem.Allocator, sh: *const document.Shape) std.mem.Allocator.Error!reflow_mod.Laid {
                 const x: *const @This() = @ptrCast(@alignCast(ctx));
-                // Marks depend on other layers: laid out afresh each time.
-                if (std.mem.find(u8, sh.text, "{{") != null) return render.textLayout(x.c, &x.app.doc, a, sh);
-                var h: std.hash.Wyhash = .init(0);
-                inline for (.{ "text", "font_family", "strong_family" }) |f| {
-                    h.update(@field(sh, f));
-                    h.update(&.{0});
-                }
-                inline for (.{ "w", "font_size", "font_weight", "letter_spacing", "line_height", "strong_weight", "strong_size", "underline_thickness", "text_indent" }) |f|
-                    h.update(std.mem.asBytes(&@field(sh, f)));
-                h.update(&.{ @intFromBool(sh.italic), @intFromEnum(sh.wrap_style) });
-                const key = h.final();
-                const cache = &x.app.lines_cache;
-                if (cache.get(key)) |n| return .{ .lines = n };
-                const laid = try render.textLayout(x.c, &x.app.doc, a, sh);
-                // Fonts only measure once text has been drawn.
-                if (!x.c.text_warmed) return laid;
-                if (cache.count() > 1 << 16) cache.clearRetainingCapacity();
-                cache.put(x.app.gpa, key, @intCast(laid.lines)) catch {};
-                return laid;
+                return render.textLayout(x.c, &x.app.doc, &x.app.render_cache, a, sh);
             }
         };
+        const now: [2]u64 = .{ s.design, s.doc.revision };
+        if (s.laid_out) |done| if (std.mem.eql(u64, &done, &now)) return;
         const ctx: Ctx = .{ .app = s, .c = c };
-        _ = reflow_mod.apply(&s.doc, c.alloc(), .{ .ctx = &ctx, .layout = Ctx.layout }) catch {};
+        _ = reflow_mod.apply(&s.doc, c.alloc(), .{ .ctx = &ctx, .layout = Ctx.layout }) catch return;
+        // Until fonts measure, the next frame may lay text out otherwise.
+        s.laid_out = if (c.text_warmed) now else null;
     }
 
     // ---- view -------------------------------------------------------------
@@ -454,7 +443,7 @@ pub const App = struct {
             fb.measure = .{};
         }
 
-        render.paint(c, &s.doc, &s.cv, fb, .{});
+        render.paint(c, &s.doc, &s.cv, fb, .{}, &s.render_cache);
         const label = ui.div(c).absolute().offset(s.cv.pan.x, s.cv.pan.y - 21).w(s.doc.width * s.cv.zoom).clip();
         ui.text(c, stem(s.fileName()), .{ .size = 13, .color = theme.muted, .truncate = .ellipsis });
         label.end();

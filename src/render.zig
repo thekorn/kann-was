@@ -47,13 +47,14 @@ const min_text_size = 1;
 /// Paints `doc` as `view` shows it, with the hover, selection, handles and
 /// marquee from `fb`. Fills its parent; wrap it in whatever takes the
 /// pointer. The text shape in `fb.edit_text` is left out, for the editor's
-/// text field to sit in its place.
-pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.Canvas, fb: canvas.Feedback, th: Theme) void {
+/// text field to sit in its place. Shapes off screen are left out too.
+pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.Canvas, fb: canvas.Feedback, th: Theme, cache: *Cache) void {
     const root = ui.div(c).sizeFull().clip().bg(th.backdrop).gradient(theme.canvas_bottom);
     defer root.end();
     // Vectors and pictures up to the window's size, several at once.
     ui.imageLimits(c, .{ .picture_side = 4096, .atlas_side = 8192, .decoded_bytes = 64 << 20 });
-    var p: Painter = .{ .c = c, .doc = doc, .view = view, .px = 1 / c.scale, .visible = .{ .w = c.size.w, .h = c.size.h } };
+    cache.trim();
+    var p: Painter = .{ .c = c, .doc = doc, .view = view, .cache = cache, .px = 1 / c.scale, .visible = .{ .w = c.size.w, .h = c.size.h } };
 
     p.artboard(doc, th);
     // Out of memory: nothing is clipped this frame.
@@ -62,6 +63,8 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     const shown = doc.shown(c.alloc()) catch &.{};
     for (doc.shapes.items, 0..) |*s, i| {
         if (!s.visible or (i < shown.len and !shown[i])) continue;
+        // Text is culled once laid out, as it can run past its box.
+        if (s.kind != .text and p.offscreen(s)) continue;
         p.clipTo(if (i < clips.len) clips[i] else null);
         switch (s.kind) {
             .rect => p.rectShape(s),
@@ -135,10 +138,8 @@ const TextMeasure = struct {
 /// How text shape `s` lays out in its fonts, at its own size: its lines
 /// and where they leave room for marks, for auto layout (`reflow.zig`).
 /// Allocates with `a`.
-pub fn textLayout(c: *ui.Context, doc: *const document.Document, a: std.mem.Allocator, s: *const document.Shape) std.mem.Allocator.Error!reflow.Laid {
-    const styles = textStyles(s.*, 1);
-    const m: TextMeasure = .{ .c = c, .styles = &styles, .doc = doc, .shape = s };
-    const lines = try text_layout.layout(c.alloc(), s.*, s.w, s.text_indent, m.measure());
+pub fn textLayout(c: *ui.Context, doc: *const document.Document, cache: *Cache, a: std.mem.Allocator, s: *const document.Shape) std.mem.Allocator.Error!reflow.Laid {
+    const lines = cache.lines(c, doc, s) orelse return error.OutOfMemory;
     var marks: std.ArrayList(reflow.MarkAt) = .empty;
     var shift = s.firstLineShift();
     for (lines, 0..) |line, i| {
@@ -154,10 +155,113 @@ pub fn textLayout(c: *ui.Context, doc: *const document.Document, a: std.mem.Allo
     return .{ .lines = lines.len, .marks = try marks.toOwnedSlice(a) };
 }
 
+/// What painting worked out once and keeps from frame to frame, so a
+/// frame that only pans or zooms doesn't do it again: text laid out at its
+/// own size, vectors' SVG documents, and pictures' decoded bytes. Each is
+/// found by what decides it, so an edit finds a new one. Kept by the
+/// editor and given to `paint` every frame.
+pub const Cache = struct {
+    arena: std.heap.ArenaAllocator,
+    /// Lines at the shape's own size, by what decides them (`textKey`).
+    texts: std.AutoHashMapUnmanaged(u64, []const text_layout.Line) = .empty,
+    /// Vector SVG documents, by what they draw (`vectorShape`).
+    vectors: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+    /// Pictures, by the address of their data URL, which the document
+    /// keeps once (`Document.images`) for as long as it is open.
+    pictures: std.AutoHashMapUnmanaged(usize, Picture) = .empty,
+
+    const Picture = struct {
+        /// The length of the URL and the hash of its end, which tell it from
+        /// another kept at the same address once the first is gone.
+        len: usize,
+        tail: u64,
+        key: []const u8,
+        bytes: []const u8,
+    };
+
+    /// Kept up to this much, then all let go to be made again as needed.
+    const budget = 128 << 20;
+
+    pub fn init(gpa: std.mem.Allocator) Cache {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(cache: *Cache) void {
+        cache.arena.deinit();
+    }
+
+    /// Lets everything go once it holds more than `budget`; only between
+    /// frames, as what a frame drew points into it.
+    fn trim(cache: *Cache) void {
+        if (cache.arena.queryCapacity() <= budget) return;
+        _ = cache.arena.reset(.retain_capacity);
+        cache.texts = .empty;
+        cache.vectors = .empty;
+        cache.pictures = .empty;
+    }
+
+    /// The lines of text shape `s` at its own size, as auto layout and
+    /// the canvas at every zoom break them. A text with inline marks is
+    /// laid out afresh each time, as its room depends on other layers.
+    /// Null when out of memory.
+    fn lines(cache: *Cache, c: *ui.Context, doc: *const document.Document, s: *const document.Shape) ?[]const text_layout.Line {
+        const marked = std.mem.find(u8, s.text, "{{") != null;
+        const key = textKey(s);
+        if (!marked) if (cache.texts.get(key)) |kept| return kept;
+        const styles = textStyles(s.*, 1);
+        const m: TextMeasure = .{ .c = c, .styles = &styles, .doc = doc, .shape = s };
+        const laid = text_layout.layout(c.alloc(), s.*, s.w, s.text_indent, m.measure()) catch return null;
+        // Fonts only measure once text has been drawn: kept from then on.
+        if (marked or !c.text_warmed) return laid;
+        const a = cache.arena.allocator();
+        const kept = a.alloc(text_layout.Line, laid.len) catch return laid;
+        for (laid, kept) |line, *k| {
+            const segments = a.alloc(text_layout.Segment, line.segments.len) catch return laid;
+            for (line.segments, segments) |seg, *sg| {
+                sg.* = seg;
+                // Its own copy: the shape's text may change or go.
+                sg.text = a.dupe(u8, seg.text) catch return laid;
+            }
+            k.* = .{ .segments = segments, .w = line.w };
+        }
+        cache.texts.put(a, key, kept) catch return laid;
+        return kept;
+    }
+
+    /// The bytes of the picture at data URL `url` and the key it is drawn
+    /// by; null when it isn't a base64 data URL.
+    fn picture(cache: *Cache, url: []const u8) ?Picture {
+        const tail = std.hash.Wyhash.hash(0, url[url.len - @min(url.len, 64) ..]);
+        const at = @intFromPtr(url.ptr);
+        if (cache.pictures.get(at)) |pic| if (pic.len == url.len and pic.tail == tail) return pic;
+        const a = cache.arena.allocator();
+        const bytes = decodeDataUrl(a, url) orelse return null;
+        const key = a.print("kann-was-image-{x}", .{std.hash.Wyhash.hash(0, url)}) catch return null;
+        const pic: Picture = .{ .len = url.len, .tail = tail, .key = key, .bytes = bytes };
+        cache.pictures.put(a, at, pic) catch {};
+        return pic;
+    }
+};
+
+/// What decides how text shape `s` lays out (`text_layout.zig`) at its own
+/// size, in its fonts.
+fn textKey(s: *const document.Shape) u64 {
+    var h: std.hash.Wyhash = .init(0);
+    inline for (.{ "text", "font_family", "strong_family" }) |f| {
+        h.update(@field(s, f));
+        h.update(&.{0});
+    }
+    inline for (.{ "w", "font_size", "font_weight", "letter_spacing", "line_height", "strong_weight", "strong_size", "underline_thickness", "text_indent" }) |f|
+        h.update(std.mem.asBytes(&@field(s, f)));
+    h.update(&.{ @intFromBool(s.italic), @intFromBool(s.wrap), @intFromEnum(s.wrap_style) });
+    return h.final();
+}
+
 const Painter = struct {
     c: *ui.Context,
     doc: *const document.Document,
     view: *const canvas.Canvas,
+    cache: *Cache,
     /// One device pixel, in points.
     px: f32,
     /// The layer shapes go into. Null after a text shape, so the next shape
@@ -238,6 +342,19 @@ const Painter = struct {
 
     fn screenBox(p: *const Painter, s: *const document.Shape) ui.Rect {
         return p.snapRect(upright(p.view.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h })));
+    }
+
+    /// Whether nothing of shape `s` (not text), its stroke and shadow
+    /// included, lands on screen.
+    fn offscreen(p: *const Painter, s: *const document.Shape) bool {
+        const z = p.view.zoom;
+        // A vector's stroke is centered on its outline; a shadow spreads
+        // by its blur.
+        var m = s.stroke_width * z + 2;
+        if (s.shadow != null) m += (2 * s.shadow_blur + @max(@abs(s.shadow_x), @abs(s.shadow_y))) * z;
+        const r = upright(p.view.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h }));
+        const out = intersect(.{ .x = r.x - m, .y = r.y - m, .w = r.w + 2 * m, .h = r.h + 2 * m }, .{ .w = p.c.size.w, .h = p.c.size.h });
+        return out.w <= 0 or out.h <= 0;
     }
 
     fn artboard(p: *Painter, doc: *const document.Document, th: Theme) void {
@@ -421,8 +538,9 @@ const Painter = struct {
     fn image(p: *Painter, s: *const document.Shape, r: ui.Rect, radius: f32) bool {
         const screen: ui.Rect = .{ .x = r.x + p.origin.x, .y = r.y + p.origin.y, .w = r.w, .h = r.h };
         if (intersect(screen, p.visible).w <= 0 or r.w < 1 or r.h < 1) return true;
-        const bytes = decodeDataUrl(p.c.alloc(), s.image) orelse return false;
-        const key = p.c.print("kann-was-image-{x}", .{std.hash.Wyhash.hash(0, s.image)});
+        const pic = p.cache.picture(s.image) orelse return false;
+        const key = pic.key;
+        const bytes = pic.bytes;
         const size = ui.imageSize(p.c, key, bytes) orelse return false;
         const fill = color(s.fill, s.opacity);
         if (fill.a > 0) {
@@ -487,10 +605,26 @@ const Painter = struct {
         if (in_view.w <= 0 or in_view.h <= 0) return;
         const shown = p.snapRect(in_view);
 
-        var out: std.Io.Writer.Allocating = .init(p.c.alloc());
-        writeVectorSvg(&out.writer, s, .box(0, 0, sb.w, sb.h), z, .{ shown.x - sb.x, shown.y - sb.y, shown.w, shown.h }, fill, stroke, shadowed) catch return;
-        const svg_text = out.written();
-        const key = p.c.print("kann-was-vector-{x}", .{std.hash.Wyhash.hash(0, svg_text)});
+        const view: [4]f32 = .{ shown.x - sb.x, shown.y - sb.y, shown.w, shown.h };
+        // Found by what it draws, so it is written only when that changes.
+        var h: std.hash.Wyhash = .init(0);
+        h.update(s.path);
+        h.update(std.mem.asBytes(&[_]f32{ sb.w, sb.h, z, view[0], view[1], view[2], view[3], s.stroke_width, s.stroke_dash, s.stroke_gap, s.shadow_x, s.shadow_y, s.shadow_blur }));
+        for ([_]?document.Color{ s.fill, s.stroke, s.shadow }) |col| {
+            const v = col orelse document.Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
+            h.update(&.{ @intFromBool(col != null), v.r, v.g, v.b, v.a });
+        }
+        h.update(&.{ @intFromBool(fill), @intFromBool(stroke), @intFromBool(shadowed), @intFromBool(s.stroke_round) });
+        const hash = h.final();
+        const svg_text = p.cache.vectors.get(hash) orelse made: {
+            const a = p.cache.arena.allocator();
+            var out: std.Io.Writer.Allocating = .init(a);
+            writeVectorSvg(&out.writer, s, .box(0, 0, sb.w, sb.h), z, view, fill, stroke, shadowed) catch return;
+            const text = out.toOwnedSlice() catch return;
+            p.cache.vectors.put(a, hash, text) catch {};
+            break :made text;
+        };
+        const key = p.c.print("kann-was-vector-{x}", .{hash});
         const holder = p.place(shown.x, shown.y);
         defer holder.end();
         _ = ui.svg(p.c, .{ .key = key, .bytes = svg_text, .width = shown.w, .height = shown.h, .opacity = std.math.clamp(s.opacity, 0, 1) });
@@ -525,7 +659,6 @@ const Painter = struct {
         const size = s.font_size * p.view.zoom;
         if (size < min_text_size or s.text.len == 0) return;
         const r = upright(p.view.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h }));
-        p.cv = null;
         // As SVG export lays it out (`text_layout.zig`): a line per `\n`
         // and, when it wraps, where words no longer fit; lines
         // `line_height` × size apart from the box's top, each anchored at
@@ -543,31 +676,55 @@ const Painter = struct {
         // them (`reflow.zig`), so they break alike at every zoom and inline
         // marks find their room; then drawn at the zoom.
         const z = p.view.zoom;
-        const unit = textStyles(s.*, 1);
-        const m: TextMeasure = .{ .c = p.c, .styles = &unit, .doc = p.doc, .shape = s };
-        const lines = text_layout.layout(p.c.alloc(), s.*, s.w, s.text_indent, m.measure()) catch return;
+        const lines = p.cache.lines(p.c, p.doc, s) orelse return;
+        const m: TextMeasure = .{ .c = p.c, .styles = &styles, .doc = p.doc, .shape = s };
         const under: ui.Color = if (s.underline_color != null) color(s.underline_color, s.opacity) else styles[0].color.?;
         const anchor = switch (s.text_align) {
             .left => r.x,
             .center => r.x + r.w / 2,
             .right => r.x + r.w,
         };
+        var shift = s.firstLineShift() * z;
+        // Nothing to draw when all its lines are off screen, with a line's
+        // and a letter's room around them for what glyphs reach past.
+        const line_height = @max(style.line_height, strong.line_height);
+        var reach = size + @abs(shift);
+        for (lines) |line| reach = @max(reach, line.w * z + size + @abs(shift));
+        const bounds: ui.Rect = .{
+            .x = anchor - reach,
+            .y = r.y - line_height,
+            .w = 2 * reach,
+            .h = (@as(f32, @floatFromInt(lines.len)) + 2) * line_height,
+        };
+        const in_view = intersect(bounds, p.visible);
+        if (in_view.w <= 0 or in_view.h <= 0) return;
+        p.cv = null;
         var y = r.y;
-        var shift = s.firstLineShift() * p.view.zoom;
         for (lines) |line| {
             defer {
                 y += style.line_height;
                 shift = 0;
             }
+            if (y + line_height < p.visible.y or y - line_height > p.visible.y + p.visible.h) continue;
+            // Where lines break is the design's, but glyphs' widths don't
+            // scale exactly with their size: each segment is placed by its
+            // width at this one, a mark's room by its own.
+            const xs = p.c.alloc().alloc(f32, line.segments.len + 1) catch return;
+            xs[0] = 0;
+            for (line.segments, 0..) |seg, k| {
+                const sw = if (seg.mark) seg.w * z else TextMeasure.width(&m, seg.text, seg.strong);
+                xs[k + 1] = xs[k] + sw;
+            }
+            const w = xs[line.segments.len];
             const x = shift + switch (s.text_align) {
                 .left => anchor,
-                .center => anchor - line.w * z / 2,
-                .right => anchor - line.w * z,
+                .center => anchor - w / 2,
+                .right => anchor - w,
             };
-            for (line.segments) |seg| {
+            for (line.segments, 0..) |seg, k| {
                 // A mark's room: the mark draws itself.
                 if (seg.mark) continue;
-                const holder = p.place(p.snap(x + seg.x * z), p.snap(y + if (seg.strong) strong_dy else 0));
+                const holder = p.place(p.snap(x + xs[k]), p.snap(y + if (seg.strong) strong_dy else 0));
                 defer holder.end();
                 ui.text(p.c, seg.text, styles[@intFromBool(seg.strong)]);
             }
@@ -575,16 +732,15 @@ const Painter = struct {
             // where they meet.
             var i: usize = 0;
             while (i < line.segments.len) {
-                const first = line.segments[i];
-                if (!first.underline) {
+                if (!line.segments[i].underline) {
                     i += 1;
                     continue;
                 }
-                var end = first.x + first.w;
+                const from = i;
                 i += 1;
-                while (i < line.segments.len and line.segments[i].underline) : (i += 1) end = line.segments[i].x + line.segments[i].w;
+                while (i < line.segments.len and line.segments[i].underline) i += 1;
                 const bar_y = y + baselineOf(p.c, style) + s.underline_offset * z;
-                const bar = p.local(.{ .x = x + first.x * z, .y = bar_y, .w = (end - first.x) * z, .h = @max(s.underline_thickness * p.view.zoom, p.px) });
+                const bar = p.local(.{ .x = x + xs[from], .y = bar_y, .w = xs[i] - xs[from], .h = @max(s.underline_thickness * z, p.px) });
                 quad(p.layer(), bar, under, transparent, 0, 0);
             }
         }
@@ -822,8 +978,9 @@ const testing = std.testing;
 const Scene = struct {
     doc: *document.Document,
     cam: canvas.Canvas,
+    cache: Cache = .init(testing.allocator),
     pub fn view(s: *Scene, c: *ui.Context) void {
-        paint(c, s.doc, &s.cam, s.cam.feedback(s.doc), .{});
+        paint(c, s.doc, &s.cam, s.cam.feedback(s.doc), .{}, &s.cache);
     }
 };
 
@@ -855,6 +1012,7 @@ test "shapes land on device pixels at a fractional zoom and pan, with handles in
     // Rect on screen: x 35.3 to 95.3, y 25.7 to 70.7; at 2x its edges snap
     // to 35.5 and 95.5, so device column 70 is all artboard, 71 all red.
     var s: Scene = .{ .doc = &doc, .cam = .{ .zoom = 1.5, .pan = .{ .x = 20.3, .y = 10.7 } } };
+    defer s.cache.deinit();
     var t: ui.Tester = undefined;
     try t.init(gpa, .init(&s, Scene.view), .{ .width = 240, .height = 160 });
     defer t.deinit();
@@ -895,6 +1053,7 @@ test "text keeps to one line per newline, anchored in its box, as SVG export lay
     _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 10, .y = 60, .w = 80, .h = 30, .text = "upper\nlower", .font_size = 10, .line_height = 1.5 });
 
     var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
     var t: ui.Tester = undefined;
     try t.init(gpa, .init(&s, Scene.view), .{ .width = 240, .height = 120 });
     defer t.deinit();
@@ -926,6 +1085,7 @@ test "a fill fades smoothly, row by row, along the edges it fades from, under a 
     _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 100, .y = 20, .w = 100, .h = 50, .fill = .hex(0x000000), .fade_left = 0.5, .stroke = .hex(0xFF0000), .stroke_width = 2 });
 
     var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
     var t: ui.Tester = undefined;
     try t.init(gpa, .init(&s, Scene.view), .{ .width = 240, .height = 140 });
     defer t.deinit();
@@ -965,6 +1125,7 @@ test "a text indent moves only the first line, by half when centered, in any fon
     _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 100, .y = 60, .w = 100, .h = 12, .text = "end", .font_size = 10, .text_align = .right, .text_indent = 30 });
 
     var s: Scene = .{ .doc = &doc, .cam = .{ .zoom = 2 } };
+    defer s.cache.deinit();
     var t: ui.Tester = undefined;
     try t.init(gpa, .init(&s, Scene.view), .{ .width = 480, .height = 200 });
     defer t.deinit();
@@ -988,6 +1149,7 @@ test "wrapped text breaks where words no longer fit, strong words in their weigh
     _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 10, .y = 60, .w = 200, .h = 12, .text = "**Topic** message", .font_size = 10, .strong_weight = 700 });
 
     var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
     var t: ui.Tester = undefined;
     try t.init(gpa, .init(&s, Scene.view), .{ .width = 240, .height = 120 });
     defer t.deinit();
@@ -1012,6 +1174,7 @@ test "wrapped text fits a box exactly as wide as its words, as a browser does" {
     const id = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 10, .y = 10, .w = 400, .h = 30, .text = words, .font_size = 10.3, .wrap = true });
 
     var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
     var t: ui.Tester = undefined;
     try t.init(gpa, .init(&s, Scene.view), .{ .width = 420, .height = 60 });
     defer t.deinit();
@@ -1037,6 +1200,7 @@ test "a gradient runs smoothly over its fill, as CSS draws it" {
     _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 130, .y = 20, .w = 60, .h = 100, .fill = .hex(0xFF0000), .gradient = "linear-gradient(transparent, #0000FF)" });
 
     var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
     var t: ui.Tester = undefined;
     try t.init(gpa, .init(&s, Scene.view), .{ .width = 240, .height = 140 });
     defer t.deinit();
@@ -1070,6 +1234,7 @@ test "a frame's backdrop blur blurs what lies under it, and only there, fading a
     _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 150, .y = 20, .w = 60, .h = 100, .backdrop_blur = 6, .fade_top = 1 });
 
     var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
     var t: ui.Tester = undefined;
     try t.init(gpa, .init(&s, Scene.view), .{ .width = 240, .height = 140 });
     defer t.deinit();

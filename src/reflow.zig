@@ -120,11 +120,30 @@ pub fn apply(d: *Document, a: Allocator, lines: Lines) Allocator.Error!bool {
         }
     }.deeper);
 
+    // Each shape's children, in paint order: `child` from `first[p]` to
+    // `first[p + 1]`, so each frame finds its own without a pass over
+    // every shape.
+    const first = try a.alloc(u32, n + 1);
+    defer a.free(first);
+    @memset(first, 0);
+    for (parent) |p| if (p) |pi| {
+        first[pi + 1] += 1;
+    };
+    for (1..n + 1) |i| first[i] += first[i - 1];
+    const child = try a.alloc(u32, first[n]);
+    defer a.free(child);
+    const fill = try a.dupe(u32, first[0..n]);
+    defer a.free(fill);
+    for (parent, 0..) |p, i| if (p) |pi| {
+        child[fill[pi]] = @intCast(i);
+        fill[pi] += 1;
+    };
+
     var kids: std.ArrayList(u32) = .empty;
     defer kids.deinit(a);
     for (frames.items) |f| {
         kids.clearRetainingCapacity();
-        for (parent, shapes, 0..) |p, k, i| if (p == f and !k.@"inline") try kids.append(a, @intCast(i));
+        for (child[first[f]..first[f + 1]]) |i| if (!shapes[i].@"inline") try kids.append(a, i);
         if (kids.items.len == 0) continue;
         std.mem.sort(u32, kids.items, top, struct {
             fn above(t: []const f32, x: u32, y: u32) bool {
