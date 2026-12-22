@@ -738,7 +738,9 @@ const Painter = struct {
         if (!fill and !stroke or s.path.len == 0) return;
 
         const z = p.view.zoom;
-        const sb = p.screenBox(s);
+        // Its edges snapped apart, the box could change size by a pixel
+        // from frame to frame as it moves (`shown` below).
+        const sb = if (p.rough) upright(p.view.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h })) else p.screenBox(s);
         // Room for a centered stroke and the shadow, in points.
         const half = if (stroke) s.stroke_width * z / 2 else 0;
         const spread = if (shadowed) s.shadow_blur * z + half else 0;
@@ -751,7 +753,24 @@ const Painter = struct {
         const whole: ui.Rect = .{ .x = sb.x + x0, .y = sb.y + y0, .w = x1 - x0, .h = y1 - y0 };
         const in_view = intersect(whole, p.visible);
         if (in_view.w <= 0 or in_view.h <= 0) return;
-        const shown = p.snapRect(in_view);
+        // NanoUI keeps a picture of each, by what it draws, in the atlas it
+        // shares with pictures. While the zoom moves, shapes move by parts
+        // of a pixel and past the window's edges every frame: placed as
+        // they fall and cut on a coarse grid of their own box, one picture
+        // then serves every frame of a step, instead of a new one a frame
+        // filling the atlas until NanoUI makes it larger, in one frame.
+        const shown = if (p.rough) roughly: {
+            const g = 64 * p.px;
+            var a = in_view.x - sb.x;
+            var b = in_view.y - sb.y;
+            var c = a + in_view.w;
+            var d = b + in_view.h;
+            a = if (a <= x0) x0 else @max(x0, @floor(a / g) * g);
+            b = if (b <= y0) y0 else @max(y0, @floor(b / g) * g);
+            c = if (c >= x1) x1 else @min(x1, @ceil(c / g) * g);
+            d = if (d >= y1) y1 else @min(y1, @ceil(d / g) * g);
+            break :roughly ui.Rect{ .x = sb.x + a, .y = sb.y + b, .w = c - a, .h = d - b };
+        } else p.snapRect(in_view);
 
         const view: [4]f32 = .{ shown.x - sb.x, shown.y - sb.y, shown.w, shown.h };
         // Found by what it draws, so it is written only when that changes.
@@ -1507,6 +1526,38 @@ test "a moving zoom builds each frame once, as shapes come into view" {
         s.cam.zoom /= 1.04;
         t.frame();
         try testing.expectEqual(@as(u32, 1), t.ctx.stats.passes);
+    }
+}
+
+test "a moving zoom draws each vector once a step, however its pan falls on pixels" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 400;
+    doc.height = 300;
+    // Between pixels, and past the window's right edge.
+    _ = try doc.insert(.{ .id = 0, .kind = .vector, .name = "", .x = 40.3, .y = 30.7, .w = 50.45, .h = 40.15, .path = "M0.5 0L1 0.5L0.5 1L0 0.5Z", .fill = .hex(0xFF0000) });
+    _ = try doc.insert(.{ .id = 0, .kind = .vector, .name = "", .x = 300.3, .y = 100.7, .w = 200.45, .h = 40.15, .path = "M0.5 0L1 0.5L0.5 1L0 0.5Z", .fill = .hex(0x0000FF) });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 400, .height = 300 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    // Within one step: the zoom and pan move by parts of a pixel.
+    s.cam.zoom = 1.1;
+    t.frame();
+    const step = s.cache.step.?;
+    const drawn = t.ctx.text.images.entries.count();
+    for (1..12) |i| {
+        const f: f32 = @floatFromInt(i);
+        s.cam.zoom = 1.1 + 0.003 * f;
+        s.cam.pan = .{ .x = -0.37 * f, .y = -0.29 * f };
+        t.frame();
+        try testing.expectEqual(step, s.cache.step.?);
+        try testing.expectEqual(drawn, t.ctx.text.images.entries.count());
     }
 }
 
