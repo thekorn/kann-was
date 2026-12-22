@@ -1,5 +1,11 @@
-; Token groups, the artboard and layers, nested as in the file, such as
-; `card = frame` > `actions = frame` > `confirm = frame : button`.
+; Imports, token groups, the artboard and layers, nested as in the file,
+; such as `card = frame` > `actions = frame` > `confirm = frame : button`.
+
+(import
+  "import" @context
+  path: (string) @name
+  "as"? @context
+  alias: (identifier)? @context) @item
 
 (token_group
   "export"? @context

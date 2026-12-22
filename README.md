@@ -214,7 +214,7 @@ What the editor can't keep yet is listed in the comments at the top of the desig
 
 ## Editing designs in Zed
 
-`editors/zed` is a [Zed](https://zed.dev) extension for version 2 `.kw` files, and `.kannwas` files from before. It highlights them with the Tree-sitter grammar in `tree-sitter-kannwas`, lists token groups and nested layers in the outline (⌘⇧O or Ctrl-Shift-O), matches and indents braces, and toggles `//` comments. With the language server `kannwas-lsp` it also shows a swatch next to every color, including token references such as `colors.accent`, previews colors in hovers and completions, completes properties, tokens, components and override blocks as you type, finds definitions and references, and reports the same errors the editor would refuse a file for.
+`editors/zed` is a [Zed](https://zed.dev) extension for version 2 `.kw` files, and `.kannwas` files from before. It highlights them with the Tree-sitter grammar in `tree-sitter-kannwas`, lists imports, token groups and nested layers in the outline (⌘⇧O or Ctrl-Shift-O), matches and indents braces, and toggles `//` comments. With the language server `kannwas-lsp` it also shows a swatch next to every color, including token references such as `colors.accent`, previews colors in hovers and completions, completes properties, tokens, components and override blocks as you type, finds definitions and references, and reports the same errors the editor would refuse a file for.
 
 The extension isn't in Zed's registry, so install it from your checkout as a dev extension. Zed doesn't need Rust for it:
 
