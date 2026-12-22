@@ -105,6 +105,16 @@ just run-app --verbose design.kannwas   # from a checkout
 
 Logs name files, folders and git's messages. They never hold a design's contents, a diff or a commit message. For the AI chat they say how a request went, such as "AI request sent with 2 earlier turns, 1 selected layers and 1 images" or "AI request failed: rate_limited". They never hold the API key, your messages, pasted images or the replies. With `--mcp` the editor prints the socket path either way.
 
+## Dev tools
+
+Start the desktop editor with `KANN_WAS_DEVTOOLS=1`, in a debug or release build, to show its frame rate above the bottom bar. The overlay is off by default:
+
+```sh
+KANN_WAS_DEVTOOLS=1 just run-app design.kannwas
+```
+
+It shows the frame rate and a timeline of the last 90 frames. A frame's time runs from when the editor starts building it to when it has painted it. Frames within the 60 FPS budget of 1000/60 ms are green, and longer ones are red, reaching past the line halfway up. The frame rate is 1000 divided by the average time of the last 30 frames, so higher is better, and the time the editor waits for input between frames never counts against it. The overlay takes no clicks, hover or scrolling: they reach the canvas under it.
+
 ## Web editor
 
 The editor also runs in the browser. The document and canvas logic are the same Zig code as the desktop app, compiled to WebAssembly (`src/wasm.zig`, with its JavaScript API in `web/bridge.js`). WebGL draws the canvas (`web/renderer.js`), and the toolbar, layers, inspector and status bar are HTML and JavaScript (`web/app.js`). The web editor keeps its fixed panels and opens the same example poster. It opens, saves and exports the same `.kannwas` and SVG files.

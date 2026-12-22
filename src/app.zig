@@ -16,6 +16,7 @@ const fig_import = @import("fig_import.zig");
 const git = @import("git.zig");
 const changes_mod = @import("changes.zig");
 const chat_mod = @import("chat.zig");
+const devtools_mod = @import("devtools.zig");
 const log = @import("log.zig").Scoped(.app);
 
 const Document = document.Document;
@@ -52,6 +53,8 @@ pub const App = struct {
     changes_open: bool = false,
     /// The AI chat, which turns what the user writes into edits.
     chat: chat_mod.Chat = .{},
+    /// The frame rate overlay, with KANN_WAS_DEVTOOLS=1; null otherwise.
+    devtools: ?devtools_mod.Devtools = null,
     /// Counts the designs shown in this window: a reply asked about one
     /// design never lands on the next, whose revisions and ids start afresh.
     design: u64 = 0,
@@ -180,6 +183,7 @@ pub const App = struct {
     // ---- view -------------------------------------------------------------
 
     pub fn view(s: *App, c: *ui.Context) void {
+        if (s.devtools) |*d| d.begin(ui.clock.now());
         c.theme = .light;
         c.theme.accent = theme.accent;
         c.theme.text = theme.text;
@@ -239,6 +243,21 @@ pub const App = struct {
             });
         }
         s.chat.panel(s, c, s.workspace);
+        // Above the bottom bar, at the canvas's left edge.
+        if (s.devtools) |*d| d.view(c, s.workspace.x + theme.margin, c.size.h - theme.toolbar_height - 2 * theme.margin - devtools_mod.height);
+    }
+
+    /// The editor's view, which ends each frame's time once it is painted
+    /// while the dev tools overlay is on.
+    pub fn uiView(s: *App) ui.View {
+        var v: ui.View = .init(s, view);
+        if (s.devtools != null) v.after_frame = struct {
+            fn call(p: *anyopaque, _: *ui.Context) void {
+                const app: *App = @ptrCast(@alignCast(p));
+                if (app.devtools) |*d| d.end(ui.clock.now());
+            }
+        }.call;
+        return v;
     }
 
     fn updateTitle(s: *App) void {

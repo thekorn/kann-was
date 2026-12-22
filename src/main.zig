@@ -5,6 +5,7 @@ const App = @import("app.zig").App;
 const mcp_desktop = @import("mcp_desktop.zig");
 const log = @import("log.zig");
 const openai = @import("openai.zig");
+const devtools = @import("devtools.zig");
 
 pub const panic = nanoui.panic;
 /// std.log, here and in nanoui, goes through log.zig, which writes errors
@@ -65,13 +66,14 @@ fn run(init: nanoui.Init) !void {
     if (ai) |*a| state.chat.client = a;
     state.git_io = git_io.io();
     if (design) |path| state.openPath(path);
+    if (devtools.enabled(env(minimal, devtools.env_key))) state.devtools = .{};
     state.window = try app.newWindow(.{
         .title = "kann-was",
         .width = 1360,
         .height = 860,
         .min_width = 700,
         .min_height = 400,
-        .content = .{ .view = .init(&state, App.view) },
+        .content = .{ .view = state.uiView() },
     });
     const server = if (mcp) startMcp(app.gpa, &state, minimal) else null;
     defer if (server) |s| s.stop();
