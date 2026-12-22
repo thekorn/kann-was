@@ -24,6 +24,10 @@ coverage *args:
 run-app *args:
     LD_LIBRARY_PATH="${KANN_WAS_LIBRARY_PATH:-}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" zig build run -- {{ args }}
 
+# Time the canvas's frames while it pans and zooms a design, offscreen, passing options on, such as --render, --json before.json or --compare before.json
+bench design *args:
+    LD_LIBRARY_PATH="${KANN_WAS_LIBRARY_PATH:-}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" zig build bench -Doptimize=ReleaseFast -- {{ design }} {{ args }}
+
 # Build the web editor and serve it at http://localhost:<port>
 run-web port="8000":
     zig build web

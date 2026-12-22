@@ -70,6 +70,21 @@ pub fn build(b: *std.Build) void {
     snapshot.addPassthruArgs();
     b.step("snapshot", "Render the editor offscreen to a PNG (-- out.png [design.kannwas])").dependOn(&snapshot.step);
 
+    // Frame times while the canvas pans and zooms, offscreen:
+    // `just bench design.kannwas`.
+    const bench_exe = b.addExecutable(.{
+        .name = "kann-was-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = imports,
+        }),
+    });
+    const bench = b.addRunArtifact(bench_exe);
+    bench.addPassthruArgs();
+    b.step("bench", "Time canvas frames while panning and zooming (-- design.kannwas [--render] [--json FILE] [--compare FILE])").dependOn(&bench.step);
+
     // The web editor: the document and canvas logic compiled to WebAssembly,
     // next to the JavaScript UI and WebGL renderer in web/. It is part of the
     // install step, so `zig build` catches a broken web build too. Serve
