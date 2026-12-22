@@ -248,8 +248,8 @@ pub const App = struct {
             });
         }
         s.chat.panel(s, c, s.workspace);
-        // Above the bottom bar, at the canvas's left edge.
-        if (s.devtools) |*d| d.view(c, s.workspace.x + theme.margin, c.size.h - theme.toolbar_height - 2 * theme.margin - devtools_mod.height);
+        // Above the bottom bar, at the canvas's left edge, until dragged.
+        if (s.devtools) |*d| d.view(c, .{ .x = s.workspace.x + theme.margin, .y = c.size.h - theme.toolbar_height - 2 * theme.margin - devtools_mod.height });
     }
 
     /// The editor's view, which ends each frame's time once it is painted

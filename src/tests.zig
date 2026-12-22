@@ -116,6 +116,36 @@ test "the hand tool pans without drawing and manual framing survives panel chang
     try std.testing.expect(state.cv.pan.x > 300);
 }
 
+test "the dev tools overlay drags to where it is dropped, inside the window, and leaves the canvas alone" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    state.devtools = .{};
+    var t: ui.Tester = undefined;
+    try t.init(gpa, state.uiView(), .{ .width = 1200, .height = 800 });
+    defer t.deinit();
+    t.settle(0.2);
+    // At home above the bottom bar: 285 × 74 points from (10, 662).
+    try std.testing.expectEqual(null, state.devtools.?.moved_to);
+    const pan = state.cv.pan;
+    const selected = state.doc.selection.items.len;
+    // Held 20 points into it, dragged up and right across the canvas.
+    t.drag(30, 682, 430, 382);
+    t.settle(0.1);
+    try std.testing.expectEqual(ui.Point{ .x = 410, .y = 362 }, state.devtools.?.moved_to.?);
+    try std.testing.expectEqual(pan, state.cv.pan);
+    try std.testing.expectEqual(selected, state.doc.selection.items.len);
+    try std.testing.expect(!state.dirty());
+    // A drag on the canvas beside it still pans with the hand tool.
+    t.click(32, 467);
+    t.drag(800, 300, 850, 300);
+    try std.testing.expectEqual(pan.x + 50, state.cv.pan.x);
+    try std.testing.expectEqual(ui.Point{ .x = 410, .y = 362 }, state.devtools.?.moved_to.?);
+    // It stops at the window's edge.
+    t.drag(430, 382, 5000, 5000);
+    t.settle(0.1);
+    try std.testing.expectEqual(ui.Point{ .x = 1200 - 285, .y = 800 - 74 }, state.devtools.?.moved_to.?);
+}
+
 test "R and a drag draw a rectangle; ⌘Z takes it back" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();

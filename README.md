@@ -113,7 +113,7 @@ Start the desktop editor with `KANN_WAS_DEVTOOLS=1`, in a debug or release build
 KANN_WAS_DEVTOOLS=1 just run-app design.kannwas
 ```
 
-It shows the frame rate and a timeline of the last 90 frames. A frame's time runs from when the editor starts building it to when it has painted it. Frames within the 60 FPS budget of 1000/60 ms are green, and longer ones are red, reaching past the line halfway up. The frame rate is 1000 divided by the average time of the last 30 frames, so higher is better, and the time the editor waits for input between frames never counts against it. The overlay takes no clicks, hover or scrolling: they reach the canvas under it.
+It shows the frame rate and a timeline of the last 90 frames. A frame's time runs from when the editor starts building it to when it has painted it. Frames within the 60 FPS budget of 1000/60 ms are green, and longer ones are red, reaching past the line halfway up. The frame rate is 1000 divided by the average time of the last 30 frames, so higher is better, and the time the editor waits for input between frames never counts against it. Drag the overlay anywhere in the window, and it stays where you drop it until the editor closes. Pressing it only moves it, and the wheel scrolls what is under it.
 
 ## Web editor
 

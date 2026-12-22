@@ -30,6 +30,7 @@ const graph_h: f32 = 36;
 const pad: f32 = 8;
 const line_h: f32 = 16;
 pub const height: f32 = 2 * pad + line_h + 6 + graph_h;
+const width: f32 = 2 * pad + graph_w;
 /// How long after the last frame the overlay draws once more, to show it.
 const catch_up: f32 = 0.2;
 
@@ -54,6 +55,10 @@ pub const Devtools = struct {
     started: ?f64 = null,
     /// When the last frame asked for one more to show its own time.
     asked: ?f64 = null,
+    /// Where the overlay was dragged to; null where the editor places it.
+    moved_to: ?ui.Point = null,
+    /// Where on the overlay the pointer holds it, while dragging.
+    grab: ?ui.Point = null,
 
     /// The frame starts building at `now`; later passes of it change nothing.
     pub fn begin(d: *Devtools, now: f64) void {
@@ -94,13 +99,35 @@ pub const Devtools = struct {
         return @as(f32, @floatFromInt(n)) * 1000 / @max(sum, 0.001);
     }
 
-    /// Draws the overlay with its top left at `x`, `y`. It takes no
-    /// pointer input: clicks, hover and the wheel reach what is under it.
-    pub fn view(d: *Devtools, c: *ui.Context, x: f32, y: f32) void {
+    /// Draws the overlay with its top left at `home` until it is dragged
+    /// elsewhere, always inside the window. Pressing it only drags it; the
+    /// wheel reaches what is under it.
+    pub fn view(d: *Devtools, c: *ui.Context, home: ui.Point) void {
         if (d.asked != null) c.frameIn(catch_up);
         ui.key(c, "devtools");
-        const box = ui.div(c).fixed().offset(x, y).layer(28).column().p(pad).gap(6).rounded(8).bg(ui.Color.hex(0x111827).alpha(0.86));
+        const box = ui.div(c).fixed().layer(28).column().p(pad).gap(6).rounded(8).bg(ui.Color.hex(0x111827).alpha(0.86));
         defer box.end();
+        const it = box.interaction();
+        var pos = d.moved_to orelse home;
+        if (it.pressed) {
+            const m = c.input.mouse;
+            const grab = d.grab orelse ui.Point{ .x = m.x - pos.x, .y = m.y - pos.y };
+            d.grab = grab;
+            pos = .{ .x = m.x - grab.x, .y = m.y - grab.y };
+            // Follows the pointer off the overlay too, as it moves faster.
+            c.wants_moves = true;
+            c.cursor = .closed_hand;
+        } else {
+            d.grab = null;
+            if (it.hovered) c.cursor = .open_hand;
+        }
+        // Kept whole inside the window, also as the window shrinks.
+        pos = .{
+            .x = std.math.clamp(pos.x, 0, @max(0, c.size.w - width)),
+            .y = std.math.clamp(pos.y, 0, @max(0, c.size.h - height)),
+        };
+        if (d.moved_to != null or d.grab != null) d.moved_to = pos;
+        _ = box.offset(pos.x, pos.y);
         const rate = d.fps();
         const latest = if (d.count > 0) d.at(d.count - 1) else 0;
         const head = ui.div(c).row().h(line_h).gap(8).itemsCenter();
