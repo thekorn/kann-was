@@ -213,6 +213,11 @@ pub const App = struct {
             const panel = island(c, "layers-panel", theme.margin, top).column().w(theme.layers_width).h(@max(0, c.size.h - 2 * top)).py(5);
             s.panels.layers(c, &s.doc);
             panel.end();
+            if (s.panels.center != 0) {
+                s.centerOn(s.panels.center);
+                s.panels.center = 0;
+                c.animationFrame(); // the canvas was drawn before the list
+            }
         }
         if (slide > 0) {
             ui.key(c, "inspector-panel");
@@ -654,6 +659,12 @@ pub const App = struct {
             }
         }
         if (plainKey(c, Key.enter, false)) if (s.doc.primarySelected()) |p| if (p.kind == .text) s.startEdit(p.id);
+        // F2 renames the selected layer in its row, as files are renamed.
+        if (c.input.key == .f2 and !(c.input.cmd or c.input.ctrl or c.input.alt or c.input.shift)) if (s.doc.primarySelected()) |p| {
+            c.input.key = null;
+            if (!s.layers_open) s.toggleLayers(c);
+            s.panels.rename(&s.doc, p.id);
+        };
         inline for (.{ .{ Key.left, -1, 0 }, .{ Key.right, 1, 0 }, .{ Key.up, 0, -1 }, .{ Key.down, 0, 1 } }) |a| {
             if (plainKey(c, a[0], false)) s.cv.nudge(&s.doc, a[1], a[2]) catch {};
             if (plainKey(c, a[0], true)) s.cv.nudge(&s.doc, a[1] * 10, a[2] * 10) catch {};
@@ -670,6 +681,16 @@ pub const App = struct {
         if (s.pressing) return;
         s.commitEdit();
         _ = s.doc.redo() catch {};
+    }
+
+    /// Pans the canvas so layer `id` sits in the middle of the room
+    /// between the panels, at the same zoom. The design doesn't change.
+    fn centerOn(s: *App, id: Id) void {
+        const shape = s.doc.find(id) orelse return;
+        s.fitted = false;
+        const middle: Vec2 = .{ .x = s.workspace.x + s.workspace.w / 2, .y = s.workspace.h / 2 };
+        const at: Vec2 = .{ .x = shape.x + shape.w / 2, .y = shape.y + shape.h / 2 };
+        s.cv.pan = middle.sub(at.scale(s.cv.zoom));
     }
 
     fn zoomBy(s: *App, factor: f32) void {

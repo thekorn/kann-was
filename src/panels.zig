@@ -55,6 +55,9 @@ pub const Panels = struct {
     reveal: Id = 0,
     /// Set by "Focus in layer view": the app opens Layers if it is closed.
     layers_request: bool = false,
+    /// The layer double-clicked in the list this frame: the app pans the
+    /// canvas to center it. 0 for none.
+    center: Id = 0,
 
     const Scrub = struct { field: Field, start: f32, from_x: f32 };
 
@@ -268,14 +271,26 @@ pub const Panels = struct {
         }
         c.end();
 
-        if (it.double_clicked and p.renaming != id) {
-            p.renaming = id;
-            p.bufs.getPtr(.rename).set(s.name);
-            p.bufs.getPtr(.rename).focus();
-            p.bufs.getPtr(.rename).want_selection = .{ 0, s.name.len };
+        if (it.double_clicked) {
+            doc.select(id) catch |e| report(e);
+            p.center = id;
         } else if (it.clicked) {
             selectFromList(c, doc, id);
         }
+        // This frame drew the rows and the canvas before the click.
+        if (it.clicked) c.animationFrame();
+    }
+
+    /// Edits layer `id`'s name in its row, revealed first.
+    pub fn rename(p: *Panels, doc: *Document, id: Id) void {
+        const s = doc.find(id) orelse return;
+        p.renaming = id;
+        p.reveal = id;
+        p.search.clear();
+        const buf = p.bufs.getPtr(.rename);
+        buf.set(s.name);
+        buf.focus();
+        buf.want_selection = .{ 0, s.name.len };
     }
 
     fn renameField(p: *Panels, c: *ui.Context, doc: *Document, s: Shape) void {
@@ -1026,14 +1041,13 @@ test "dragging a layer in the list moves it in paint order" {
     try testing.expectEqual(h.id("Moon"), h.doc.primarySelected().?.id);
 }
 
-test "a double-clicked layer is renamed in place; Escape cancels" {
+test "a layer is renamed in place; Escape cancels" {
     var h: Host = undefined;
     var t: ui.Tester = undefined;
     try Host.init(&t, &h);
     defer Host.deinit(&t, &h);
 
-    const hill = t.findText("Hill").?;
-    t.doubleClick(hill.x + 4, hill.y + hill.h / 2);
+    h.panels.rename(&h.doc, h.id("Hill"));
     t.frame();
     t.typeText("Meadow");
     t.key(.enter);
@@ -1041,8 +1055,7 @@ test "a double-clicked layer is renamed in place; Escape cancels" {
     try testing.expectEqualStrings("Meadow", h.doc.find(h.id("Meadow")).?.name);
     try testing.expect(t.hasText("Meadow"));
 
-    const moon = t.findText("Moon").?;
-    t.doubleClick(moon.x + 4, moon.y + moon.h / 2);
+    h.panels.rename(&h.doc, h.id("Moon"));
     t.frame();
     t.typeText("Nope");
     t.key(.escape);

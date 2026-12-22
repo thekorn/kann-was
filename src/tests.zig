@@ -1322,3 +1322,70 @@ test "the inspector's mode switch draws the design in another mode and keeps edi
     t.settle(0.2);
     try std.testing.expectEqual(document.Color.hex(0xFFFFFF), state.doc.shapes.items[0].fill.?);
 }
+
+test "double-clicking a layer row selects it and centers it on the canvas without moving it" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    // A badge two frames deep, far outside the artboard the editor fits.
+    const holder = try state.doc.insert(.{ .id = 0, .kind = .rect, .name = "Holder", .x = 2000, .y = 1500, .w = 900, .h = 700 });
+    const inner = try state.doc.insert(.{ .id = 0, .kind = .rect, .name = "Inner", .x = 2100, .y = 1600, .w = 600, .h = 500, .parent = holder });
+    const badge = try state.doc.insert(.{ .id = 0, .kind = .ellipse, .name = "Badge", .x = 2400, .y = 1800, .w = 80, .h = 40, .parent = inner });
+    state.doc.clearHistory();
+    const revision = state.doc.revision;
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    _ = t.shortcut(.{ .key = 's', .shift = true });
+    t.settle(0.4);
+
+    const middle = struct {
+        fn of(s: *App, id: document.Id) @import("canvas.zig").Vec2 {
+            const b = s.doc.find(id).?;
+            return s.cv.toScreen(.{ .x = b.x + b.w / 2, .y = b.y + b.h / 2 });
+        }
+    }.of;
+    const zoom = state.cv.zoom;
+    try std.testing.expect(middle(&state, badge).x > 1200 or middle(&state, badge).y > 800); // offscreen
+
+    const row = t.findText("Badge").?;
+    t.doubleClick(row.x + row.w / 2, row.y + row.h / 2);
+    t.settle(0.3);
+    try std.testing.expectEqual(badge, state.doc.primarySelected().?.id);
+    try std.testing.expectEqual(@as(usize, 1), state.doc.selection.items.len);
+    const want_x = state.workspace.x + state.workspace.w / 2;
+    try std.testing.expectApproxEqAbs(want_x, middle(&state, badge).x, 0.5);
+    try std.testing.expectApproxEqAbs(state.workspace.h / 2, middle(&state, badge).y, 0.5);
+    // Only the view moved: same zoom, same design, nothing to undo.
+    try std.testing.expectEqual(zoom, state.cv.zoom);
+    try std.testing.expectEqual(@as(f32, 2400), state.doc.find(badge).?.x);
+    try std.testing.expectEqual(@as(f32, 1800), state.doc.find(badge).?.y);
+    try std.testing.expectEqual(revision, state.doc.revision);
+    try std.testing.expect(!state.doc.canUndo());
+    // The view stays there: it is not fitted back to the artboard.
+    t.settle(0.5);
+    try std.testing.expectApproxEqAbs(want_x, middle(&state, badge).x, 0.5);
+
+    // A single click still only selects, and a chevron only collapses.
+    const pan = state.cv.pan;
+    try t.clickText("Inner");
+    t.settle(0.2);
+    try std.testing.expectEqual(inner, state.doc.primarySelected().?.id);
+    try std.testing.expectEqual(pan, state.cv.pan);
+    const holder_row = t.findText("Holder").?;
+    t.click(holder_row.x - 34, holder_row.y + holder_row.h / 2); // its chevron
+    t.settle(0.2);
+    try std.testing.expect(!t.hasText("Badge"));
+    try std.testing.expectEqual(pan, state.cv.pan);
+    try std.testing.expectEqual(inner, state.doc.primarySelected().?.id);
+
+    // F2 renames the selected layer in its row instead, opening its frame.
+    t.click(state.workspace.x + 300, 400); // the canvas takes the keyboard
+    try state.doc.select(badge);
+    t.settle(0.2);
+    t.key(.f2);
+    t.settle(0.2);
+    t.typeText("Dot");
+    t.key(.enter);
+    t.settle(0.2);
+    try std.testing.expectEqualStrings("Dot", state.doc.find(badge).?.name);
+}
