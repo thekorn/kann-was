@@ -70,7 +70,6 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
         by = view.zoom / at.zoom;
         at.pan = view.pan.scale(1 / by);
         cache.settling = 0;
-        cache.last_step = at.zoom;
     } else {
         // At rest after a zoom, pictures are made at their new sizes, a few
         // a frame, and NanoUI leaves out those it hasn't made yet: until a
@@ -243,8 +242,6 @@ pub const Cache = struct {
     settling: u8 = 0,
     /// The frame `settling` was last decided in.
     decided: u64 = std.math.maxInt(u64),
-    /// The zoom step a moving zoom was painted at last.
-    last_step: f32 = 1,
 
     const Picture = struct {
         /// The length of the URL and the hash of its end, which tell it from
@@ -663,28 +660,18 @@ const Painter = struct {
     /// The picture `pic` of `s` onto its box `r`, at its size there, or
     /// sized as at the zoom of `rest_view` and scaled onto the box.
     fn picture(p: *Painter, s: *const document.Shape, r: ui.Rect, radius: f32, pic: Cache.Picture, size: ui.Size, rest_view: ?canvas.Canvas) bool {
-        // NanoUI decodes a picture again for every size it is asked at. So
-        // while the zoom moves, the picture is asked for at the size it was
-        // drawn at when the zoom last rested, scaled by `k` onto its box,
-        // while that is between a quarter and twice that zoom; past it, at
-        // octaves from that zoom, sized by the shape alone.
+        // NanoUI decodes a picture again for every size it is asked at, in
+        // the frame that asks, a large one in about as long as a frame has.
+        // So while the zoom moves, the picture is asked for at the size it
+        // was drawn at when the zoom last rested, scaled by `k` onto its
+        // box: softer for a while, then sharp again once the zoom rests.
         var b = r;
         var k: f32 = 1;
         if (rest_view) |rest| {
-            // Decided by the zoom step the moving zoom was painted at last,
-            // so that under a picture at rest it is the one it drew.
-            const ratio = p.cache.last_step / rest.zoom;
-            if (ratio >= 0.25 and ratio <= 2) {
-                const was = p.snapRect(upright(rest.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h })));
-                b.w = was.w;
-                b.h = was.h;
-                k = p.view.zoom / rest.zoom;
-            } else {
-                const at = rest.zoom * std.math.exp2(@ceil(std.math.log2(ratio) - 1e-3));
-                k = p.view.zoom / at;
-                b.w = @max(p.px, @round(@abs(s.w) * at / p.px) * p.px);
-                b.h = @max(p.px, @round(@abs(s.h) * at / p.px) * p.px);
-            }
+            const was = p.snapRect(upright(rest.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h })));
+            b.w = was.w;
+            b.h = was.h;
+            k = p.view.zoom / rest.zoom;
         }
         const ia = size.w / @max(size.h, 1);
         const ba = b.w / @max(b.h, 1e-3);
@@ -1491,8 +1478,8 @@ test "a moving zoom draws a picture in a frame that clips, scaled from another s
     defer t.deinit();
     t.settle(0.1);
 
-    // Rested at 0.5. At 1.1, past twice that, the picture is asked for
-    // at zoom 1; back at 0.6, at the size it had at 0.5.
+    // Rested at 0.5, then moving to 1.1 and back to 0.6: the picture is
+    // asked for at the size it had at 0.5, scaled onto its box.
     s.cam.zoom = 0.5;
     t.settle(0.1);
     t.advance(0.3);
