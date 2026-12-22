@@ -378,7 +378,8 @@ pub const Panels = struct {
 
         const s = primary orelse {
             header(c, "Inspector", "");
-            ui.column(c, .{ .width = .fill, .padding = .xy(theme.inset + 6, 16), .gap = 4 });
+            // Scrolls when a design has more modes than the panel holds.
+            ui.scroll(c, .{ .width = .fill, .grow = 1, .padding = .xy(theme.inset + 6, 16), .gap = 4, .scrollbar = .{ .overlay = theme.muted } });
             ui.text(c, "Nothing selected", .{ .size = theme.font_size, .color = theme.text });
             ui.text(c, "Select a layer to edit its position, size, fill and text.", .{ .size = theme.font_size, .color = theme.muted, .wrap = true });
             ui.textf(c, .{ .size = theme.font_size, .color = theme.muted }, "Artboard {d:.0} × {d:.0}", .{ doc.width, doc.height });
@@ -798,18 +799,23 @@ fn alignRow(c: *ui.Context, doc: *Document, current: document.TextAlign) void {
 }
 
 /// The design's modes, and its tokens' own values as Default: the one it
-/// is drawn in marked, the others to pick.
+/// is drawn in marked, the others to pick. Each segment is as wide as its
+/// name, and the segments wrap onto more lines and stretch to fill each
+/// one, so any number of names of any length stay whole and apart; only a
+/// name wider than the panel is cut, in the middle, and shows whole on
+/// hover.
 fn modeRow(p: *Panels, c: *ui.Context, modes: []const []const u8, current: []const u8) void {
-    ui.row(c, .{ .width = .fill, .padding = .all(2), .gap = 2, .radius = theme.radius, .background = theme.input_bg });
+    ui.row(c, .{ .width = .fill, .padding = .all(2), .gap = 2, .wrap_rows = 2, .radius = theme.radius, .background = theme.input_bg });
     defer ui.end(c);
     for (0..modes.len + 1) |i| {
         const name = if (i == 0) "" else modes[i - 1];
         const on = std.mem.eql(u8, name, current);
-        const seg = c.open(.{ .grow = 1, .width = .{ .px = 0 }, .height = .{ .px = theme.row_height - 4 }, .radius = theme.radius - 2, .align_items = .center, .justify = .center, .background = if (on) theme.text else null }, null);
+        const seg = c.open(.{ .grow = 1, .height = .{ .px = theme.row_height - 4 }, .padding = .xy(10, 0), .radius = theme.radius - 2, .align_items = .center, .justify = .center, .background = if (on) theme.text else null }, null);
         const hit = c.interact(seg, .{});
         if (hit.hovered and !on) c.node(seg).style.background = theme.hover_bg.alpha(0.5);
-        ui.text(c, if (i == 0) "Default" else name, .{ .size = theme.font_size, .color = if (on) .white else theme.muted, .weight = if (on) .medium else .regular });
+        ui.text(c, if (i == 0) "Default" else name, .{ .size = theme.font_size, .color = if (on) .white else theme.muted, .weight = if (on) .medium else .regular, .truncate = .middle });
         ui.end(c);
+        if (i > 0) ui.tooltip(c, seg, name, .{});
         if (hit.clicked and !on) p.mode_request = name;
     }
 }

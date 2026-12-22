@@ -1428,6 +1428,97 @@ test "the inspector's mode switch draws the design in another mode and keeps edi
     try std.testing.expectEqual(document.Color.hex(0xFFFFFF), state.doc.shapes.items[0].fill.?);
 }
 
+/// Opens `text` with the inspector showing and nothing selected, then
+/// checks that every mode name, Default first, is drawn inside the panel,
+/// apart from the others, and switches the design to its mode on a click.
+fn expectModesClickable(text: []const u8, names: []const []const u8) !void {
+    const storage = @import("storage.zig");
+    const theme = @import("theme.zig");
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    state.replaceDocument(try storage.open(gpa, text, null), null);
+    state.inspector_open = true;
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+
+    const left = 1200 - theme.inspector_width;
+    var boxes: [32]ui.Rect = undefined;
+    for (names, 0..) |name, i| {
+        const r = t.findText(name) orelse try findCut(&t, name);
+        try std.testing.expect(r.x >= left and r.x + r.w <= 1200);
+        for (boxes[0..i]) |o| {
+            const apart = r.x + r.w <= o.x or o.x + o.w <= r.x or r.y + r.h <= o.y or o.y + o.h <= r.y;
+            try std.testing.expect(apart);
+        }
+        boxes[i] = r;
+    }
+    // Each one in turn, back to Default last.
+    for (names[1..]) |name| {
+        const r = t.findText(name) orelse try findCut(&t, name);
+        t.click(r.x + r.w / 2, r.y + r.h / 2);
+        t.settle(0.2);
+        try std.testing.expectEqualStrings(name, state.source.activeMode());
+    }
+    try t.clickText("Default");
+    t.settle(0.2);
+    try std.testing.expectEqualStrings("", state.source.activeMode());
+}
+
+/// The text drawn for `name` cut in the middle: its start, "…", its end.
+fn findCut(t: *ui.Tester, name: []const u8) !ui.Rect {
+    for (t.ctx.nodes.items) |n| if (n.content == .text) {
+        const str = n.content.text.str;
+        const at = std.mem.find(u8, str, "…") orelse continue;
+        const head = str[0..at];
+        const tail = str[at + "…".len ..];
+        if (head.len > 0 and tail.len > 0 and std.mem.startsWith(u8, name, head) and std.mem.endsWith(u8, name, tail)) return n.rect;
+    };
+    return error.TextNotFound;
+}
+
+test "the inspector's mode names stay whole, apart and clickable however long or many" {
+    try expectModesClickable(
+        \\kannwas 2
+        \\
+        \\colors = tokens {
+        \\  paper: #FFFFFF
+        \\}
+        \\
+        \\dark = mode {
+        \\  colors.paper: #0F1A2A
+        \\}
+        \\
+        \\whitelabel = mode {
+        \\  colors.paper: #F4F4F4
+        \\}
+        \\
+        \\whitelabel-dark = mode {
+        \\  colors.paper: #111111
+        \\}
+        \\
+        \\artboard {width: 400, height: 300, background: colors.paper}
+        \\
+    , &.{ "Default", "dark", "whitelabel", "whitelabel-dark" });
+
+    // A dozen modes, one with a name longer than the panel is wide.
+    const long = "enterprise-whitelabel-high-contrast-dark-with-reduced-motion";
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, "kannwas 2\n\ncolors = tokens {\n  paper: #FFFFFF\n}\n\n");
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items[1..]) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    try names.append(gpa, "Default");
+    for (0..11) |i| try names.append(gpa, try gpa.print("brand-{d}-dark", .{i}));
+    try names.append(gpa, try gpa.dupe(u8, long));
+    for (names.items[1..]) |n| try text.print(gpa, "{s} = mode {{\n  colors.paper: #0F1A2A\n}}\n\n", .{n});
+    try text.appendSlice(gpa, "artboard {width: 400, height: 300, background: colors.paper}\n");
+    try expectModesClickable(text.items, names.items);
+}
+
 test "double-clicking a layer row selects it and centers it on the canvas without moving it" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();
