@@ -1,0 +1,158 @@
+kannwas 2
+
+// A sign-in flow on three pages. Each page is a canvas of its own, with its
+// own artboard and layers. Tokens and modes stay up here, so every page
+// draws from them, and both screens use the button on the Components page.
+colors = tokens {
+  paper: #F5F1EA,
+  card: #FFFFFF,
+  outline: #E4DED3,
+  ink: #1F1B16,
+  muted: #6B645A,
+  coral: #FF6B4A,
+  accent: coral
+}
+
+copy = tokens {
+  welcome: "Welcome back",
+  sign-in: "Sign in"
+}
+
+// Pick Dark in the inspector's Mode with nothing selected: every page
+// switches together.
+dark = mode {
+  colors.paper: #1F1B16,
+  colors.card: #2A2621,
+  colors.outline: #3A342D,
+  colors.ink: #F5F1EA,
+  colors.muted: #A39B8F
+}
+
+// The first page is the one the editor opens on.
+page "Sign in" {
+  artboard {
+    width: 390,
+    height: 844,
+    background: colors.paper
+
+    thread {
+      comment {by: "mia", at: "2026-12-22T09:10:00Z", text: "Should this page offer a passkey too?"}
+    }
+  }
+
+  title = text {
+    left: 24,
+    top: 120,
+    width: 342,
+    height: 40,
+    contents: copy.welcome,
+    font-size: 32,
+    font-weight: 700,
+    fill: colors.ink
+  }
+
+  email = frame {
+    left: 24,
+    top: 220,
+    width: 342,
+    height: 56,
+    fill: colors.card,
+    stroke: colors.outline,
+    stroke-width: 1,
+    corner-radius: 12
+
+    hint = text {
+      left: 16,
+      top: 18,
+      width: 310,
+      height: 20,
+      contents: "Email",
+      fill: colors.muted
+    }
+  }
+
+  password = frame {
+    left: 24,
+    top: 292,
+    width: 342,
+    height: 56,
+    fill: colors.card,
+    stroke: colors.outline,
+    stroke-width: 1,
+    corner-radius: 12
+
+    hint = text {
+      left: 16,
+      top: 18,
+      width: 310,
+      height: 20,
+      contents: "Password",
+      fill: colors.muted
+    }
+  }
+
+  // An instance of the button from the Components page.
+  submit = frame : button {
+    left: 24,
+    top: 380
+    label {contents: copy.sign-in}
+  }
+}
+
+page "Welcome" {
+  artboard {width: 390, height: 844, background: colors.paper}
+
+  avatar = ellipse {left: 155, top: 160, width: 80, height: 80, fill: colors.accent}
+
+  greeting = text {
+    left: 24,
+    top: 270,
+    width: 342,
+    height: 40,
+    contents: "Hi, Mia",
+    font-size: 32,
+    font-weight: 700,
+    align: .center,
+    fill: colors.ink
+  }
+
+  start = frame : button {
+    left: 24,
+    top: 720
+    label {contents: "Get started"}
+  }
+}
+
+// What the screens are built from. Change the button here, and every page
+// that uses it follows.
+page "Components" {
+  artboard {width: 640, height: 240, background: colors.paper}
+
+  export button = frame {
+    left: 40,
+    top: 80,
+    width: 342,
+    height: 56,
+    fill: colors.ink,
+    corner-radius: 28
+
+    label = text {
+      top: 16,
+      width: 342,
+      height: 24,
+      contents: "Button",
+      font-size: 18,
+      align: .center,
+      fill: colors.card
+    }
+  }
+
+  note = text {
+    left: 40,
+    top: 160,
+    width: 560,
+    height: 20,
+    contents: "The button component. Sign in and Welcome place instances of it.",
+    fill: colors.muted
+  }
+}

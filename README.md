@@ -49,7 +49,7 @@ claude mcp add kann-was -- /Applications/KannWas.app/Contents/MacOS/kann-was-mcp
 
 The canvas fills the window. Use the floating tools on the left to select (V), draw a rectangle (R) or ellipse (O), add text (T), or pan with the hand. Click the zoom percentage to fit the artboard between the open panels. Once you pan or zoom, opening a panel keeps your view in place.
 
-Toggle Layers with Shift+S and the inspector with Shift+E. Layers nests each layer under its frame. The chevrons collapse and expand one frame, Alt-click (Option-click on macOS) or Shift-click on a chevron does it for that frame and every frame inside it, and Collapse all and Expand all in the Layers header fold or open every frame at once. Selecting a layer on the canvas opens the frames around it in Layers and scrolls its row into view; **Focus in layer view** in the inspector does that again after you scroll away or collapse its frame. Double-click a row to select the layer and center it on the canvas, and press F2 to rename the selected layer. Press Ctrl+K (⌘K on macOS) to search layers by name, then Enter to select the first match. Select a shape to arrange, duplicate or delete it from the toolbar beside it. With a shape selected, point at another to see the distances between their edges in design units. Edges that line up show a thin line instead of a zero, a shape inside another shows its four insets, and overlapping shapes show the area they share.
+Toggle Layers with Shift+S and the inspector with Shift+E. Above the layers, Pages lists the design's pages (see [Pages](#pages)). Layers nests each layer under its frame. The chevrons collapse and expand one frame, Alt-click (Option-click on macOS) or Shift-click on a chevron does it for that frame and every frame inside it, and Collapse all and Expand all in the Layers header fold or open every frame at once. Selecting a layer on the canvas opens the frames around it in Layers and scrolls its row into view; **Focus in layer view** in the inspector does that again after you scroll away or collapse its frame. Double-click a row to select the layer and center it on the canvas, and press F2 to rename the selected layer. Press Ctrl+K (⌘K on macOS) to search layers by name, then Enter to select the first match. Select a shape to arrange, duplicate or delete it from the toolbar beside it. With a shape selected, point at another to see the distances between their edges in design units. Edges that line up show a thin line instead of a zero, a shape inside another shows its four insets, and overlapping shapes show the area they share.
 
 ## Tracking designs in git
 
@@ -197,6 +197,38 @@ The editor still works on a flat list of layers, so saving merges your edits bac
 
 The editor refuses any file it couldn't save without losing something, and names the line and the reason. That includes unknown or circular references, values of the wrong type, and Elyx constructs it can't keep yet, such as `@variants` or `padding`. It also refuses a file whose first line names another format version, and keeps the open design. New, blank and example designs save in the same format.
 
+### Pages
+
+A design can hold several pages, each a canvas of its own with its own artboard, layers, comment threads, selection and undo history. Pages share what belongs to the whole file: token groups, modes and imports stay at the top level, and every page draws from them. `examples/pages.kw` is a sign-in flow on three pages:
+
+```text
+colors = tokens {ink: #1F1B16, paper: #F5F1EA}
+dark = mode {colors.paper: #1F1B16}
+artboard {mode: "dark"}
+
+page "Sign in" {
+  artboard {width: 390, height: 844, background: colors.paper}
+
+  submit = frame : button {top: 380}
+}
+
+page "Components" {
+  artboard {width: 640, height: 240}
+
+  export button = frame {width: 342, height: 56, fill: colors.ink}
+}
+```
+
+- **Pages:** `page "Title" { … }` holds at most one `artboard` and any layers, with their instances, overrides and threads. A title is any text on one line, and no two pages share one. Pages appear in the order the file writes them, and the editor opens on the first.
+- **What stays at the top level:** imports, token groups and modes. A file with pages has no layers outside them. The mode the design is drawn in belongs to the whole file, so it goes on a top-level `artboard` that holds only `mode`, and a page's artboard can't set it.
+- **Names:** layer names are one namespace for the whole file, so no two top-level layers on different pages share a name, and an instance on one page can use a component from another. Changing the component changes every page that uses it.
+- **Designs without pages** are one page, called Page 1, and save exactly as before. A design is written in pages once it has a second page or its page gets a name: its artboard and layers then move into the first page, and its tokens, modes, imports and `mode` stay at the top level.
+- **Older versions of the editor** refuse files with pages and name the line, so they never drop a page silently.
+
+In the desktop editor, Pages sits above Layers. Click a page to show it, and Ctrl+PageDown and Ctrl+PageUp (⌘ on macOS) show the next and previous one. The + adds a page with the shown page's artboard size and starts naming it. Double-click a page to rename it, and press Enter to keep the name or Escape to drop it. Point at a page and click its bin to delete it with everything on it, after you confirm. Adding, renaming and deleting pages counts as unsaved work but isn't an undo step, and a deleted page stays in the file until you save. Each page keeps its own undo history, selection and view, so Undo only takes back steps on the page you see, and switching back finds a page as you left it. With more than one page, the toolbar and the label above the artboard name the page shown. The inspector's Mode switches every page together. The AI chat works on the page shown, and doesn't apply a reply that comes back after you switch pages. Agents over MCP read and edit the page shown, too: `get_design` lists the pages and says which one that is, and `get_source` returns every page.
+
+The web editor lists pages above its layers in the same way, and the Zed extension shows them in the outline with their artboard and layers.
+
 ### Splitting a design into files
 
 A design can import other design files, so tokens and components live in files of their own, as in a component library's source, and one board brings them together. `examples/dialog.kw` builds a dialog from `examples/library/tokens.kw` and `examples/library/button.kw`:
@@ -320,7 +352,7 @@ With several editors running with `--mcp`, pass one editor's socket: `kann-was-m
 
 ### What agents can do
 
-Read tools describe the design: `get_design` (start here), `get_selection`, `list_layers`, `get_layers`, `find_layers`, `list_tokens`, `list_components` and `get_source`, the complete kannwas 2 text including unsaved work. Editing tools change it: `create_layer` (with nested children), `update_layer`, `move_layers`, `set_parent`, `reorder_layer`, `duplicate_layers`, `delete_layers`, `set_selection`, `set_canvas`, `undo`, `redo` and `apply_batch`, which runs several edits as one undo step and changes nothing if any of them fails. File tools are `list_designs`, `new_design`, `open_design`, `save_design`, `export_svg` and `replace_design`, which swaps in a whole design written as kannwas 2 text.
+Read tools describe the design: `get_design` (start here), `get_selection`, `list_layers`, `get_layers`, `find_layers`, `list_tokens`, `list_components` and `get_source`, the complete kannwas 2 text including unsaved work. Editing tools change it: `create_layer` (with nested children), `update_layer`, `move_layers`, `set_parent`, `reorder_layer`, `duplicate_layers`, `delete_layers`, `set_selection`, `set_canvas`, `undo`, `redo` and `apply_batch`, which runs several edits as one undo step and changes nothing if any of them fails. File tools are `list_designs`, `new_design`, `open_design`, `save_design`, `export_svg` and `replace_design`, which swaps in a whole design written as kannwas 2 text. In a design with [pages](#pages), the read and editing tools work on the page shown in the editor.
 
 Layers are named by the numeric `id` the read tools report, or by their path in the file, such as `"card/ok/label"`. Ids stay the same while a design is open and start afresh when another one opens. Prompts that work well:
 
