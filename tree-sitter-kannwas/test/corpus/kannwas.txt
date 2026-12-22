@@ -307,8 +307,8 @@ t = tokens {none: 1, true: 2}
 Imports
 ==================
 
-import "library/tokens.kannwas"
-import "library/button.kannwas" as Button
+import "library/tokens.kw"
+import "library/button.kw" as Button
 
 export dark = mode {
   Colors.colors.ink: #EEEEEE

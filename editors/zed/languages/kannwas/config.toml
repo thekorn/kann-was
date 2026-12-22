@@ -1,6 +1,6 @@
 name = "Kannwas"
 grammar = "kannwas"
-path_suffixes = ["kannwas"]
+path_suffixes = ["kw", "kannwas"]
 line_comments = ["// "]
 tab_size = 2
 # Property names such as corner-radius are one word, as are hex colors.

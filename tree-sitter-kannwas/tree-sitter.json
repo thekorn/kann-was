@@ -5,14 +5,14 @@
       "camelcase": "Kannwas",
       "scope": "source.kannwas",
       "path": ".",
-      "file-types": ["kannwas"],
+      "file-types": ["kw", "kannwas"],
       "highlights": "../editors/zed/languages/kannwas/highlights.scm"
     }
   ],
   "metadata": {
     "version": "0.1.0",
     "license": "UNLICENSED",
-    "description": "Version 2 of the .kannwas design format",
+    "description": "Version 2 of the kann-was design format (.kw files)",
     "links": {
       "repository": "https://github.com/thekorn/kann-was"
     }

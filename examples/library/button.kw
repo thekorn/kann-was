@@ -1,7 +1,7 @@
 kannwas 2
 
 // Buttons, in a file of their own. Paths are relative to this file.
-import "tokens.kannwas"
+import "tokens.kw"
 
 artboard {width: 400, height: 96, background: colors.paper}
 

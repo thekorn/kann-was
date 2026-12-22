@@ -1,7 +1,7 @@
 //! Imports Figma `.fig` files as editable designs.
 //!
 //! `fig.zig` decodes the file. This module maps its node tree to version 2
-//! source text (see `source.zig`) and opens that text the way a `.kannwas`
+//! source text (see `source.zig`) and opens that text the way a `.kw`
 //! file opens, so an import gets nesting and components like any design and
 //! saves the same way. The `.fig` itself is only read.
 //!

@@ -505,44 +505,44 @@ test "saves pile up as changes against HEAD until the user commits them once" {
     var s = try Scratch.init();
     defer s.deinit();
     try s.initRepo();
-    try s.write("d.kannwas", "kannwas 2\nframe a\n");
+    try s.write("d.kw", "kannwas 2\nframe a\n");
     {
-        var st = try s.state("d.kannwas");
+        var st = try s.state("d.kw");
         defer st.deinit(testing.allocator);
         try testing.expectEqual(State.untracked, st.state);
         try testing.expectEqual(@as(u32, 2), st.added);
         try testing.expectEqualStrings(std.mem.trimEnd(u8, try s.run(&.{ "rev-parse", "--show-toplevel" }), "\n"), st.root.?);
     }
-    const first = try s.commitDesign("d.kannwas", "Start the design");
-    try expectState(.unchanged, &s, "d.kannwas");
+    const first = try s.commitDesign("d.kw", "Start the design");
+    try expectState(.unchanged, &s, "d.kw");
     try testing.expectEqualStrings(std.mem.trimEnd(u8, try s.run(&.{ "rev-parse", "HEAD" }), "\n"), first.full());
 
     // Three saves, then one commit.
-    try s.write("d.kannwas", "kannwas 2\nframe b\n");
-    try expectState(.changed, &s, "d.kannwas");
-    try s.write("d.kannwas", "kannwas 2\nframe b\nrect c\n");
-    try s.write("d.kannwas", "kannwas 2\nframe b\nrect c\nrect d\n");
+    try s.write("d.kw", "kannwas 2\nframe b\n");
+    try expectState(.changed, &s, "d.kw");
+    try s.write("d.kw", "kannwas 2\nframe b\nrect c\n");
+    try s.write("d.kw", "kannwas 2\nframe b\nrect c\nrect d\n");
     {
-        var st = try s.state("d.kannwas");
+        var st = try s.state("d.kw");
         defer st.deinit(testing.allocator);
         try testing.expectEqual(State.changed, st.state);
         try testing.expectEqual(@as(u32, 3), st.added);
         try testing.expectEqual(@as(u32, 1), st.removed);
     }
-    const patch = try diff(testing.io, testing.allocator, s.path("d.kannwas"), null);
+    const patch = try diff(testing.io, testing.allocator, s.path("d.kw"), null);
     defer testing.allocator.free(patch);
     for ([_][]const u8{ "-frame a\n", "+frame b\n", "+rect c\n", "+rect d\n" }) |line| {
         try testing.expect(std.mem.find(u8, patch, line) != null);
     }
     try testing.expect(std.mem.find(u8, patch, "\x1b[") == null);
 
-    const second = try s.commitDesign("d.kannwas", "  Add c and d\n");
+    const second = try s.commitDesign("d.kw", "  Add c and d\n");
     try testing.expectEqualStrings(second.full()[0..7], second.short());
     try testing.expect(!std.mem.eql(u8, first.full(), second.full()));
     try testing.expectEqualStrings("Add c and d\nStart the design\n", try s.run(&.{ "log", "--format=%s" }));
-    try testing.expectEqualStrings("kannwas 2\nframe b\nrect c\nrect d\n", try s.run(&.{ "show", "HEAD:d.kannwas" }));
-    try expectState(.unchanged, &s, "d.kannwas");
-    const empty = try diff(testing.io, testing.allocator, s.path("d.kannwas"), null);
+    try testing.expectEqualStrings("kannwas 2\nframe b\nrect c\nrect d\n", try s.run(&.{ "show", "HEAD:d.kw" }));
+    try expectState(.unchanged, &s, "d.kw");
+    const empty = try diff(testing.io, testing.allocator, s.path("d.kw"), null);
     defer testing.allocator.free(empty);
     try testing.expectEqualStrings("", empty);
 }
@@ -551,7 +551,7 @@ test "a commit leaves other files' staged and unstaged work as it was" {
     var s = try Scratch.init();
     defer s.deinit();
     try s.initRepo();
-    try s.write("d.kannwas", "kannwas 2\n");
+    try s.write("d.kw", "kannwas 2\n");
     try s.write("staged.txt", "one\n");
     try s.write("edited.txt", "one\n");
     _ = try s.run(&.{ "add", "." });
@@ -562,10 +562,10 @@ test "a commit leaves other files' staged and unstaged work as it was" {
     try s.write("staged.txt", "three\n");
     try s.write("edited.txt", "two\n");
     try s.write("new.txt", "new\n");
-    try s.write("d.kannwas", "kannwas 2\nframe a\n");
-    _ = try s.commitDesign("d.kannwas", "Frame a");
+    try s.write("d.kw", "kannwas 2\nframe a\n");
+    _ = try s.commitDesign("d.kw", "Frame a");
 
-    try testing.expectEqualStrings("d.kannwas\n", try s.run(&.{ "show", "--name-only", "--format=", "HEAD" }));
+    try testing.expectEqualStrings("d.kw\n", try s.run(&.{ "show", "--name-only", "--format=", "HEAD" }));
     try testing.expectEqualStrings("two\n", try s.run(&.{ "show", ":staged.txt" }));
     try testing.expectEqualStrings("three\n", try s.read("staged.txt"));
     try testing.expectEqualStrings("one\n", try s.run(&.{ "show", ":edited.txt" }));
@@ -580,72 +580,72 @@ test "a design staged in part outside the app commits the bytes on disk" {
     var s = try Scratch.init();
     defer s.deinit();
     try s.initRepo();
-    try s.write("d.kannwas", "kannwas 2\n");
-    _ = try s.commitDesign("d.kannwas", "Empty");
-    try s.write("d.kannwas", "kannwas 2\nframe staged\n");
-    _ = try s.run(&.{ "add", "d.kannwas" });
-    try s.write("d.kannwas", "kannwas 2\nframe saved\n");
-    try expectState(.changed, &s, "d.kannwas");
+    try s.write("d.kw", "kannwas 2\n");
+    _ = try s.commitDesign("d.kw", "Empty");
+    try s.write("d.kw", "kannwas 2\nframe staged\n");
+    _ = try s.run(&.{ "add", "d.kw" });
+    try s.write("d.kw", "kannwas 2\nframe saved\n");
+    try expectState(.changed, &s, "d.kw");
 
-    _ = try s.commitDesign("d.kannwas", "Saved");
-    try testing.expectEqualStrings("kannwas 2\nframe saved\n", try s.run(&.{ "show", "HEAD:d.kannwas" }));
+    _ = try s.commitDesign("d.kw", "Saved");
+    try testing.expectEqualStrings("kannwas 2\nframe saved\n", try s.run(&.{ "show", "HEAD:d.kw" }));
     try testing.expectEqualStrings("", try s.run(&.{ "status", "--porcelain" }));
 }
 
 test "start tracking makes a repository whose first commit holds only the design" {
     var s = try Scratch.init();
     defer s.deinit();
-    try s.write("d.kannwas", "kannwas 2\n");
+    try s.write("d.kw", "kannwas 2\n");
     {
-        var st = try s.state("d.kannwas");
+        var st = try s.state("d.kw");
         defer st.deinit(testing.allocator);
         try testing.expectEqual(State.outside_repo, st.state);
         try testing.expectEqual(null, st.root);
     }
-    try testing.expectError(error.NotARepository, s.commitDesign("d.kannwas", "No"));
-    try testing.expectError(error.NotARepository, diff(testing.io, testing.allocator, s.path("d.kannwas"), null));
+    try testing.expectError(error.NotARepository, s.commitDesign("d.kw", "No"));
+    try testing.expectError(error.NotARepository, diff(testing.io, testing.allocator, s.path("d.kw"), null));
 
-    try startTracking(testing.io, testing.allocator, s.path("d.kannwas"), null);
-    try expectState(.untracked, &s, "d.kannwas");
+    try startTracking(testing.io, testing.allocator, s.path("d.kw"), null);
+    try expectState(.untracked, &s, "d.kw");
     try testing.expectEqualStrings("", try s.run(&.{ "status", "--porcelain", "--untracked-files=no" }));
     _ = try s.run(&.{ "config", "user.name", "Test" });
     _ = try s.run(&.{ "config", "user.email", "test@example.com" });
     _ = try s.run(&.{ "config", "commit.gpgsign", "false" });
 
-    const patch = try diff(testing.io, testing.allocator, s.path("d.kannwas"), null);
+    const patch = try diff(testing.io, testing.allocator, s.path("d.kw"), null);
     defer testing.allocator.free(patch);
     try testing.expect(std.mem.find(u8, patch, "--- /dev/null\n") != null);
     try testing.expect(std.mem.find(u8, patch, "+kannwas 2\n") != null);
 
     try s.write("other.txt", "staged\n");
     _ = try s.run(&.{ "add", "other.txt" });
-    _ = try s.commitDesign("d.kannwas", "First");
-    try testing.expectEqualStrings("d.kannwas\n", try s.run(&.{ "show", "--name-only", "--format=", "HEAD" }));
+    _ = try s.commitDesign("d.kw", "First");
+    try testing.expectEqualStrings("d.kw\n", try s.run(&.{ "show", "--name-only", "--format=", "HEAD" }));
     try testing.expectEqualStrings("A  other.txt\n", try s.run(&.{ "status", "--porcelain" }));
 
     // In a repository already, here a subfolder, it does nothing.
-    try s.write("sub/e.kannwas", "kannwas 2\n");
-    try startTracking(testing.io, testing.allocator, s.path("sub/e.kannwas"), null);
+    try s.write("sub/e.kw", "kannwas 2\n");
+    try startTracking(testing.io, testing.allocator, s.path("sub/e.kw"), null);
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(testing.io, s.path("sub/.git"), .{}));
-    try expectState(.untracked, &s, "sub/e.kannwas");
+    try expectState(.untracked, &s, "sub/e.kw");
 }
 
 test "a design in a subfolder with spaces and pattern characters commits alone" {
     var s = try Scratch.init();
     defer s.deinit();
     try s.initRepo();
-    try s.write("my designs/a b*.kannwas", "kannwas 2\n");
-    try s.write("my designs/a b1.kannwas", "kannwas 2\n");
+    try s.write("my designs/a b*.kw", "kannwas 2\n");
+    try s.write("my designs/a b1.kw", "kannwas 2\n");
     _ = try s.run(&.{ "add", "." });
     _ = try s.run(&.{ "commit", "--quiet", "-m", "base" });
-    try s.write("my designs/a b*.kannwas", "kannwas 2\nframe x\n");
-    try s.write("my designs/a b1.kannwas", "kannwas 2\nframe y\n");
+    try s.write("my designs/a b*.kw", "kannwas 2\nframe x\n");
+    try s.write("my designs/a b1.kw", "kannwas 2\nframe y\n");
 
-    try expectState(.changed, &s, "my designs/a b*.kannwas");
-    _ = try s.commitDesign("my designs/a b*.kannwas", "Frame x");
-    try testing.expectEqualStrings("my designs/a b*.kannwas\n", try s.run(&.{ "-c", "core.quotePath=false", "show", "--name-only", "--format=", "HEAD" }));
-    try expectState(.unchanged, &s, "my designs/a b*.kannwas");
-    try expectState(.changed, &s, "my designs/a b1.kannwas");
+    try expectState(.changed, &s, "my designs/a b*.kw");
+    _ = try s.commitDesign("my designs/a b*.kw", "Frame x");
+    try testing.expectEqualStrings("my designs/a b*.kw\n", try s.run(&.{ "-c", "core.quotePath=false", "show", "--name-only", "--format=", "HEAD" }));
+    try expectState(.unchanged, &s, "my designs/a b*.kw");
+    try expectState(.changed, &s, "my designs/a b1.kw");
 }
 
 test "a failed commit reports git's message and leaves the index as it was" {
@@ -660,12 +660,12 @@ test "a failed commit reports git's message and leaves the index as it was" {
 
     try s.write("other.txt", "staged\n");
     _ = try s.run(&.{ "add", "other.txt" });
-    try s.write("d.kannwas", "kannwas 2\n");
+    try s.write("d.kw", "kannwas 2\n");
     const before = try s.run(&.{ "ls-files", "--stage" });
 
     var d: Diagnostics = .{};
     _ = logs.captured();
-    try testing.expectError(error.GitFailed, commit(testing.io, testing.allocator, s.path("d.kannwas"), "Secret plan", &d));
+    try testing.expectError(error.GitFailed, commit(testing.io, testing.allocator, s.path("d.kw"), "Secret plan", &d));
     try testing.expectEqualStrings("hook says no", d.message());
     // The error log says which command failed where, in git's words, and
     // leaves the commit message out.
@@ -673,10 +673,10 @@ test "a failed commit reports git's message and leaves the index as it was" {
     const want = try s.arena.allocator().print("error(git): git commit failed in {s} (exit 1): hook says no\n", .{s.root});
     try testing.expectEqualStrings(want, logged);
     try testing.expectEqualStrings(before, try s.run(&.{ "ls-files", "--stage" }));
-    try expectState(.untracked, &s, "d.kannwas");
+    try expectState(.untracked, &s, "d.kw");
 
     _ = try s.run(&.{ "config", "--unset", "core.hooksPath" });
-    _ = try s.commitDesign("d.kannwas", "First");
+    _ = try s.commitDesign("d.kw", "First");
     try testing.expectEqualStrings("A  other.txt\n", try s.run(&.{ "status", "--porcelain", "--untracked-files=no" }));
 }
 
@@ -684,37 +684,37 @@ test "commit refuses blank messages, unchanged, ignored and conflicted designs" 
     var s = try Scratch.init();
     defer s.deinit();
     try s.initRepo();
-    try s.write("d.kannwas", "kannwas 2\n");
-    try testing.expectError(error.EmptyMessage, s.commitDesign("d.kannwas", " \n\t"));
-    _ = try s.commitDesign("d.kannwas", "Base");
-    try testing.expectError(error.NothingToCommit, s.commitDesign("d.kannwas", "Again"));
+    try s.write("d.kw", "kannwas 2\n");
+    try testing.expectError(error.EmptyMessage, s.commitDesign("d.kw", " \n\t"));
+    _ = try s.commitDesign("d.kw", "Base");
+    try testing.expectError(error.NothingToCommit, s.commitDesign("d.kw", "Again"));
 
-    try s.write(".gitignore", "ignored.kannwas\n");
-    try s.write("ignored.kannwas", "kannwas 2\n");
-    try expectState(.ignored, &s, "ignored.kannwas");
-    try testing.expectError(error.Ignored, s.commitDesign("ignored.kannwas", "No"));
+    try s.write(".gitignore", "ignored.kw\n");
+    try s.write("ignored.kw", "kannwas 2\n");
+    try expectState(.ignored, &s, "ignored.kw");
+    try testing.expectError(error.Ignored, s.commitDesign("ignored.kw", "No"));
 
     // Both branches change the design: the merge stops on a conflict.
     const base = std.mem.trimEnd(u8, try s.run(&.{ "branch", "--show-current" }), "\n");
     _ = try s.run(&.{ "checkout", "--quiet", "-b", "other" });
-    try s.write("d.kannwas", "kannwas 2\nframe theirs\n");
-    _ = try s.commitDesign("d.kannwas", "Theirs");
+    try s.write("d.kw", "kannwas 2\nframe theirs\n");
+    _ = try s.commitDesign("d.kw", "Theirs");
     _ = try s.run(&.{ "checkout", "--quiet", base });
-    try s.write("d.kannwas", "kannwas 2\nframe ours\n");
-    _ = try s.commitDesign("d.kannwas", "Ours");
+    try s.write("d.kw", "kannwas 2\nframe ours\n");
+    _ = try s.commitDesign("d.kw", "Ours");
     var r = try git(testing.io, testing.allocator, s.root, &.{ "merge", "--quiet", "other" });
     r.deinit(testing.allocator);
     try testing.expectEqual(@as(?u8, 1), r.code);
-    try expectState(.conflicted, &s, "d.kannwas");
-    try testing.expectError(error.Conflicted, s.commitDesign("d.kannwas", "Mine"));
+    try expectState(.conflicted, &s, "d.kw");
+    try testing.expectError(error.Conflicted, s.commitDesign("d.kw", "Mine"));
 
     // Resolved and saved but the merge is unfinished: still refused, since a
     // commit of one file can't conclude a merge.
-    try s.write("d.kannwas", "kannwas 2\nframe both\n");
-    _ = try s.run(&.{ "add", "d.kannwas" });
-    try expectState(.conflicted, &s, "d.kannwas");
+    try s.write("d.kw", "kannwas 2\nframe both\n");
+    _ = try s.run(&.{ "add", "d.kw" });
+    try expectState(.conflicted, &s, "d.kw");
     _ = try s.run(&.{ "merge", "--abort" });
-    try expectState(.unchanged, &s, "d.kannwas");
+    try expectState(.unchanged, &s, "d.kw");
 }
 
 test "diagnostics keep git's first line without its prefix" {

@@ -65,7 +65,7 @@ const cursors = {
 let editor;
 let renderer;
 let state;
-let fileName = "Untitled.kannwas";
+let fileName = "Untitled.kw";
 let frameQueued = false;
 let statusText = "";
 let layersOpen = false;
@@ -186,7 +186,7 @@ function updateBars() {
 }
 
 function displayName() {
-  return fileName.replace(/\.kannwas$/, "");
+  return fileName.replace(/\.(kw|kannwas)$/, "");
 }
 
 function chooseTool(tool) {
@@ -306,7 +306,7 @@ function runAction(action) {
     case "new":
       if (!discardOk()) return;
       editor.newDocument();
-      fileName = "Untitled.kannwas";
+      fileName = "Untitled.kw";
       refit();
       setStatus("New design");
       break;
@@ -317,7 +317,8 @@ function runAction(action) {
       break;
     case "save":
     case "saveAs": {
-      const name = fileName.endsWith(".kannwas") ? fileName : `${fileName}.kannwas`;
+      // A design opened as .kannwas, the older extension, keeps its name.
+      const name = /\.(kw|kannwas)$/.test(fileName) ? fileName : `${fileName}.kw`;
       download(name, editor.save(), "application/octet-stream");
       editor.markSaved();
       fileName = name;
@@ -353,7 +354,7 @@ function wireFiles() {
     const f = e.target.files[0];
     if (f) openFile(f);
   });
-  // Dropping a .kannwas file on the window opens it.
+  // Dropping a .kw or .kannwas file on the window opens it.
   window.addEventListener("dragover", (e) => {
     if (e.dataTransfer.types.includes("Files")) e.preventDefault();
   });

@@ -1,4 +1,4 @@
-; Syntax highlighting for .kannwas version 2.
+; Syntax highlighting for kann-was designs (.kw, or the older .kannwas), version 2.
 
 (comment) @comment
 

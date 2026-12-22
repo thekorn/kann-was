@@ -1004,7 +1004,7 @@ const Harness = struct {
 
     fn init(h: *Harness, text: []const u8) !void {
         h.opened = try storage.open(testing.allocator, text, null);
-        h.live = .{ .gpa = testing.allocator, .doc = &h.opened.doc, .source = h.opened.source, .path = "/designs/card.kannwas" };
+        h.live = .{ .gpa = testing.allocator, .doc = &h.opened.doc, .source = h.opened.source, .path = "/designs/card.kw" };
         h.arena = .init(testing.allocator);
     }
 
@@ -1118,7 +1118,7 @@ test "the overview shows the file, artboard, unsaved work and the text being typ
     try h.init(sample);
     defer h.deinit();
     var d = try h.ok("get_design", "{}");
-    try expectStr("card.kannwas", get(d, &.{ "file", "name" }));
+    try expectStr("card.kw", get(d, &.{ "file", "name" }));
     try testing.expect(!get(d, &.{ "file", "unsaved" }).bool);
     try expectInt(800, get(d, &.{ "artboard", "width" }));
     try expectStr("#F5F1EA", get(d, &.{ "artboard", "background" }));

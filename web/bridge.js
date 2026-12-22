@@ -283,8 +283,8 @@ class Editor {
   newDocument() { this.#run('kw_new_document'); }
   exampleDocument() { this.#run('kw_example_document'); }
 
-  /** Opens a .kannwas design (a string or bytes). Throws with the native
-   * message, such as "Couldn't open a.kannwas: damaged (line 3)", and keeps
+  /** Opens a .kw (or .kannwas) design (a string or bytes). Throws with the native
+   * message, such as "Couldn't open a.kw: damaged (line 3)", and keeps
    * the current design. */
   load(text, name = 'the design') {
     const rc = this.#withBytes(name, (np, nn) => this.#withBytes(text, (p, n) => this.#x.kw_load(p, n, np, nn)));
@@ -292,7 +292,7 @@ class Editor {
     this.#check(rc);
   }
 
-  /** The design as .kannwas text. Call markSaved once it is written. */
+  /** The design as kannwas 2 text. Call markSaved once it is written. */
   save() { return this.#produce('kw_save'); }
   markSaved() { this.#run('kw_mark_saved'); }
   /** The design as a standalone SVG document. */

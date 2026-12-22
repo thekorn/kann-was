@@ -1,6 +1,6 @@
 id = "kannwas"
 name = "Kannwas"
-description = "Syntax highlighting, color swatches and completion for kann-was .kannwas design files (version 2)."
+description = "Syntax highlighting, color swatches and completion for kann-was design files (.kw, and the older .kannwas; version 2)."
 version = "0.1.0"
 schema_version = 1
 authors = ["thekorn"]

@@ -1,4 +1,4 @@
-//! Version 2 of the `.kannwas` format: the authored source of a design, with
+//! Version 2 of the `.kw` format: the authored source of a design, with
 //! named tokens, nested layers and reusable components.
 //!
 //!     kannwas 2
@@ -37,7 +37,7 @@
 //! values in a mode, such as dark, and `mode: "name"` on the artboard draws
 //! the design in it. `//` comments are kept with the item they precede.
 //!
-//! `import "library/button.kannwas" as Button` reads another file, by its
+//! `import "library/button.kw" as Button` reads another file, by its
 //! path relative to this one, and makes what it exports available as
 //! `Button.button` and `Button.colors.ink`; without `as`, under their own
 //! names. Importing draws nothing; instances place imported components.
@@ -104,7 +104,7 @@ pub const Diagnostics = struct {
     }
 
     /// The imported file `line` is in, relative to the design's folder,
-    /// such as "tokens/colors.kannwas"; "" for the design itself.
+    /// such as "tokens/colors.kw"; "" for the design itself.
     pub fn file(d: *const Diagnostics) []const u8 {
         return d.file_buf[0..d.file_len];
     }
@@ -386,10 +386,10 @@ const Import = struct {
     line: usize = 0,
 };
 
-/// One `.kannwas` file of a design: the design itself, or a file it
+/// One `.kw` file of a design: the design itself, or a file it
 /// imports, directly or through other files.
 const File = struct {
-    /// Relative to the design's folder, such as "tokens/colors.kannwas";
+    /// Relative to the design's folder, such as "tokens/colors.kw";
     /// "" for the design itself.
     path: []const u8 = "",
     items: std.ArrayList(Item) = .empty,
@@ -952,9 +952,23 @@ fn dotted(s: []const u8, dots: usize) bool {
     return n == dots + 1;
 }
 
-/// An import path: relative, with `/` between folders, to a `.kannwas` file.
+/// The file name extension of a design.
+pub const extension = ".kw";
+/// The deprecated extension, which designs and imports may still use.
+pub const legacy_extension = ".kannwas";
+
+/// Whether the file name or path `name` ends in a design extension, with
+/// something before it.
+pub fn isDesignName(name: []const u8) bool {
+    inline for (.{ extension, legacy_extension }) |ext|
+        if (std.mem.endsWith(u8, name, ext) and name.len > ext.len) return true;
+    return false;
+}
+
+/// An import path: relative, with `/` between folders, to a `.kw` or
+/// `.kw` file.
 fn validImportPath(path: []const u8) bool {
-    if (!std.mem.endsWith(u8, path, ".kannwas") or path.len == ".kannwas".len) return false;
+    if (!isDesignName(path)) return false;
     if (path[0] == '/' or std.mem.findScalar(u8, path, '\\') != null or std.mem.findScalar(u8, path, 0) != null) return false;
     // No drive letters or URLs.
     return std.mem.findScalar(u8, path, ':') == null;
@@ -1368,7 +1382,7 @@ fn keepStrings(a: Allocator, old: ?Shape, s: Shape) Allocator.Error!Shape {
 /// How the reader gets the files a design imports.
 pub const Files = struct {
     ctx: *const anyopaque,
-    /// The design's own file name, such as "FOCUS.kannwas", so a file that
+    /// The design's own file name, such as "FOCUS.kw", so a file that
     /// imports it back is a cycle.
     name: []const u8,
     /// Reads the whole file at `path`, relative to the design's folder,
@@ -3058,7 +3072,7 @@ test "invalid references and unsupported constructs name their line" {
         .{ .src = head ++ "x = frame {name: \"open}\n", .err = error.Malformed, .line = 4, .subject = "unterminated string" },
         .{ .src = head ++ "x = asset {}\n", .err = error.Unsupported, .line = 4, .subject = "asset" },
         .{ .src = head ++ "b = frame {}\n", .err = error.Malformed, .line = 4, .subject = "b" },
-        .{ .src = head ++ "import \"tokens/colors.kannwas\" as Colors\n", .err = error.Unsupported, .line = 4, .subject = "import" },
+        .{ .src = head ++ "import \"tokens/colors.kw\" as Colors\n", .err = error.Unsupported, .line = 4, .subject = "import" },
         .{ .src = head ++ "@variants(x)\nx = frame {}\n", .err = error.Unsupported, .line = 4, .subject = "variants" },
         .{ .src = head ++ "x = frame {\n  border: {color: #FFF}\n}\n", .err = error.Unsupported, .line = 5, .subject = "border" },
         .{ .src = head ++ "x = frame {\n", .err = error.Malformed, .line = 5, .subject = "" },
@@ -3083,8 +3097,8 @@ test "invalid references and unsupported constructs name their line" {
 test "running out of memory while reading imports leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: Allocator) !void {
-            const text = "import \"components/button.kannwas\" as B\nok = frame : B.quiet {label {contents: \"OK\"}}\n";
-            const files: Files = .{ .ctx = &library, .name = "card.kannwas", .readFn = TestFiles.get };
+            const text = "import \"components/button.kw\" as B\nok = frame : B.quiet {label {contents: \"OK\"}}\n";
+            const files: Files = .{ .ctx = &library, .name = "card.kw", .readFn = TestFiles.get };
             const doc, const src = try readFiles(gpa, text, 2, files, null);
             var d = doc;
             d.deinit();
@@ -3124,14 +3138,14 @@ const TestFiles = struct {
 
     fn open(t: *const TestFiles, text: []const u8, diag: ?*Diagnostics) !Loaded {
         const nl = std.mem.findScalar(u8, text, '\n').?;
-        const files: Files = .{ .ctx = t, .name = "card.kannwas", .readFn = get };
+        const files: Files = .{ .ctx = t, .name = "card.kw", .readFn = get };
         const doc, const src = try readFiles(testing.allocator, text[nl + 1 ..], 2, files, diag);
         return .{ .doc = doc, .src = src };
     }
 };
 
 const library: TestFiles = .{ .files = &.{
-    .{ "tokens/colors.kannwas",
+    .{ "tokens/colors.kw",
     \\kannwas 2
     \\
     \\export colors = tokens {
@@ -3148,10 +3162,10 @@ const library: TestFiles = .{ .files = &.{
     \\}
     \\
     },
-    .{ "components/button.kannwas",
+    .{ "components/button.kw",
     \\kannwas 2
     \\
-    \\import "../tokens/colors.kannwas"
+    \\import "../tokens/colors.kw"
     \\
     \\export button = frame {
     \\  width: 100,
@@ -3166,11 +3180,12 @@ const library: TestFiles = .{ .files = &.{
     \\secret = frame {width: 1, height: 1}
     \\
     },
-    .{ "other.kannwas", "kannwas 2\nexport colors = tokens {ink: #000000}\nexport dark = mode {colors.ink: #222222}\n" },
-    .{ "a.kannwas", "kannwas 2\nimport \"b.kannwas\"\n" },
-    .{ "b.kannwas", "kannwas 2\nimport \"a.kannwas\"\n" },
-    .{ "broken.kannwas", "kannwas 2\nx = frame {fill: colors.nope}\n" },
-    .{ "headless.kannwas", "x = frame {}\n" },
+    .{ "other.kw", "kannwas 2\nexport colors = tokens {ink: #000000}\nexport dark = mode {colors.ink: #222222}\n" },
+    // A cycle through a file with the older extension.
+    .{ "a.kw", "kannwas 2\nimport \"b.kannwas\"\n" },
+    .{ "b.kannwas", "kannwas 2\nimport \"a.kw\"\n" },
+    .{ "broken.kw", "kannwas 2\nx = frame {fill: colors.nope}\n" },
+    .{ "headless.kw", "x = frame {}\n" },
 } };
 
 test "a design draws what other files export, and a save writes only the design" {
@@ -3178,8 +3193,8 @@ test "a design draws what other files export, and a save writes only the design"
         \\kannwas 2
         \\
         \\// Components and tokens from files beside this one.
-        \\import "components/button.kannwas" as Button
-        \\import "tokens/colors.kannwas" as Colors
+        \\import "components/button.kw" as Button
+        \\import "tokens/colors.kw" as Colors
         \\
         \\artboard {width: 400, height: 300, background: Colors.colors.paper}
         \\
@@ -3225,7 +3240,7 @@ test "a design draws what other files export, and a save writes only the design"
     };
     defer testing.allocator.free(bytes);
     defer r.deinit();
-    try expectContains(bytes, "import \"components/button.kannwas\" as Button\nimport \"tokens/colors.kannwas\" as Colors\n");
+    try expectContains(bytes, "import \"components/button.kw\" as Button\nimport \"tokens/colors.kw\" as Colors\n");
     try expectContains(bytes, "  label {contents: \"Yes\"}");
     try expectContains(bytes, "fill: #FF0000");
     try testing.expect(std.mem.find(u8, bytes, "export") == null);
@@ -3251,8 +3266,8 @@ test "modes of one name from several files are one mode, and a file loads once" 
     const text =
         \\kannwas 2
         \\
-        \\import "components/button.kannwas"
-        \\import "tokens/colors.kannwas"
+        \\import "components/button.kw"
+        \\import "tokens/colors.kw"
         \\
         \\dark = mode {
         \\  colors.paper: #000000
@@ -3293,29 +3308,31 @@ test "modes of one name from several files are one mode, and a file loads once" 
 
 test "missing files, cycles and clashes between files name the file and line" {
     const cases = [_]struct { src: []const u8, err: anyerror, file: []const u8 = "", line: usize, subject: []const u8 }{
-        .{ .src = "import \"nope.kannwas\"\n", .err = error.MissingFile, .line = 2, .subject = "nope.kannwas" },
-        .{ .src = "import \"a.kannwas\"\n", .err = error.ImportCycle, .file = "b.kannwas", .line = 2, .subject = "a.kannwas" },
-        .{ .src = "import \"./card.kannwas\"\n", .err = error.ImportCycle, .line = 2, .subject = "./card.kannwas" },
-        .{ .src = "import \"broken.kannwas\"\n", .err = error.UnknownReference, .file = "broken.kannwas", .line = 2, .subject = "colors.nope" },
-        .{ .src = "import \"headless.kannwas\"\n", .err = error.Malformed, .file = "headless.kannwas", .line = 1, .subject = "kannwas 2" },
-        .{ .src = "import \"/tmp/x.kannwas\"\n", .err = error.Malformed, .line = 2, .subject = "/tmp/x.kannwas" },
+        .{ .src = "import \"nope.kw\"\n", .err = error.MissingFile, .line = 2, .subject = "nope.kw" },
+        .{ .src = "import \"a.kw\"\n", .err = error.ImportCycle, .file = "b.kannwas", .line = 2, .subject = "a.kw" },
+        .{ .src = "import \"./card.kw\"\n", .err = error.ImportCycle, .line = 2, .subject = "./card.kw" },
+        .{ .src = "import \"broken.kw\"\n", .err = error.UnknownReference, .file = "broken.kw", .line = 2, .subject = "colors.nope" },
+        .{ .src = "import \"headless.kw\"\n", .err = error.Malformed, .file = "headless.kw", .line = 1, .subject = "kannwas 2" },
+        .{ .src = "import \"/tmp/x.kw\"\n", .err = error.Malformed, .line = 2, .subject = "/tmp/x.kw" },
         .{ .src = "import \"x.elyx\"\n", .err = error.Malformed, .line = 2, .subject = "x.elyx" },
-        .{ .src = "import \"c:/x.kannwas\"\n", .err = error.Malformed, .line = 2, .subject = "c:/x.kannwas" },
+        .{ .src = "import \"x.kw.bak\"\n", .err = error.Malformed, .line = 2, .subject = "x.kw.bak" },
+        .{ .src = "import \"nope.kannwas\"\n", .err = error.MissingFile, .line = 2, .subject = "nope.kannwas" },
+        .{ .src = "import \"c:/x.kw\"\n", .err = error.Malformed, .line = 2, .subject = "c:/x.kw" },
         // Only what a file exports, and only from the files it imports.
-        .{ .src = "import \"components/button.kannwas\" as B\nx = frame : B.secret {}\n", .err = error.UnknownReference, .line = 3, .subject = "B.secret" },
-        .{ .src = "import \"tokens/colors.kannwas\" as C\nx = frame {fill: C.palette.red}\n", .err = error.UnknownReference, .line = 3, .subject = "C.palette.red" },
-        .{ .src = "import \"components/button.kannwas\" as B\nx = frame {fill: B.colors.ink}\n", .err = error.UnknownReference, .line = 3, .subject = "B.colors.ink" },
-        .{ .src = "import \"components/button.kannwas\"\nx = frame {fill: colors.ink}\n", .err = error.UnknownReference, .line = 3, .subject = "colors.ink" },
-        .{ .src = "import \"tokens/colors.kannwas\" as C\nx = frame : C {}\n", .err = error.UnknownReference, .line = 3, .subject = "C" },
+        .{ .src = "import \"components/button.kw\" as B\nx = frame : B.secret {}\n", .err = error.UnknownReference, .line = 3, .subject = "B.secret" },
+        .{ .src = "import \"tokens/colors.kw\" as C\nx = frame {fill: C.palette.red}\n", .err = error.UnknownReference, .line = 3, .subject = "C.palette.red" },
+        .{ .src = "import \"components/button.kw\" as B\nx = frame {fill: B.colors.ink}\n", .err = error.UnknownReference, .line = 3, .subject = "B.colors.ink" },
+        .{ .src = "import \"components/button.kw\"\nx = frame {fill: colors.ink}\n", .err = error.UnknownReference, .line = 3, .subject = "colors.ink" },
+        .{ .src = "import \"tokens/colors.kw\" as C\nx = frame : C {}\n", .err = error.UnknownReference, .line = 3, .subject = "C" },
         // One name, two things.
-        .{ .src = "import \"tokens/colors.kannwas\" as card\ncard = frame {}\n", .err = error.Conflict, .line = 2, .subject = "card" },
-        .{ .src = "import \"tokens/colors.kannwas\"\ncolors = tokens {x: 1}\n", .err = error.Conflict, .line = 2, .subject = "colors" },
-        .{ .src = "import \"tokens/colors.kannwas\"\nimport \"other.kannwas\"\n", .err = error.Conflict, .line = 3, .subject = "colors" },
-        .{ .src = "import \"tokens/colors.kannwas\" as A\nimport \"tokens/colors.kannwas\" as A\n", .err = error.Conflict, .line = 3, .subject = "tokens/colors.kannwas" },
-        .{ .src = "import \"tokens/colors.kannwas\" as A\nimport \"x/../tokens/colors.kannwas\" as B\n", .err = error.Conflict, .line = 3, .subject = "x/../tokens/colors.kannwas" },
-        .{ .src = "import \"tokens/colors.kannwas\" as A\nimport \"other.kannwas\" as A\n", .err = error.Conflict, .line = 3, .subject = "A" },
+        .{ .src = "import \"tokens/colors.kw\" as card\ncard = frame {}\n", .err = error.Conflict, .line = 2, .subject = "card" },
+        .{ .src = "import \"tokens/colors.kw\"\ncolors = tokens {x: 1}\n", .err = error.Conflict, .line = 2, .subject = "colors" },
+        .{ .src = "import \"tokens/colors.kw\"\nimport \"other.kw\"\n", .err = error.Conflict, .line = 3, .subject = "colors" },
+        .{ .src = "import \"tokens/colors.kw\" as A\nimport \"tokens/colors.kw\" as A\n", .err = error.Conflict, .line = 3, .subject = "tokens/colors.kw" },
+        .{ .src = "import \"tokens/colors.kw\" as A\nimport \"x/../tokens/colors.kw\" as B\n", .err = error.Conflict, .line = 3, .subject = "x/../tokens/colors.kw" },
+        .{ .src = "import \"tokens/colors.kw\" as A\nimport \"other.kw\" as A\n", .err = error.Conflict, .line = 3, .subject = "A" },
         // Two dark modes that both set the same token.
-        .{ .src = "import \"tokens/colors.kannwas\" as A\nimport \"other.kannwas\" as B\nartboard {width: 9, height: 9, mode: \"dark\"}\ndark = mode {A.colors.ink: #333333}\n", .err = error.Conflict, .file = "tokens/colors.kannwas", .line = 13, .subject = "colors.ink" },
+        .{ .src = "import \"tokens/colors.kw\" as A\nimport \"other.kw\" as B\nartboard {width: 9, height: 9, mode: \"dark\"}\ndark = mode {A.colors.ink: #333333}\n", .err = error.Conflict, .file = "tokens/colors.kw", .line = 13, .subject = "colors.ink" },
     };
     for (cases) |c| {
         const text = try std.mem.concat(testing.allocator, u8, &.{ "kannwas 2\n", c.src });

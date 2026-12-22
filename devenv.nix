@@ -29,7 +29,7 @@
     targets = [ "wasm32-wasip2" ];
   };
 
-  # kannwas-lsp, the language server for .kannwas files, lands in zig-out/bin,
+  # kannwas-lsp, the language server for .kw files, lands in zig-out/bin,
   # so editors started from this shell find it after `zig build`.
   enterShell = ''
     export PATH="$DEVENV_ROOT/zig-out/bin:$PATH"

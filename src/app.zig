@@ -757,8 +757,8 @@ pub const App = struct {
                 const paths = nanoui.dialog.open(s.gpa, .{
                     .title = "Open Design",
                     .filters = &.{
-                        .{ .name = "Designs", .extensions = &.{ storage.extension[1..], fig_import.extension[1..] } },
-                        .{ .name = "kann-was design", .extensions = &.{storage.extension[1..]} },
+                        .{ .name = "Designs", .extensions = &(storage.dialog_extensions ++ .{fig_import.extension[1..]}) },
+                        .{ .name = "kann-was design", .extensions = &storage.dialog_extensions },
                         .{ .name = "Figma file", .extensions = &.{fig_import.extension[1..]} },
                     },
                 }) catch |e| return s.failed(null, "Couldn't show the open dialog: {t}", .{e});
@@ -773,11 +773,13 @@ pub const App = struct {
             .save => if (s.path) |p| s.saveTo(p) else s.perform(.save_as),
             .save_as => {
                 var name_buf: [128]u8 = undefined;
-                const name = std.mem.print(&name_buf, "{s}{s}", .{ stem(s.fileName()), storage.extension }) catch "Untitled.kannwas";
+                // A design saved as .kannwas keeps that extension; others get .kw.
+                const ext = if (s.path != null and std.mem.endsWith(u8, s.path.?, storage.legacy_extension)) storage.legacy_extension else storage.extension;
+                const name = std.mem.print(&name_buf, "{s}{s}", .{ stem(s.fileName()), ext }) catch "Untitled" ++ storage.extension;
                 const path = (nanoui.dialog.save(s.gpa, .{
                     .title = "Save Design",
                     .name = name,
-                    .filters = &.{.{ .name = "kann-was design", .extensions = &.{storage.extension[1..]} }},
+                    .filters = &.{.{ .name = "kann-was design", .extensions = &storage.dialog_extensions }},
                 }) catch |e| return s.failed(null, "Couldn't show the save dialog: {t}", .{e})) orelse return;
                 defer s.gpa.free(path);
                 s.saveTo(path);
@@ -885,7 +887,7 @@ pub const App = struct {
     }
 
     /// Imports the Figma file at `path` as a new, unsaved design, which
-    /// saving writes to a `.kannwas` file the user chooses; the `.fig`
+    /// saving writes to a `.kw` file the user chooses; the `.fig`
     /// stays as it was. What couldn't be kept goes to the status bar and
     /// the comments at the top of the design, and with `show_notes` also
     /// to a dialog.

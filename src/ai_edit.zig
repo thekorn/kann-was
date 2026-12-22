@@ -518,7 +518,7 @@ const Harness = struct {
         const h = try gpa.create(Harness);
         errdefer gpa.destroy(h);
         h.opened = try storage.open(gpa, text, null);
-        h.live = .{ .gpa = gpa, .doc = &h.opened.doc, .source = h.opened.source, .path = "/home/someone/private/landing.kannwas" };
+        h.live = .{ .gpa = gpa, .doc = &h.opened.doc, .source = h.opened.source, .path = "/home/someone/private/landing.kw" };
         h.arena = .init(gpa);
         return h;
     }
@@ -644,7 +644,7 @@ test "context gives the selection in full and the design's text as quoted data" 
     try testing.expect(std.mem.startsWith(u8, text, header));
     const v = try json.parseFromSliceLeaky(json.Value, h.a(), text[header.len..], .{});
     const o = v.object;
-    try testing.expectEqualStrings("landing.kannwas", o.get("file").?.string);
+    try testing.expectEqualStrings("landing.kw", o.get("file").?.string);
     try testing.expect(std.mem.find(u8, text, "/home/someone") == null);
     try testing.expectEqual(@as(i64, h.id("title")), o.get("primary").?.integer);
     const selected = o.get("selection").?.array.items;
@@ -914,9 +914,9 @@ test "a design built beside existing layers leaves them as they were" {
     try testing.expectEqualStrings(before, try h.save());
 }
 
-/// examples/components.kannwas, read as the editor opens it.
+/// examples/components.kw, read as the editor opens it.
 fn openComponents() !*Harness {
-    const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, "examples/components.kannwas", testing.allocator, .limited(1 << 20));
+    const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, "examples/components.kw", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(text);
     return Harness.open(text);
 }

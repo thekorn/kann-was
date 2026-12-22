@@ -406,9 +406,9 @@ pub const Editor = struct {
         e.replaceDocument(doc, try storage.newSource(e.gpa));
     }
 
-    /// Opens a .kannwas design. On failure the current design stays, and
+    /// Opens a .kw design. On failure the current design stays, and
     /// `message` gets the native status text, such as
-    /// "Couldn't open a.kannwas: damaged (line 3)".
+    /// "Couldn't open a.kw: damaged (line 3)".
     pub fn load(e: *Editor, bytes: []const u8, name: []const u8, message: *std.Io.Writer) error{ Failed, WriteFailed }!void {
         var diag: storage.Diagnostics = .{};
         const opened = storage.open(e.gpa, bytes, &diag) catch |err| {
@@ -565,7 +565,7 @@ fn numberSlot(s: *Shape, prop: Prop) *f32 {
 }
 
 /// The inspector's limits, plus a stroke width that is never negative, as
-/// .kannwas files require.
+/// .kw files require.
 fn clamp(prop: Prop, v: f32) f32 {
     return switch (prop) {
         .w, .h => @max(1, v),
@@ -953,13 +953,13 @@ test "a damaged design names its line and keeps the open one" {
     var msg: std.Io.Writer.Allocating = .init(testing.allocator);
     defer msg.deinit();
     const n = e.doc.shapes.items.len;
-    try testing.expectError(error.Failed, e.load("kannwas 2\n\nb = frame {fill: #12}\n", "a.kannwas", &msg.writer));
-    try testing.expectEqualStrings("Couldn't open a.kannwas: damaged (line 3)", msg.written());
+    try testing.expectError(error.Failed, e.load("kannwas 2\n\nb = frame {fill: #12}\n", "a.kw", &msg.writer));
+    try testing.expectEqualStrings("Couldn't open a.kw: damaged (line 3)", msg.written());
     try testing.expectEqual(n, e.doc.shapes.items.len);
     msg.clearRetainingCapacity();
     // Other format versions are refused the same way.
-    try testing.expectError(error.Failed, e.load("kannwas 99\n\nb = frame {width: 10, height: 10}\n", "old.kannwas", &msg.writer));
-    try testing.expectEqualStrings("Couldn't open old.kannwas: uses a format version this kann-was can't read (line 1)", msg.written());
+    try testing.expectError(error.Failed, e.load("kannwas 99\n\nb = frame {width: 10, height: 10}\n", "old.kw", &msg.writer));
+    try testing.expectEqualStrings("Couldn't open old.kw: uses a format version this kann-was can't read (line 1)", msg.written());
     try testing.expectEqual(n, e.doc.shapes.items.len);
     msg.clearRetainingCapacity();
 
@@ -971,7 +971,7 @@ test "a damaged design names its line and keeps the open one" {
     try e.save(&saved.writer);
     e.markSaved();
     try testing.expect(!e.dirty());
-    try e.load(saved.written(), "b.kannwas", &msg.writer);
+    try e.load(saved.written(), "b.kw", &msg.writer);
     try testing.expectEqual(3, e.doc.shapes.items[0].x);
     try testing.expect(!e.dirty() and !e.doc.canUndo());
 }
@@ -982,14 +982,14 @@ test "a version 2 design reopens with its references and saves them back" {
     var msg: std.Io.Writer.Allocating = .init(testing.allocator);
     defer msg.deinit();
     const v2 = "kannwas 2\n\nc = tokens {\n  ink: #111111\n}\n\nb = frame {left: 1, top: 2, width: 3, height: 4, fill: c.ink}\n";
-    try testing.expectError(error.Failed, e.load("kannwas 2\n\nb = frame {fill: c.ivory}\n", "x.kannwas", &msg.writer));
-    try testing.expectEqualStrings("Couldn't open x.kannwas: refers to unknown c.ivory (line 3)", msg.written());
+    try testing.expectError(error.Failed, e.load("kannwas 2\n\nb = frame {fill: c.ivory}\n", "x.kw", &msg.writer));
+    try testing.expectEqualStrings("Couldn't open x.kw: refers to unknown c.ivory (line 3)", msg.written());
 
-    try e.load(v2, "y.kannwas", &msg.writer);
+    try e.load(v2, "y.kw", &msg.writer);
     const kept = e.source;
     msg.clearRetainingCapacity();
-    try testing.expectError(error.Failed, e.load("kannwas 2\nimport \"a.kannwas\" as A\n", "z.kannwas", &msg.writer));
-    try testing.expectEqualStrings("Couldn't open z.kannwas: imports other files, which only the desktop editor can read (line 2)", msg.written());
+    try testing.expectError(error.Failed, e.load("kannwas 2\nimport \"a.kw\" as A\n", "z.kw", &msg.writer));
+    try testing.expectEqualStrings("Couldn't open z.kw: imports other files, which only the desktop editor can read (line 2)", msg.written());
     // A failed open keeps the open design and its source.
     try testing.expectEqual(kept, e.source);
 
@@ -1006,7 +1006,7 @@ test "a version 2 design reopens with its references and saves them back" {
     saved.clearRetainingCapacity();
     try e.save(&saved.writer);
     try testing.expect(std.mem.startsWith(u8, saved.written(), "kannwas 2\n"));
-    try e.load(saved.written(), "new.kannwas", &msg.writer);
+    try e.load(saved.written(), "new.kw", &msg.writer);
     try testing.expectEqual(1, e.doc.shapes.items.len);
 }
 
@@ -1743,7 +1743,7 @@ test "kw_ files: a failed open leaves its message, save and export fill the buff
     const n = d.shapes.items.len;
 
     const bad = "kannwas 2\n\nb = frame {fill: #12}\n";
-    try expectFail(withString(wasm.load, .{ bad.ptr, bad.len }, "a.kannwas"), "Couldn't open a.kannwas: damaged (line 3)");
+    try expectFail(withString(wasm.load, .{ bad.ptr, bad.len }, "a.kw"), "Couldn't open a.kw: damaged (line 3)");
     try testing.expectEqual(n, d.shapes.items.len);
 
     _ = wasm.setNumber(d.shapes.items[0].id, 2, 3);
@@ -1762,7 +1762,7 @@ test "kw_ files: a failed open leaves its message, save and export fill the buff
 
     try testing.expectEqual(0, wasm.newDocument());
     try testing.expectEqual(0, wasm.editor.doc.shapes.items.len);
-    try testing.expectEqual(0, withString(wasm.load, .{ saved.ptr, saved.len }, "b.kannwas"));
+    try testing.expectEqual(0, withString(wasm.load, .{ saved.ptr, saved.len }, "b.kw"));
     try testing.expectEqual(n, wasm.editor.doc.shapes.items.len);
     try testing.expectEqual(3, wasm.editor.doc.shapes.items[0].x);
     try testing.expect(!wasm.editor.dirty());
@@ -1808,8 +1808,8 @@ test "kw_ calls out of memory fail with a message and keep the design" {
     try expectFail(wasm.save(), "Out of memory");
     // Opening a design that needs memory fails like a damaged file would.
     const design = "kannwas 2\n\nb = frame {width: 10, height: 10}\n";
-    try testing.expectEqual(-1, wasm.load(design, design.len, "b.kannwas", 9));
-    try testing.expect(std.mem.startsWith(u8, kwOut(), "Couldn't open b.kannwas: "));
+    try testing.expectEqual(-1, wasm.load(design, design.len, "b.kw", 4));
+    try testing.expect(std.mem.startsWith(u8, kwOut(), "Couldn't open b.kw: "));
     try testing.expectEqual(n, d.shapes.items.len);
     try testing.expectEqual(revision, d.revision);
 
@@ -1823,6 +1823,6 @@ test "kw_ calls out of memory fail with a message and keep the design" {
     kwOpen(null);
     try testing.expectEqual(0, wasm.init());
     wasm.test_gpa.fail_index = wasm.test_gpa.alloc_index;
-    try expectFail(wasm.load(design, design.len, "b.kannwas", 9), "Out of memory");
+    try expectFail(wasm.load(design, design.len, "b.kw", 4), "Out of memory");
     try expectFail(wasm.state(), "Out of memory");
 }

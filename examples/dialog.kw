@@ -2,8 +2,8 @@ kannwas 2
 
 // A dialog built from files in library/. The tokens come in by their own
 // names; the buttons by the alias Button.
-import "library/tokens.kannwas"
-import "library/button.kannwas" as Button
+import "library/tokens.kw"
+import "library/button.kw" as Button
 
 artboard {width: 640, height: 400, background: colors.paper}
 

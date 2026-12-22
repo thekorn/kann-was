@@ -1,4 +1,4 @@
-//! kannwas-lsp: a language server for version 2 `.kannwas` designs.
+//! kannwas-lsp: a language server for version 2 `.kw` designs.
 //!
 //! It speaks LSP 3.17 over stdin and stdout, with Content-Length framing and
 //! UTF-16 positions, and needs no arguments. It offers:
@@ -900,7 +900,7 @@ fn keywordDoc(s: []const u8) ?[]const u8 {
         .{ "artboard", "The page: `width`, `height`, `background` and the `mode` it is drawn in." },
         .{ "mode", "A mode, such as dark: the tokens it names as `group.token` take the values it gives them while `mode` on the artboard names it." },
         .{ "export", "Marks a component, token group or mode as public: files that import this one can use it." },
-        .{ "import", "Brings in another `.kannwas` file, by its path relative to this one. With `as Alias`, use its exported names as `Alias.name`; without, by their own names." },
+        .{ "import", "Brings in another `.kw` file, by its path relative to this one. With `as Alias`, use its exported names as `Alias.name`; without, by their own names." },
         .{ "as", "Names an imported file: its exports are then `Alias.component` and `Alias.group.token`." },
         .{ "none", "No color." },
         .{ "true", "Boolean true." },
@@ -1834,7 +1834,7 @@ fn featuresAt(a: Allocator, text: []const u8) !struct { f: Features, pos: u32 } 
 fn features(a: Allocator, text: []const u8) !Features {
     const an = try a.create(Analysis);
     an.* = try .init(a, text);
-    return .{ .an = an, .uri = "file:///t.kannwas" };
+    return .{ .an = an, .uri = "file:///t.kw" };
 }
 
 /// The hover at the start of the first `needle` in `text`, plus `skip` bytes.
@@ -1967,12 +1967,12 @@ test "a session over stdio: diagnostics, hover with a swatch, definition, exit" 
         \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}
         ,
         try gpa.print(
-            \\{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///a.kannwas","languageId":"kannwas","version":1,"text":{s}}}}}}}
+            \\{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///a.kw","languageId":"kannwas","version":1,"text":{s}}}}}}}
         , .{text.written()}),
         // On `accent` in `fill: colors.accent`.
-        \\{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///a.kannwas"},"position":{"line":6,"character":42}}}
+        \\{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///a.kw"},"position":{"line":6,"character":42}}}
         ,
-        \\{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///a.kannwas"},"position":{"line":6,"character":42}}}
+        \\{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///a.kw"},"position":{"line":6,"character":42}}}
         ,
         \\{"jsonrpc":"2.0","id":4,"method":"shutdown"}
         ,
@@ -2335,10 +2335,10 @@ test "diagnostics take names from imported files, which the editor's reader then
     const a = arena.allocator();
     const io = testing.io;
     // Relative to the current directory, which a client never sends.
-    const uri = "file://examples/dialog.kannwas";
+    const uri = "file://examples/dialog.kw";
 
     // The example: names from both imports, overrides into imported children.
-    const dialog = try Io.Dir.cwd().readFileAlloc(io, "examples/dialog.kannwas", a, .unlimited);
+    const dialog = try Io.Dir.cwd().readFileAlloc(io, "examples/dialog.kw", a, .unlimited);
     var an: Analysis = try .init(a, dialog);
     try testing.expectEqual(0, (try (Features{ .an = &an, .uri = uri, .io = io }).diagnostics(testing.allocator)).len);
 
@@ -2346,7 +2346,7 @@ test "diagnostics take names from imported files, which the editor's reader then
     // what isn't there.
     const text =
         \\kannwas 2
-        \\import "library/button.kannwas" as Button
+        \\import "library/button.kw" as Button
         \\x = frame : Button.big {}
         \\y = frame {fill: shades.ink}
     ;
@@ -2463,10 +2463,10 @@ test "a session over stdio: edits, completion, references, outline, colors and e
     const a = arena.allocator();
     var text: Io.Writer.Allocating = .init(a);
     try json.Stringify.value(sample ++ "x = ellipse {stroke: }", .{}, &text.writer);
-    const doc = "\"textDocument\":{\"uri\":\"file:///a.kannwas\"}";
+    const doc = "\"textDocument\":{\"uri\":\"file:///a.kw\"}";
     const res = try session(a, &.{
         // Opened broken, then fixed by a full-text change.
-        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a.kannwas","text":"kannwas 2\nx = frame {fill: c.d}"}}}
+        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a.kw","text":"kannwas 2\nx = frame {fill: c.d}"}}}
         ,
         try a.print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{{s},\"contentChanges\":[{{\"text\":\"x\"}},{{\"text\":{s}}}]}}}}", .{ doc, text.written() }),
         // After `stroke: ` on the last line, typed with a space.
@@ -2487,7 +2487,7 @@ test "a session over stdio: edits, completion, references, outline, colors and e
         ,
         \\{"jsonrpc":"2.0","id":99,"result":null}
         ,
-        \\{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a.kannwas"}}}
+        \\{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a.kw"}}}
         ,
         // A closed document answers null.
         try a.print("{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/documentSymbol\",\"params\":{{{s}}}}}", .{doc}),
@@ -2518,7 +2518,7 @@ test "a session over stdio: edits, completion, references, outline, colors and e
     try testing.expectEqual(3, get(o[3], "result").?.array.items.len);
     const refs = get(o[4], "result").?.array.items;
     try testing.expectEqual(2, refs.len);
-    try testing.expectEqualStrings("file:///a.kannwas", get(refs[0], "uri").?.string);
+    try testing.expectEqualStrings("file:///a.kw", get(refs[0], "uri").?.string);
     try testing.expectEqual(57, get(get(get(refs[0], "range").?, "start").?, "character").?.integer);
 
     const symbols = get(o[5], "result").?.array.items;
@@ -2536,6 +2536,6 @@ test "a session over stdio: edits, completion, references, outline, colors and e
     try testing.expect(get(o[11], "id").? == .null);
     // Closing clears the document's diagnostics.
     try testing.expectEqual(0, get(get(o[12], "params").?, "diagnostics").?.array.items.len);
-    try testing.expectEqualStrings("file:///a.kannwas", get(get(o[12], "params").?, "uri").?.string);
+    try testing.expectEqualStrings("file:///a.kw", get(get(o[12], "params").?, "uri").?.string);
     try testing.expect(get(o[13], "result").? == .null);
 }

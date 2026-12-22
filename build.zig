@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run the editor (opens its window)").dependOn(&run.step);
 
-    // The language server for .kannwas files, for editors such as Zed:
+    // The language server for .kw files, for editors such as Zed:
     // LSP over stdin and stdout, no arguments needed.
     const lsp = b.addExecutable(.{
         .name = "kannwas-lsp",
@@ -68,10 +68,10 @@ pub fn build(b: *std.Build) void {
         }),
     }));
     snapshot.addPassthruArgs();
-    b.step("snapshot", "Render the editor offscreen to a PNG (-- out.png [design.kannwas])").dependOn(&snapshot.step);
+    b.step("snapshot", "Render the editor offscreen to a PNG (-- out.png [design.kw])").dependOn(&snapshot.step);
 
     // Frame times while the canvas pans and zooms, offscreen:
-    // `just bench design.kannwas`.
+    // `just bench design.kw`.
     const bench_exe = b.addExecutable(.{
         .name = "kann-was-bench",
         .root_module = b.createModule(.{
@@ -83,7 +83,7 @@ pub fn build(b: *std.Build) void {
     });
     const bench = b.addRunArtifact(bench_exe);
     bench.addPassthruArgs();
-    b.step("bench", "Time canvas frames while panning and zooming (-- design.kannwas [--render] [--json FILE] [--compare FILE])").dependOn(&bench.step);
+    b.step("bench", "Time canvas frames while panning and zooming (-- design.kw [--render] [--json FILE] [--compare FILE])").dependOn(&bench.step);
 
     // The web editor: the document and canvas logic compiled to WebAssembly,
     // next to the JavaScript UI and WebGL renderer in web/. It is part of the

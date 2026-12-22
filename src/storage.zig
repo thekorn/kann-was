@@ -1,4 +1,4 @@
-//! Saves and reopens editable designs as `.kannwas` files.
+//! Saves and reopens editable designs as `.kw` files.
 //!
 //! A design file is UTF-8 text whose first line is `kannwas 2`. The rest is
 //! the authored structure of the design: tokens, nested layers and
@@ -15,7 +15,14 @@ const Document = document.Document;
 const source = @import("source.zig");
 pub const Source = source.Source;
 
-pub const extension = ".kannwas";
+/// New designs are saved as `.kw` files.
+pub const extension = source.extension;
+/// Deprecated: designs saved before `.kw` became the default. They still
+/// open, import and save in place under their own name.
+pub const legacy_extension = source.legacy_extension;
+/// Both extensions without their dot, for file dialogs.
+pub const dialog_extensions = [_][]const u8{ extension[1..], legacy_extension[1..] };
+pub const isDesignName = source.isDesignName;
 pub const magic = "kannwas";
 pub const format_version: u32 = source.version;
 
@@ -146,7 +153,7 @@ pub fn printReason(w: *Io.Writer, err: anyerror, diag: *const Diagnostics) Io.Wr
 }
 
 /// Says where `open` or `openFile` failed: " (line 3)", or
-/// " (tokens/colors.kannwas, line 3)" in an imported file; nothing when the
+/// " (tokens/colors.kw, line 3)" in an imported file; nothing when the
 /// failure is not tied to a line.
 pub fn printWhere(w: *Io.Writer, diag: *const Diagnostics) Io.Writer.Error!void {
     if (diag.line == 0) return;

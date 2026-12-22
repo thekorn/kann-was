@@ -108,7 +108,7 @@ test "only errors by default; --verbose writes every level" {
     const log = Scoped(.git);
     log.err("git {s} failed", .{"commit"});
     log.warn("a warning", .{});
-    log.info("Saved {s}", .{"a.kannwas"});
+    log.info("Saved {s}", .{"a.kw"});
     log.debug("ran git", .{});
     try testing.expectEqualStrings("error(git): git commit failed\n", captured());
 

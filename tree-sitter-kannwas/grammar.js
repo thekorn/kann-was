@@ -1,5 +1,5 @@
 /**
- * Tree-sitter grammar for version 2 of the `.kannwas` design format.
+ * Tree-sitter grammar for version 2 of the kann-was design format (`.kw` files, and `.kannwas` from before).
  *
  * It follows the parser in src/source.zig, but accepts any key, layer kind
  * and value where that parser checks them, so an editor can still highlight
@@ -25,7 +25,7 @@ module.exports = grammar({
       repeat(choice($.import, $.token_group, $.mode, $.artboard, $.layer)),
     ),
 
-    // `import "library/button.kannwas" as Button`, or without `as` to use
+    // `import "library/button.kw" as Button`, or without `as` to use
     // the file's exported names unqualified.
     import: $ => seq(
       'import',

@@ -428,7 +428,7 @@ pub const Chat = struct {
             ui.text(c, "AI edits need an OpenAI API key", .{ .size = theme.font_size, .weight = .medium, .color = theme.text });
             ui.text(c, "Quit kann-was, set OPENAI_API_KEY in its environment and start it again. The key is read at startup and never saved.", .{ .size = 12, .color = theme.muted, .wrap = true });
             const cmd = ui.div(c).wFull().px(8).py(6).rounded(6).bg(theme.panel_bg);
-            ui.text(c, "OPENAI_API_KEY=sk-… kann-was design.kannwas", .{ .size = 12, .mono = true, .color = theme.text, .truncate = .ellipsis });
+            ui.text(c, "OPENAI_API_KEY=sk-… kann-was design.kw", .{ .size = 12, .mono = true, .color = theme.text, .truncate = .ellipsis });
             cmd.end();
             note.end();
             return;

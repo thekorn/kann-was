@@ -86,7 +86,7 @@ const file_tools = [_]FileTool{
     .{ .run = listDesigns, .tool = .{
         .name = "list_designs",
         .title = "List design files",
-        .description = "Lists the folders this agent may open, save and export designs in, the .kannwas files in them, and the design open in the editor. A folder is allowed once the user has opened or saved a design in it in this editor session. Paths are absolute.",
+        .description = "Lists the folders this agent may open, save and export designs in, the design files in them (.kw, and .kannwas from before .kw), and the design open in the editor. A folder is allowed once the user has opened or saved a design in it in this editor session. Paths are absolute.",
         .input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
         .output_schema =
         \\{"type":"object","properties":{"folders":{"type":"array","items":{"type":"string"}},"designs":{"type":"array","items":{"type":"string"}},"open":{"type":["string","null"]},"unsaved":{"type":"boolean"}},"required":["folders","designs","open","unsaved"]}
@@ -106,8 +106,8 @@ const file_tools = [_]FileTool{
     .{ .run = openDesign, .tool = .{
         .name = "open_design",
         .title = "Open a design file",
-        .description = "Opens a .kannwas file in the editor in place of the current design. The file must be in a folder list_designs reports. Layer ids start afresh. A file the editor can't open without losing something is refused with its line and reason, and the current design stays.",
-        .input_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Absolute path of the .kannwas file\"}," ++ discard_schema ++ "},\"required\":[\"path\"],\"additionalProperties\":false}",
+        .description = "Opens a design file (.kw or the older .kannwas) in the editor in place of the current design. The file must be in a folder list_designs reports. Layer ids start afresh. A file the editor can't open without losing something is refused with its line and reason, and the current design stays.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Absolute path of the .kw or .kannwas file\"}," ++ discard_schema ++ "},\"required\":[\"path\"],\"additionalProperties\":false}",
         .read_only = false,
         .destructive = true,
         .call = unused,
@@ -115,8 +115,8 @@ const file_tools = [_]FileTool{
     .{ .run = saveDesign, .tool = .{
         .name = "save_design",
         .title = "Save the design",
-        .description = "Saves the design in the editor as kannwas 2 text, merging changes into the file's tokens, components and nesting. Without a path it saves to the file the design came from. With a path, the design is saved there and that becomes its file; the path must end in .kannwas and be in a folder list_designs reports, and an existing file other than the design's own is only replaced with overwrite: true.",
-        .input_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Absolute path of the .kannwas file to save to\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace another existing file at path\"}},\"additionalProperties\":false}",
+        .description = "Saves the design in the editor as kannwas 2 text, merging changes into the file's tokens, components and nesting. Without a path it saves to the file the design came from. With a path, the design is saved there and that becomes its file; the path must end in .kw (or .kannwas, the older extension, for a file that already uses it) and be in a folder list_designs reports, and an existing file other than the design's own is only replaced with overwrite: true.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Absolute path of the .kw file to save to\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace another existing file at path\"}},\"additionalProperties\":false}",
         .read_only = false,
         .idempotent = true,
         .call = unused,
@@ -148,7 +148,7 @@ fn listDesigns(app: *App, arena: Allocator, _: json.Value) Allocator.Error!Resul
         defer dir.close(app.io);
         var it = dir.iterate();
         while (it.next(app.io) catch null) |entry| {
-            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, storage.extension)) continue;
+            if (entry.kind != .file or !storage.isDesignName(entry.name)) continue;
             try designs.append(arena, try std.Io.Dir.path.join(arena, &.{ folder, entry.name }));
         }
     }
@@ -169,7 +169,7 @@ fn newDesign(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Resu
 }
 
 fn openDesign(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Result {
-    const path = switch (try allowedPath(app, arena, args, storage.extension, .read)) {
+    const path = switch (try allowedPath(app, arena, args, .design, .read)) {
         .path => |p| p,
         .fail => |f| return .{ .fail = f },
     };
@@ -186,7 +186,7 @@ fn openDesign(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Res
 
 fn saveDesign(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Result {
     const path = if (string(args, "path") == null) app.path orelse
-        return .{ .fail = "This design has no file yet. Pass a path in a folder list_designs reports, or ask the user to save it once." } else switch (try allowedPath(app, arena, args, storage.extension, .write)) {
+        return .{ .fail = "This design has no file yet. Pass a path in a folder list_designs reports, or ask the user to save it once." } else switch (try allowedPath(app, arena, args, .design, .write)) {
         .path => |p| p,
         .fail => |f| return .{ .fail = f },
     };
@@ -200,7 +200,7 @@ fn exportSvg(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Resu
     app.commitEdit();
     const text = try svg.allocPrint(arena, &app.doc);
     if (string(args, "path") == null) return ok(arena, .{ .svg = text });
-    const path = switch (try allowedPath(app, arena, args, ".svg", .write)) {
+    const path = switch (try allowedPath(app, arena, args, .svg, .write)) {
         .path => |p| p,
         .fail => |f| return .{ .fail = f },
     };
@@ -262,18 +262,27 @@ fn mayDiscard(app: *App, arena: Allocator, args: json.Value, what: []const u8) A
 }
 
 const Access = enum { read, write };
+/// What kind of file a path must name: a design, ending in `.kw` or the
+/// deprecated `.kannwas`, or an SVG image.
+const FileKind = enum { design, svg };
 const Allowed = union(enum) { path: []const u8, fail: []const u8 };
 
-/// The `path` argument, resolved, when it names a file with extension `ext`
+/// The `path` argument, resolved, when it names a file of kind `kind`
 /// directly in a folder the user opened or saved a design in, and is no
 /// link. Writing over an existing file other than the design's own also
 /// needs `overwrite`.
-fn allowedPath(app: *App, arena: Allocator, args: json.Value, ext: []const u8, access: Access) Allocator.Error!Allowed {
+fn allowedPath(app: *App, arena: Allocator, args: json.Value, kind: FileKind, access: Access) Allocator.Error!Allowed {
     const given = string(args, "path") orelse return .{ .fail = "Pass path, an absolute file path" };
     if (!std.Io.Dir.path.isAbsolute(given)) return .{ .fail = "path must be absolute" };
     const name = std.Io.Dir.path.basename(given);
-    if (!std.mem.endsWith(u8, name, ext) or name.len == ext.len)
-        return .{ .fail = try arena.print("path must name a {s} file", .{ext}) };
+    const named = switch (kind) {
+        .design => storage.isDesignName(name),
+        .svg => std.mem.endsWith(u8, name, ".svg") and name.len > ".svg".len,
+    };
+    if (!named) return .{ .fail = switch (kind) {
+        .design => "path must name a " ++ storage.extension ++ " file (or a " ++ storage.legacy_extension ++ " file, the older extension)",
+        .svg => "path must name a .svg file",
+    } };
     const dir = std.Io.Dir.path.dirname(given) orelse return .{ .fail = "path must name a file in a folder" };
     const real = Io.Dir.cwd().realPathFileAlloc(app.io, dir, arena) catch
         return .{ .fail = try arena.print("The folder {s} doesn't exist", .{dir}) };
@@ -680,31 +689,31 @@ test "file tools reach only the folders the user opened or saved a design in" {
     defer f.deinit();
     try f.tmp.dir.createDir(testing.io, "mine", .default_dir);
     try f.tmp.dir.createDir(testing.io, "other", .default_dir);
-    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "other/secret.kannwas", .data = "kannwas 2\n" });
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "other/secret.kw", .data = "kannwas 2\n" });
 
     // Nothing is allowed before the user chooses a file.
     const empty = try f.okValue(try f.call("list_designs", "{}"));
     try testing.expectEqual(0, empty.get("folders").?.array.items.len);
-    try Fixture.expectFail(try f.call("save_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "mine", "a.kannwas" })})), "isn't a folder");
+    try Fixture.expectFail(try f.call("save_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "mine", "a.kw" })})), "isn't a folder");
     try Fixture.expectFail(try f.call("save_design", "{}"), "has no file yet");
 
     // The user saves into mine/, which lets agents use mine/ and only it.
-    f.app.saveTo(f.path(&.{ "mine", "a.kannwas" }));
+    f.app.saveTo(f.path(&.{ "mine", "a.kw" }));
     try testing.expect(!f.app.dirty());
     const listed = try f.okValue(try f.call("list_designs", "{}"));
     try testing.expectEqualStrings(f.path(&.{"mine"}), listed.get("folders").?.array.items[0].string);
-    try testing.expectEqualStrings(f.path(&.{ "mine", "a.kannwas" }), listed.get("designs").?.array.items[0].string);
+    try testing.expectEqualStrings(f.path(&.{ "mine", "a.kw" }), listed.get("designs").?.array.items[0].string);
 
-    try Fixture.expectFail(try f.call("open_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "other", "secret.kannwas" })})), "isn't a folder");
-    try Fixture.expectFail(try f.call("open_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "mine", "..", "other", "secret.kannwas" })})), "isn't a folder");
-    try Fixture.expectFail(try f.call("open_design", "{\"path\":\"mine/a.kannwas\"}"), "absolute");
-    try Fixture.expectFail(try f.call("open_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "mine", "missing.kannwas" })})), "doesn't exist");
+    try Fixture.expectFail(try f.call("open_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "other", "secret.kw" })})), "isn't a folder");
+    try Fixture.expectFail(try f.call("open_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "mine", "..", "other", "secret.kw" })})), "isn't a folder");
+    try Fixture.expectFail(try f.call("open_design", "{\"path\":\"mine/a.kw\"}"), "absolute");
+    try Fixture.expectFail(try f.call("open_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "mine", "missing.kw" })})), "doesn't exist");
     try Fixture.expectFail(try f.call("export_svg", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "mine", "a.png" })})), ".svg file");
-    try Fixture.expectFail(try f.call("save_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "mine", "a.svg" })})), ".kannwas file");
+    try Fixture.expectFail(try f.call("save_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "mine", "a.svg" })})), ".kw file");
 
     // A link in the folder can't lead an agent out of it.
-    const target = try f.arena.allocator().dupeSentinel(u8, f.path(&.{ "other", "secret.kannwas" }), 0);
-    const link = try f.arena.allocator().dupeSentinel(u8, f.path(&.{ "mine", "link.kannwas" }), 0);
+    const target = try f.arena.allocator().dupeSentinel(u8, f.path(&.{ "other", "secret.kw" }), 0);
+    const link = try f.arena.allocator().dupeSentinel(u8, f.path(&.{ "mine", "link.kw" }), 0);
     try testing.expectEqual(0, c.symlink(target.ptr, link.ptr));
     try Fixture.expectFail(try f.call("open_design", f.args("{{\"path\":\"{s}\"}}", .{link})), "link");
     try Fixture.expectFail(try f.call("save_design", f.args("{{\"path\":\"{s}\",\"overwrite\":true}}", .{link})), "link");
@@ -712,14 +721,27 @@ test "file tools reach only the folders the user opened or saved a design in" {
     // Saving elsewhere in the folder moves the design there; replacing
     // another existing file needs overwrite.
     _ = try f.app.doc.addShape(.rect, 10, 10, 50, 50);
-    const b = f.path(&.{ "mine", "b.kannwas" });
+    const b = f.path(&.{ "mine", "b.kw" });
     const saved = try f.okValue(try f.call("save_design", f.args("{{\"path\":\"{s}\"}}", .{b})));
     try testing.expectEqualStrings(b, saved.get("path").?.string);
     try testing.expectEqualStrings(b, f.app.path.?);
     try testing.expect(!f.app.dirty());
     _ = try f.okValue(try f.call("save_design", "{}"));
-    try Fixture.expectFail(try f.call("save_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "mine", "a.kannwas" })})), "overwrite");
-    _ = try f.okValue(try f.call("save_design", f.args("{{\"path\":\"{s}\",\"overwrite\":true}}", .{f.path(&.{ "mine", "a.kannwas" })})));
+    try Fixture.expectFail(try f.call("save_design", f.args("{{\"path\":\"{s}\"}}", .{f.path(&.{ "mine", "a.kw" })})), "overwrite");
+    _ = try f.okValue(try f.call("save_design", f.args("{{\"path\":\"{s}\",\"overwrite\":true}}", .{f.path(&.{ "mine", "a.kw" })})));
+
+    // A design with the older .kannwas extension is listed, opens, and
+    // saves back to its own file.
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "mine/old.kannwas", .data = "kannwas 2\n" });
+    const old = f.path(&.{ "mine", "old.kannwas" });
+    const both = (try f.okValue(try f.call("list_designs", "{}"))).get("designs").?.array.items;
+    try testing.expectEqual(3, both.len);
+    try testing.expectEqualStrings(old, both[2].string);
+    _ = try f.okValue(try f.call("open_design", f.args("{{\"path\":\"{s}\"}}", .{old})));
+    _ = try f.app.doc.addShape(.rect, 1, 1, 5, 5);
+    try testing.expectEqualStrings(old, (try f.okValue(try f.call("save_design", "{}"))).get("path").?.string);
+    try testing.expectEqualStrings(old, f.app.path.?);
+    try testing.expect(!std.mem.eql(u8, "kannwas 2\n", try f.tmp.dir.readFileAlloc(testing.io, "mine/old.kannwas", f.arena.allocator(), .unlimited)));
 
     // SVG: as text, or written into the folder.
     const svg_text = (try f.okValue(try f.call("export_svg", "{}"))).get("svg").?.string;
@@ -740,7 +762,7 @@ test "agents can't drop unsaved work, and bad source leaves the design alone" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const a = f.path(&.{"a.kannwas"});
+    const a = f.path(&.{"a.kw"});
     f.app.saveTo(a);
     const layers = f.app.doc.shapes.items.len;
     _ = try f.app.doc.addShape(.ellipse, 0, 0, 20, 20);
@@ -770,7 +792,7 @@ test "agents can't drop unsaved work, and bad source leaves the design alone" {
     try testing.expectEqual(400, f.app.doc.width);
     try testing.expect(f.app.dirty());
     _ = try f.okValue(try f.call("save_design", "{}"));
-    const text = try f.tmp.dir.readFileAlloc(testing.io, "a.kannwas", f.arena.allocator(), .unlimited);
+    const text = try f.tmp.dir.readFileAlloc(testing.io, "a.kw", f.arena.allocator(), .unlimited);
     try testing.expect(std.mem.find(u8, text, "box = frame") != null);
 
     const fresh = try f.okValue(try f.call("new_design", "{}"));

@@ -211,7 +211,7 @@ test "a design saves, reopens and exports as SVG" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [256]u8 = undefined;
-    const design = try std.mem.print(&buf, ".zig-cache/tmp/{s}/poster.kannwas", .{tmp.sub_path});
+    const design = try std.mem.print(&buf, ".zig-cache/tmp/{s}/poster.kw", .{tmp.sub_path});
     var svg_buf: [256]u8 = undefined;
     const svg_path = try std.mem.print(&svg_buf, ".zig-cache/tmp/{s}/poster.svg", .{tmp.sub_path});
 
@@ -221,7 +221,7 @@ test "a design saves, reopens and exports as SVG" {
     try std.testing.expect(state.dirty());
     state.saveTo(design);
     try std.testing.expect(!state.dirty());
-    try std.testing.expectEqualStrings("poster.kannwas", std.Io.Dir.path.basename(state.path.?));
+    try std.testing.expectEqualStrings("poster.kw", std.Io.Dir.path.basename(state.path.?));
     const count = state.doc.shapes.items.len;
 
     try state.doc.deleteSelection();
@@ -229,7 +229,7 @@ test "a design saves, reopens and exports as SVG" {
     state.openPath(design);
     try std.testing.expectEqual(count, state.doc.shapes.items.len);
     try std.testing.expect(!state.dirty());
-    try std.testing.expectEqualStrings("Opened poster.kannwas", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqualStrings("Opened poster.kw", state.status_buf[0..state.status_len]);
 
     state.exportSvg(svg_path);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, svg_path, gpa, .limited(1 << 20));
@@ -242,13 +242,13 @@ test "the example designs open and save back unchanged" {
     const storage = @import("storage.zig");
     const io = std.testing.io;
     var count: usize = 0;
-    // library/ holds the files dialog.kannwas imports; each opens on its own.
+    // library/ holds the files dialog.kw imports; each opens on its own.
     for ([_][]const u8{ "examples", "examples/library" }) |folder| {
         var dir = try std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true });
         defer dir.close(io);
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
-            if (!std.mem.endsWith(u8, entry.name, storage.extension)) continue;
+            if (!storage.isDesignName(entry.name)) continue;
             count += 1;
             const path = try std.fs.path.join(gpa, &.{ folder, entry.name });
             defer gpa.free(path);
@@ -272,8 +272,8 @@ test "the example designs open and save back unchanged" {
 test "a design that imports files opens and switches modes in the editor" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();
-    state.openPath("examples/dialog.kannwas");
-    try std.testing.expectEqualStrings("Opened dialog.kannwas", state.status_buf[0..state.status_len]);
+    state.openPath("examples/dialog.kw");
+    try std.testing.expectEqualStrings("Opened dialog.kw", state.status_buf[0..state.status_len]);
     // The library's dark mode, listed and applied through the reopen.
     const modes = try state.source.modes(gpa);
     defer gpa.free(modes);
@@ -290,6 +290,55 @@ test "a design that imports files opens and switches modes in the editor" {
     try std.testing.expectEqual(Color.hex(0x1F1B16), state.doc.find(try named(&state, "discard")).?.fill.?);
 }
 
+test "a .kannwas design with mixed imports opens, edits and saves in place" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Designs from before .kw, such as a modular FOCUS.kannwas, may import
+    // either extension, and a .kw file may import a .kannwas one.
+    const tokens = "kannwas 2\n\nexport colors = tokens {\n  ink: #1F1B16\n}\n";
+    const button = "kannwas 2\n\nimport \"tokens.kannwas\"\n\nexport pill = frame {width: 80, height: 32, fill: colors.ink}\n";
+    try tmp.dir.createDirPath(io, "lib");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/tokens.kannwas", .data = tokens });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/button.kw", .data = button });
+    try tmp.dir.writeFile(io, .{ .sub_path = "FOCUS.kannwas", .data =
+        \\kannwas 2
+        \\
+        \\import "lib/tokens.kannwas"
+        \\import "lib/button.kw" as Button
+        \\
+        \\ok = frame : Button.pill {left: 10, top: 20}
+        \\
+    });
+    var buf: [256]u8 = undefined;
+    const design = try std.mem.print(&buf, ".zig-cache/tmp/{s}/FOCUS.kannwas", .{tmp.sub_path});
+
+    var state = try App.init(gpa, io);
+    defer state.deinit();
+    state.openPath(design);
+    try std.testing.expectEqualStrings("Opened FOCUS.kannwas", state.status_buf[0..state.status_len]);
+    _ = try named(&state, "ok");
+    _ = try state.doc.addShape(.ellipse, 10, 20, 30, 40);
+    try std.testing.expect(state.dirty());
+    // Save, as ⌘S does: to the design's own file, under its own name.
+    state.saveTo(state.path.?);
+    try std.testing.expectEqualStrings("Saved FOCUS.kannwas", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqualStrings("FOCUS.kannwas", std.Io.Dir.path.basename(state.path.?));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "FOCUS.kw", .{}));
+    const saved = try tmp.dir.readFileAlloc(io, "FOCUS.kannwas", gpa, .limited(1 << 20));
+    defer gpa.free(saved);
+    try std.testing.expect(std.mem.find(u8, saved, "import \"lib/tokens.kannwas\"\nimport \"lib/button.kw\" as Button\n") != null);
+    try std.testing.expect(std.mem.find(u8, saved, "ellipse") != null);
+    // The imported files stay as they were.
+    const kept = try tmp.dir.readFileAlloc(io, "lib/button.kw", gpa, .limited(1 << 20));
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings(button, kept);
+
+    state.openPath(design);
+    try std.testing.expectEqualStrings("Opened FOCUS.kannwas", state.status_buf[0..state.status_len]);
+    try std.testing.expect(!state.dirty());
+}
+
 test "the example Figma file imports" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();
@@ -302,10 +351,10 @@ test "new designs save as version 2, and other versions are refused" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [256]u8 = undefined;
-    const design = try std.mem.print(&buf, ".zig-cache/tmp/{s}/new.kannwas", .{tmp.sub_path});
+    const design = try std.mem.print(&buf, ".zig-cache/tmp/{s}/new.kw", .{tmp.sub_path});
     var old_buf: [256]u8 = undefined;
-    const old = try std.mem.print(&old_buf, ".zig-cache/tmp/{s}/old.kannwas", .{tmp.sub_path});
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "old.kannwas", .data = "kannwas 99\n\nb = frame {width: 10, height: 10}\n" });
+    const old = try std.mem.print(&old_buf, ".zig-cache/tmp/{s}/old.kw", .{tmp.sub_path});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "old.kw", .data = "kannwas 99\n\nb = frame {width: 10, height: 10}\n" });
 
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();
@@ -316,13 +365,13 @@ test "new designs save as version 2, and other versions are refused" {
 
     const count = state.doc.shapes.items.len;
     state.openPath(old);
-    try std.testing.expectEqualStrings("Couldn't open old.kannwas: uses a format version this kann-was can't read (line 1)", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqualStrings("Couldn't open old.kw: uses a format version this kann-was can't read (line 1)", state.status_buf[0..state.status_len]);
     try std.testing.expectEqual(count, state.doc.shapes.items.len);
-    try std.testing.expectEqualStrings("new.kannwas", std.Io.Dir.path.basename(state.path.?));
+    try std.testing.expectEqualStrings("new.kw", std.Io.Dir.path.basename(state.path.?));
 
     state.openPath(design);
     try std.testing.expectEqual(count, state.doc.shapes.items.len);
-    try std.testing.expectEqualStrings("Opened new.kannwas", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqualStrings("Opened new.kw", state.status_buf[0..state.status_len]);
 }
 
 test "a Figma file imports unsaved, saves only as a design and reopens edited" {
@@ -334,7 +383,7 @@ test "a Figma file imports unsaved, saves only as a design and reopens edited" {
     var buf: [256]u8 = undefined;
     const fig_path = try std.mem.print(&buf, ".zig-cache/tmp/{s}/Website.fig", .{tmp.sub_path});
     var design_buf: [256]u8 = undefined;
-    const design = try std.mem.print(&design_buf, ".zig-cache/tmp/{s}/Website.kannwas", .{tmp.sub_path});
+    const design = try std.mem.print(&design_buf, ".zig-cache/tmp/{s}/Website.kw", .{tmp.sub_path});
 
     var state = try App.init(gpa, io);
     defer state.deinit();
@@ -347,7 +396,7 @@ test "a Figma file imports unsaved, saves only as a design and reopens edited" {
 
     state.saveTo(fig_path);
     try std.testing.expect(state.dirty());
-    try std.testing.expect(std.mem.startsWith(u8, state.status_buf[0..state.status_len], "Choose a name ending in .kannwas"));
+    try std.testing.expect(std.mem.startsWith(u8, state.status_buf[0..state.status_len], "Choose a name ending in .kw"));
 
     const third = try named(&state, "Component 3");
     try state.doc.moveBy(third, 0, 30);
@@ -355,10 +404,10 @@ test "a Figma file imports unsaved, saves only as a design and reopens edited" {
     const count = state.doc.shapes.items.len;
     state.saveTo(design);
     try std.testing.expect(!state.dirty());
-    try std.testing.expectEqualStrings("Website.kannwas", std.Io.Dir.path.basename(state.path.?));
+    try std.testing.expectEqualStrings("Website.kw", std.Io.Dir.path.basename(state.path.?));
 
     state.openPath(design);
-    try std.testing.expectEqualStrings("Opened Website.kannwas", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqualStrings("Opened Website.kw", state.status_buf[0..state.status_len]);
     try std.testing.expectEqual(count, state.doc.shapes.items.len);
     try std.testing.expectEqual(y, state.doc.find(try named(&state, "Component 3")).?.y);
 
@@ -427,8 +476,8 @@ test "moving a component instance carries its label, in the editor and the saved
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [256]u8 = undefined;
-    const path = try std.mem.print(&buf, ".zig-cache/tmp/{s}/components.kannwas", .{tmp.sub_path});
-    const orig = try std.Io.Dir.cwd().readFileAlloc(io, "examples/components.kannwas", gpa, .limited(1 << 20));
+    const path = try std.mem.print(&buf, ".zig-cache/tmp/{s}/components.kw", .{tmp.sub_path});
+    const orig = try std.Io.Dir.cwd().readFileAlloc(io, "examples/components.kw", gpa, .limited(1 << 20));
     defer gpa.free(orig);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = orig });
 
@@ -900,7 +949,7 @@ test "saved edits accumulate in Changes until the user commits only the design" 
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
     var buf: [512]u8 = undefined;
-    const design = try std.mem.print(&buf, "{s}/poster.kannwas", .{root});
+    const design = try std.mem.print(&buf, "{s}/poster.kw", .{root});
 
     var state = try App.init(gpa, io);
     defer state.deinit();
@@ -944,13 +993,13 @@ test "saved edits accumulate in Changes until the user commits only the design" 
     try std.testing.expect(!t.hasText("Unsaved edits"));
     try std.testing.expect(state.changes.pending());
     state.commitDesign();
-    try std.testing.expect(std.mem.startsWith(u8, state.status_buf[0..state.status_len], "Committed poster.kannwas as "));
+    try std.testing.expect(std.mem.startsWith(u8, state.status_buf[0..state.status_len], "Committed poster.kw as "));
     try std.testing.expect(!state.changes.pending());
     try std.testing.expectEqualStrings("", state.changes.message.text());
 
     const committed = try gitOut(root, &.{ "show", "--name-only", "--format=%s", "HEAD" });
     defer gpa.free(committed);
-    try std.testing.expectEqualStrings("First poster\n\nposter.kannwas\n", committed);
+    try std.testing.expectEqualStrings("First poster\n\nposter.kw\n", committed);
     const staged = try gitOut(root, &.{ "diff", "--cached", "--name-only" });
     defer gpa.free(staged);
     try std.testing.expectEqualStrings("notes.txt\n", staged);

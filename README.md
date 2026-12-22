@@ -15,7 +15,7 @@ With [Nix](https://nixos.org/download) and flakes enabled, start the editor with
 
 ```sh
 nix run git+ssh://git@github.com/thekorn/kann-was
-nix run git+ssh://git@github.com/thekorn/kann-was -- design.kannwas   # open a design
+nix run git+ssh://git@github.com/thekorn/kann-was -- design.kw   # open a design
 ```
 
 The repository is private, so Nix fetches it with your Git credentials. The shorter `github:thekorn/kann-was` works only with a GitHub token in `access-tokens` in `nix.conf`, or after the repository is public.
@@ -50,8 +50,8 @@ Describe a change in words, or paste a picture of a design, and the desktop edit
 Start the editor with your OpenAI API key in its environment:
 
 ```sh
-OPENAI_API_KEY=sk-… kann-was design.kannwas
-OPENAI_API_KEY=sk-… just run-app design.kannwas   # from a checkout
+OPENAI_API_KEY=sk-… kann-was design.kw
+OPENAI_API_KEY=sk-… just run-app design.kw   # from a checkout
 ```
 
 The editor reads the key once at startup and keeps it in memory only: never in a file, the design or the logs. Without it, the chat says how to set it and sends nothing. The chat's header shows the model it asks next to the OpenAI pill. The model is `gpt-6.2-sol` ([OpenAI's model page](https://developers.openai.com/api/docs/models/gpt-6.2-sol)), and `OPENAI_MODEL` picks another one that supports Structured Outputs on the Responses API.
@@ -99,8 +99,8 @@ error(git): git commit failed in /home/me/designs (exit 128): Author identity un
 Failures to open, save, import or export a file are logged with the file's full path. Start the editor with `--verbose` to also see what it did and every git command it ran, with its exit code and how long it took:
 
 ```sh
-kann-was --verbose design.kannwas
-just run-app --verbose design.kannwas   # from a checkout
+kann-was --verbose design.kw
+just run-app --verbose design.kw   # from a checkout
 ```
 
 Logs name files, folders and git's messages. They never hold a design's contents, a diff or a commit message. For the AI chat they say how a request went, such as "AI request sent with 2 earlier turns, 1 selected layers and 1 images" or "AI request failed: rate_limited". They never hold the API key, your messages, pasted images or the replies. With `--mcp` the editor prints the socket path either way.
@@ -110,14 +110,14 @@ Logs name files, folders and git's messages. They never hold a design's contents
 Start the desktop editor with `KANN_WAS_DEVTOOLS=1`, in a debug or release build, to show its frame rate above the bottom bar. The overlay is off by default:
 
 ```sh
-KANN_WAS_DEVTOOLS=1 just run-app design.kannwas
+KANN_WAS_DEVTOOLS=1 just run-app design.kw
 ```
 
 It shows the frame rate and a timeline of the last 90 frames. A frame's time runs from when the editor starts building it to when it has painted it. Frames within the 60 FPS budget of 1000/60 ms are green, and longer ones are red, reaching past the line halfway up. The frame rate is 1000 divided by the average time of the last 30 frames, so higher is better, and the time the editor waits for input between frames never counts against it. Drag the overlay anywhere in the window, and it stays where you drop it until the editor closes. Pressing it only moves it, and the wheel scrolls what is under it.
 
 ## Web editor
 
-The editor also runs in the browser. The document and canvas logic are the same Zig code as the desktop app, compiled to WebAssembly (`src/wasm.zig`, with its JavaScript API in `web/bridge.js`). WebGL draws the canvas (`web/renderer.js`), and the toolbar, layers, inspector and status bar are HTML and JavaScript (`web/app.js`). The web editor keeps its fixed panels and opens the same example poster. It opens, saves and exports the same `.kannwas` and SVG files.
+The editor also runs in the browser. The document and canvas logic are the same Zig code as the desktop app, compiled to WebAssembly (`src/wasm.zig`, with its JavaScript API in `web/bridge.js`). WebGL draws the canvas (`web/renderer.js`), and the toolbar, layers, inspector and status bar are HTML and JavaScript (`web/app.js`). The web editor keeps its fixed panels and opens the same example poster. It opens, saves and exports the same `.kw` and SVG files, and `.kannwas` files from before.
 
 `zig build` builds it into `zig-out/web/` along with the desktop app, and `zig build web` builds only the web editor. `just run-web` builds it and serves that directory, and you open it in a browser that supports WebGL 2:
 
@@ -128,13 +128,15 @@ just run-web 8080   # serve on another port
 
 Any static file server works for `zig-out/web/`; `just run-web` uses `python3 -m http.server`.
 
-Opening `index.html` straight from disk doesn't work, because browsers load WebAssembly and JavaScript modules only over HTTP. Save and Export SVG download the file. Open… picks a `.kannwas` file, and you can also drop one on the window. Shortcuts use ⌘ on macOS and Ctrl elsewhere. `web/renderer-test.html` draws the poster without the WebAssembly core, for checking the renderer alone.
+Opening `index.html` straight from disk doesn't work, because browsers load WebAssembly and JavaScript modules only over HTTP. Save and Export SVG download the file. Open… picks a `.kw` or `.kannwas` file, and you can also drop one on the window. Shortcuts use ⌘ on macOS and Ctrl elsewhere. `web/renderer-test.html` draws the poster without the WebAssembly core, for checking the renderer alone.
 
 ## Design files
 
-Designs are `.kannwas` files: plain UTF-8 text that diffs and merges well in Git. The first line is `kannwas 2`, the format version.
+Designs are `.kw` files: plain UTF-8 text that diffs and merges well in Git. The first line is `kannwas 2`, the format version.
 
-The format, modeled on the [Elyx format](https://elyx.design/docs/get-started/the-elyx-format), keeps the structure of a design. It has named token groups for colors, numbers and strings, and layers nested in frames. Any top-level layer is a component: an instance names it after `:` and lists only what differs, including overrides of its children's properties. `examples/components.kannwas` shows all of it, and `examples/poster.kannwas` is the example the editor starts with:
+`.kannwas` is the older, deprecated extension for the same format. The editors, the language server and Zed still open, import and save `.kannwas` files, and saving one keeps its name; only new designs default to `.kw`. To move a design over, rename the file and update the `import` lines that name it.
+
+The format, modeled on the [Elyx format](https://elyx.design/docs/get-started/the-elyx-format), keeps the structure of a design. It has named token groups for colors, numbers and strings, and layers nested in frames. Any top-level layer is a component: an instance names it after `:` and lists only what differs, including overrides of its children's properties. `examples/components.kw` shows all of it, and `examples/poster.kw` is the example the editor starts with:
 
 ```text
 colors = tokens {ink: #1F1B16, coral: #FF6B4A, accent: coral}
@@ -176,11 +178,11 @@ The editor refuses any file it couldn't save without losing something, and names
 
 ### Splitting a design into files
 
-A design can import other `.kannwas` files, so tokens and components live in files of their own, as in a component library's source, and one board brings them together. `examples/dialog.kannwas` builds a dialog from `examples/library/tokens.kannwas` and `examples/library/button.kannwas`:
+A design can import other design files, so tokens and components live in files of their own, as in a component library's source, and one board brings them together. `examples/dialog.kw` builds a dialog from `examples/library/tokens.kw` and `examples/library/button.kw`:
 
 ```text
-import "library/tokens.kannwas"
-import "library/button.kannwas" as Button
+import "library/tokens.kw"
+import "library/button.kw" as Button
 
 discard = frame : Button.button {
   left: 208,
@@ -191,7 +193,7 @@ title = text {contents: "Discard changes?", fill: colors.ink}
 
 - **What a file shares:** only what it marks `export`: components, token groups and modes. Its other layers and tokens stay private.
 - **Names:** with `as Button`, a file's exports are `Button.button` and `Button.colors.ink`. Without `as`, they keep their own names, such as `colors.ink`. A file sees only the files it imports itself, not what those import in turn. One name for two things in a file is an error, whether declared, an alias or brought in by an import.
-- **Paths:** relative to the importing file, with `/` between folders, and `..` to go up: `button.kannwas` in `library/` imports `tokens.kannwas` beside it. A file imported along several paths is read once.
+- **Paths:** relative to the importing file, with `/` between folders, and `..` to go up: `button.kw` in `library/` imports `tokens.kw` beside it. A path names the file with its extension, `.kw` or `.kannwas`, and one design may import files of both. A file imported along several paths is read once.
 - **Drawing:** importing draws nothing. A file's own layers draw only when that file is open, so each file still opens and edits on its own, with its own artboard. A board places what it imports as instances, and an instance's override blocks reach the children of an imported component by their names.
 - **Modes:** a design's modes are its own plus the exported modes of every file it imports, directly or through other files. Modes of one name are one mode, so a token file can define `dark` for its tokens and the board's Mode switch lists `dark` once. Two modes of one name may not set the same token.
 - **Saving:** saving writes only the open file. Edits to an imported component's parts become override blocks in the open file, and the imported files never change. To change a component everywhere, open its file.
@@ -200,7 +202,7 @@ The editor refuses a design whose imports it can't read, and names the file and 
 
 ## Importing Figma files
 
-The desktop editor imports Figma's `.fig` files, the ones **File → Save local copy…** writes in Figma. Choose Open… and pick the file, or start the editor with it: `kann-was Website.fig`. To try it, import `examples/figma-sample.fig`: `just run-app examples/figma-sample.fig`. It is a real Figma export from [fig2sketch](https://github.com/sketch-hq/fig2sketch)'s tests, under the MIT license in `examples/figma-sample.LICENSE`, with a component, two instances that override it, groups, image fills and vector icons. The import is a new, unsaved design: Save asks where to put the `.kannwas` file, and the editor never writes to the `.fig`. Opening a file over unsaved changes asks first, as for any design.
+The desktop editor imports Figma's `.fig` files, the ones **File → Save local copy…** writes in Figma. Choose Open… and pick the file, or start the editor with it: `kann-was Website.fig`. To try it, import `examples/figma-sample.fig`: `just run-app examples/figma-sample.fig`. It is a real Figma export from [fig2sketch](https://github.com/sketch-hq/fig2sketch)'s tests, under the MIT license in `examples/figma-sample.LICENSE`, with a component, two instances that override it, groups, image fills and vector icons. The import is a new, unsaved design: Save asks where to put the `.kw` file, and the editor never writes to the `.fig`. Opening a file over unsaved changes asks first, as for any design.
 
 The import keeps what the editor can show. Frames, groups, sections and rectangles become frames, ellipses stay ellipses and text stays text, nested as in Figma, with their position, size, fill, stroke, opacity, corner radius, visibility and locks. Frames that clip their content still clip it. Vector paths, lines, boolean shapes, stars and polygons become `vector` layers with their outline, as do rotated shapes and rectangles with different corner radii, and dashed strokes stay dashed. Image fills keep their picture, stored once in an `images` token group at the end of the design, and a cropped picture becomes a clipping frame around it. A drop shadow stays a shadow. Text keeps its contents, font, weight, size, letter spacing, color and alignment. Components become top-level components and their instances refer to them, with overrides and component properties as override blocks, so editing a component still changes its instances. Solid color styles become `colors` tokens.
 
@@ -212,13 +214,13 @@ What the editor can't keep yet is listed in the comments at the top of the desig
 
 ## Editing designs in Zed
 
-`editors/zed` is a [Zed](https://zed.dev) extension for version 2 `.kannwas` files. It highlights them with the Tree-sitter grammar in `tree-sitter-kannwas`, lists token groups and nested layers in the outline (⌘⇧O or Ctrl-Shift-O), matches and indents braces, and toggles `//` comments. With the language server `kannwas-lsp` it also shows a swatch next to every color, including token references such as `colors.accent`, previews colors in hovers and completions, completes properties, tokens, components and override blocks as you type, finds definitions and references, and reports the same errors the editor would refuse a file for.
+`editors/zed` is a [Zed](https://zed.dev) extension for version 2 `.kw` files, and `.kannwas` files from before. It highlights them with the Tree-sitter grammar in `tree-sitter-kannwas`, lists token groups and nested layers in the outline (⌘⇧O or Ctrl-Shift-O), matches and indents braces, and toggles `//` comments. With the language server `kannwas-lsp` it also shows a swatch next to every color, including token references such as `colors.accent`, previews colors in hovers and completions, completes properties, tokens, components and override blocks as you type, finds definitions and references, and reports the same errors the editor would refuse a file for.
 
 The extension isn't in Zed's registry, so install it from your checkout as a dev extension. Zed doesn't need Rust for it:
 
 1. In the devenv shell, run `just zed-extension`. It builds `kannwas-lsp` into `zig-out/bin`, compiles the extension, and stages it in `zig-out/zed-kannwas`.
 2. In Zed, run **zed: install dev extension** from the command palette and pick `zig-out/zed-kannwas`. The first install downloads Zed's WebAssembly C compiler to build the grammar, which takes a few seconds.
-3. Open a `.kannwas` file. If Zed opened the project in Restricted Mode, choose **Trust and Continue**, because Restricted Mode doesn't start language servers.
+3. Open a `.kw` file. If Zed opened the project in Restricted Mode, choose **Trust and Continue**, because Restricted Mode doesn't start language servers.
 
 The staged extension reads the grammar from your checkout at the commit you staged, so it works without access to the private repository and with commits you haven't pushed. After pulling or changing the grammar, run `just zed-extension` again and then **zed: rebuild dev extension**. The highlight and outline queries in `editors/zed/languages` are linked, so changes to them need only the rebuild. After rebuilding `kannwas-lsp`, run **editor: restart language server**.
 
@@ -242,8 +244,8 @@ The desktop editor can let AI agents such as Amp, Claude Code or Zed's agent rea
 MCP access is off unless you turn it on for one run of the editor:
 
 ```sh
-kann-was --mcp design.kannwas      # or KANN_WAS_MCP=1 kann-was design.kannwas
-just run-app --mcp design.kannwas  # from a checkout
+kann-was --mcp design.kw      # or KANN_WAS_MCP=1 kann-was design.kw
+just run-app --mcp design.kw  # from a checkout
 ```
 
 The status bar then says "MCP access is on", and the editor prints the socket path. It listens on a Unix socket, `<pid>.sock` in `$XDG_RUNTIME_DIR/kann-was` (otherwise `/tmp/kann-was-<uid>`). The editor refuses a directory another user could enter, and the socket is readable only by you. No network port is opened. Closing the editor removes the socket, and so do Ctrl+C, `kill` and logging out.
@@ -291,10 +293,10 @@ The toolchain comes from [devenv](https://devenv.sh), so everyone gets the same 
 devenv shell
 just test                                # run every check, as devenv test does
 just run-app                             # start the desktop editor
-just run-app examples/components.kannwas # start it on a design
+just run-app examples/components.kw      # start it on a design
 just run-web                             # build and serve the web editor
 just coverage                            # run the tests and report coverage
-just bench design.kannwas                # time the canvas panning and zooming it
+just bench design.kw                     # time the canvas panning and zooming it
 ```
 
 `just run-app` builds the editor optimized (ReleaseFast), as large designs need; `KANN_WAS_OPTIMIZE=Debug just run-app` builds it for debugging.

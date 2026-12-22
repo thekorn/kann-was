@@ -1,4 +1,4 @@
-//! `just bench design.kannwas`: times the editor's frames while the
+//! `just bench design.kw`: times the editor's frames while the
 //! canvas pans and zooms, offscreen, as `snapshot.zig` renders it: by Metal
 //! on macOS and by NanoUI's CPU renderer on Linux and elsewhere.
 //!
@@ -9,8 +9,8 @@
 //! with `--json FILE` writes them for a later `--compare FILE` to set the
 //! new numbers beside.
 //!
-//!     just bench design.kannwas --json before.json
-//!     just bench design.kannwas --compare before.json
+//!     just bench design.kw --json before.json
+//!     just bench design.kw --compare before.json
 const std = @import("std");
 const builtin = @import("builtin");
 const ui = @import("nanoui").ui;
@@ -18,7 +18,7 @@ const App = @import("app.zig").App;
 const canvas = @import("canvas.zig");
 
 const usage =
-    \\usage: kann-was-bench DESIGN.kannwas [options]
+    \\usage: kann-was-bench DESIGN.kw [options]
     \\  --frames N       frames per scenario (default 120)
     \\  --width W        window width in points (default 1440)
     \\  --height H       window height in points (default 900)

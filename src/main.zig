@@ -26,7 +26,7 @@ pub fn main(init: nanoui.Init) void {
 }
 
 fn run(init: nanoui.Init) !void {
-    // `kann-was design.kannwas` opens that design instead of the example,
+    // `kann-was design.kw` opens that design instead of the example,
     // `--mcp` (or KANN_WAS_MCP=1) lets agents work on it over MCP, and
     // `--verbose` logs more than errors to stderr.
     // nanoui.Init is std.process.Init on some platforms, its Minimal on others.

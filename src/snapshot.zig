@@ -1,4 +1,4 @@
-//! `zig build snapshot -- out.png [design.kannwas]`: renders the editor
+//! `zig build snapshot -- out.png [design.kw]`: renders the editor
 //! offscreen, as its window would show it, to a PNG. For checking the UI
 //! where no display is at hand (agents, CI).
 const std = @import("std");
