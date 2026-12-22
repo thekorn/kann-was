@@ -37,6 +37,14 @@ open zig-out/KannWas.app
 
 Copy the app anywhere, such as `/Applications`. It declares `.kw` designs and `.kannwas` designs from before as its documents, so double-clicking one in the Finder, or `open design.kw`, opens it in the app. When the open design has unsaved edits, it asks first, as Open does. Opened from the Finder, the app gets the short `PATH` of launchd, and the Changes panel runs `/usr/bin/git`. The icon, `assets/KannWas.icns`, is `assets/app-icon-1024.png` with its corners cut round and set in the 824-pixel tile of macOS icons, made with `sips` and `iconutil`. `zig build app` fails on other systems, and `zig build` alone leaves the app out everywhere.
 
+The app also holds `kann-was-mcp`, the MCP server for agents (see [Letting agents work on a design](#letting-agents-work-on-a-design-mcp)). The Finder can't pass `--mcp`, so start the app with it from a terminal, then add the bundled server to your client by its full path:
+
+```sh
+open -a /Applications/KannWas.app --args --mcp
+amp mcp add kann-was -- /Applications/KannWas.app/Contents/MacOS/kann-was-mcp
+claude mcp add kann-was -- /Applications/KannWas.app/Contents/MacOS/kann-was-mcp
+```
+
 ## Desktop editor
 
 The canvas fills the window. Use the floating tools on the left to select (V), draw a rectangle (R) or ellipse (O), add text (T), or pan with the hand. Click the zoom percentage to fit the artboard between the open panels. Once you pan or zoom, opening a panel keeps your view in place.

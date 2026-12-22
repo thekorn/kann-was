@@ -30,7 +30,6 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run the editor (opens its window)").dependOn(&run.step);
-    macApp(b, target, exe);
 
     // The language server for .kw files, for editors such as Zed:
     // LSP over stdin and stdout, no arguments needed.
@@ -57,6 +56,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(mcp_bridge);
+    macApp(b, target, exe, mcp_bridge);
 
     // The editor rendered offscreen to a PNG: `zig build snapshot -- out.png`.
     const snapshot = b.addRunArtifact(b.addExecutable(.{
@@ -160,11 +160,11 @@ pub fn build(b: *std.Build) void {
     });
 }
 
-/// The Mac app: `zig build app` puts the editor in zig-out/KannWas.app, with
-/// the icon from assets/ and .kw and .kannwas designs declared as its
-/// documents, so the Finder opens them in it. Only on macOS; `zig build`
-/// alone leaves it out.
-fn macApp(b: *std.Build, target: std.Build.ResolvedTarget, exe: *std.Build.Step.Compile) void {
+/// The Mac app: `zig build app` puts the editor and kann-was-mcp in
+/// zig-out/KannWas.app, with the icon from assets/ and .kw and .kannwas
+/// designs declared as its documents, so the Finder opens them in it. Only
+/// on macOS; `zig build` alone leaves it out.
+fn macApp(b: *std.Build, target: std.Build.ResolvedTarget, exe: *std.Build.Step.Compile, mcp_bridge: *std.Build.Step.Compile) void {
     const app_step = b.step("app", "Build the Mac app, zig-out/KannWas.app (macOS only)");
     if (target.result.os.tag != .macos) {
         app_step.dependOn(&b.addFail("KannWas.app is a macOS app: build it on a Mac").step);
@@ -173,6 +173,8 @@ fn macApp(b: *std.Build, target: std.Build.ResolvedTarget, exe: *std.Build.Step.
     const bundle = b.addWriteFiles();
     _ = bundle.add("Contents/Info.plist", info_plist);
     _ = bundle.addCopyFile(exe.getEmittedBin(), "Contents/MacOS/kann-was");
+    // The MCP server for agents, so MCP clients can run it from the app.
+    _ = bundle.addCopyFile(mcp_bridge.getEmittedBin(), "Contents/MacOS/kann-was-mcp");
     // Made from assets/app-icon-1024.png with its corners cut round and
     // inset to the 824-pixel tile of macOS icons, with sips and iconutil.
     _ = bundle.addCopyFile(b.path("assets/KannWas.icns"), "Contents/Resources/KannWas.icns");
