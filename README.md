@@ -260,7 +260,10 @@ just run-app                             # start the desktop editor
 just run-app examples/components.kannwas # start it on a design
 just run-web                             # build and serve the web editor
 just coverage                            # run the tests and report coverage
+just bench design.kannwas                # time the canvas panning and zooming it
 ```
+
+`just run-app` builds the editor optimized (ReleaseFast), as large designs need; `KANN_WAS_OPTIMIZE=Debug just run-app` builds it for debugging.
 
 The Zig build steps work there too: `zig build` builds into `zig-out/`, `zig build run` starts the editor, and `zig build test` runs the tests. On Linux, `just run-app` also gives the editor the GTK 4, OpenGL and X11 libraries from the devenv shell, which `zig build run` alone finds only when they are installed on the system.
 

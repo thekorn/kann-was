@@ -20,9 +20,9 @@ coverage *args:
     "$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths .#zig-cov)/bin/zig-cov" test \
         --include="{{ justfile_directory() }}/src/" --exclude=src/test_runner.zig {{ args }}
 
-# Start the desktop editor, passing any arguments on, such as a design to open
+# Start the desktop editor, optimized, passing any arguments on, such as a design to open; KANN_WAS_OPTIMIZE=Debug for a debug build
 run-app *args:
-    LD_LIBRARY_PATH="${KANN_WAS_LIBRARY_PATH:-}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" zig build run -- {{ args }}
+    LD_LIBRARY_PATH="${KANN_WAS_LIBRARY_PATH:-}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" zig build run -Doptimize="${KANN_WAS_OPTIMIZE:-ReleaseFast}" -- {{ args }}
 
 # Time the canvas's frames while it pans and zooms a design, offscreen, passing options on, such as --render, --json before.json or --compare before.json
 bench design *args:
