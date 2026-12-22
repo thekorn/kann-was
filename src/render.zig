@@ -133,6 +133,10 @@ fn zoomStep(zoom: f32) f32 {
 /// How long the zoom rests before it is painted exactly, in seconds.
 const zoom_rest = 0.15;
 
+/// Characters of text a moving zoom draws at a new step a frame, at most:
+/// about what fits a frame alongside the rest.
+const text_per_frame = 2000;
+
 /// Frames at rest that draw pictures as the moving zoom did under their
 /// new sizes, at most, should some never be made.
 const max_settling = 30;
@@ -242,6 +246,8 @@ pub const Cache = struct {
     settling: u8 = 0,
     /// The frame `settling` was last decided in.
     decided: u64 = std.math.maxInt(u64),
+    /// The zoom each text shape was drawn at last, by id (`textShape`).
+    text_zooms: std.AutoHashMapUnmanaged(document.Id, f32) = .empty,
 
     const Picture = struct {
         /// The length of the URL and the hash of its end, which tell it from
@@ -285,6 +291,7 @@ pub const Cache = struct {
         if (cache.arena.queryCapacity() <= budget) return;
         _ = cache.arena.reset(.retain_capacity);
         cache.texts = .empty;
+        cache.text_zooms = .empty;
         cache.vectors = .empty;
         cache.pictures = .empty;
     }
@@ -376,6 +383,8 @@ const Painter = struct {
     fallback: ?canvas.Canvas = null,
     /// The canvas's top left in the window, which transforms are about.
     window: ui.Point = .{},
+    /// Characters of text this frame may still draw at a new zoom step.
+    text_left: usize = text_per_frame,
 
     /// Puts the shapes that follow in a box cut to `clip`, or in none.
     fn clipTo(p: *Painter, clip: ?document.Document.Clip) void {
@@ -794,9 +803,49 @@ const Painter = struct {
         }
     }
 
+    /// Text shape `s`. NanoUI shapes text and makes its glyphs again for
+    /// every size, so a moving zoom draws text at a new step only up to
+    /// `text_per_frame` characters a frame, in order, and the rest as it
+    /// drew them last, scaled, until later frames get to them.
     fn textShape(p: *Painter, s: *const document.Shape, th: Theme) void {
+        const z = p.view.zoom;
+        const was = p.cache.text_zooms.get(s.id) orelse if (p.cache.rested) |r| r.zoom else z;
+        const new = p.rough and was != z;
+        if (new and p.text_left == 0) return p.textScaled(s, th, was);
+        if (!p.drawText(s, th)) return;
+        if (new) p.text_left -|= s.text.len;
+        p.cache.text_zooms.put(p.cache.arena.allocator(), s.id, z) catch {};
+    }
+
+    /// Text shape `s` as drawn at zoom `at`, scaled to this one about the
+    /// canvas's top left.
+    fn textScaled(p: *Painter, s: *const document.Shape, th: Theme, at: f32) void {
+        const k = p.view.zoom / at;
+        var view = p.view.*;
+        view.zoom = at;
+        view.pan = p.view.pan.scale(1 / k);
+        // At the canvas's top left, in whatever box clips it.
+        const screen: ui.Rect = .{ .w = p.screen.w / k, .h = p.screen.h / k };
+        const holder = ui.div(p.c).absolute().offset(-p.origin.x, -p.origin.y).w(screen.w).h(screen.h);
+        defer holder.end();
+        p.c.node(holder.index).style.transform = .{ .a = k, .d = k, .e = p.window.x * (1 - k), .f = p.window.y * (1 - k) };
+        var q = p.*;
+        q.view = &view;
+        q.cv = null;
+        q.clip = null;
+        q.clip_box = null;
+        q.origin = .{};
+        q.screen = screen;
+        q.layer_size = .{ .w = screen.w, .h = screen.h };
+        q.visible = .{ .x = p.visible.x / k, .y = p.visible.y / k, .w = p.visible.w / k, .h = p.visible.h / k };
+        _ = q.drawText(s, th);
+        p.cv = null;
+    }
+
+    /// Text shape `s` at this zoom; false when none of it is in view.
+    fn drawText(p: *Painter, s: *const document.Shape, th: Theme) bool {
         const size = s.font_size * p.view.zoom;
-        if (size < min_text_size or s.text.len == 0) return;
+        if (size < min_text_size or s.text.len == 0) return false;
         const r = upright(p.view.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h }));
         // As SVG export lays it out (`text_layout.zig`): a line per `\n`
         // and, when it wraps, where words no longer fit; lines
@@ -815,7 +864,7 @@ const Painter = struct {
         // them (`reflow.zig`), so they break alike at every zoom and inline
         // marks find their room; then drawn at the zoom.
         const z = p.view.zoom;
-        const lines = p.cache.lines(p.c, p.doc, s) orelse return;
+        const lines = p.cache.lines(p.c, p.doc, s) orelse return false;
         const m: TextMeasure = .{ .c = p.c, .styles = &styles, .doc = p.doc, .shape = s };
         const under: ui.Color = if (s.underline_color != null) color(s.underline_color, s.opacity) else styles[0].color.?;
         const anchor = switch (s.text_align) {
@@ -836,7 +885,7 @@ const Painter = struct {
             .h = (@as(f32, @floatFromInt(lines.len)) + 2) * line_height,
         };
         const in_view = intersect(bounds, p.visible);
-        if (in_view.w <= 0 or in_view.h <= 0) return;
+        if (in_view.w <= 0 or in_view.h <= 0) return false;
         p.cv = null;
         var y = r.y;
         for (lines) |line| {
@@ -848,7 +897,7 @@ const Painter = struct {
             // Where lines break is the design's, but glyphs' widths don't
             // scale exactly with their size: each segment is placed by its
             // width at this one, a mark's room by its own.
-            const xs = p.c.alloc().alloc(f32, line.segments.len + 1) catch return;
+            const xs = p.c.alloc().alloc(f32, line.segments.len + 1) catch return false;
             xs[0] = 0;
             for (line.segments, 0..) |seg, k| {
                 const sw = if (seg.mark or p.rough) seg.w * z else TextMeasure.width(&m, seg.text, seg.strong);
@@ -883,6 +932,7 @@ const Painter = struct {
                 quad(p.layer(), bar, under, transparent, 0, 0);
             }
         }
+        return true;
     }
 
     /// How far below the top of its line `st` puts the baseline, as
@@ -1457,6 +1507,50 @@ test "a moving zoom builds each frame once, as shapes come into view" {
         s.cam.zoom /= 1.04;
         t.frame();
         try testing.expectEqual(@as(u32, 1), t.ctx.stats.passes);
+    }
+}
+
+test "a moving zoom draws text at a new step a few shapes a frame, the rest scaled from before" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 400;
+    doc.height = 300;
+    doc.background = .hex(0xFFFFFF);
+    // Twice what a frame draws at a new step, in ten rows.
+    const row: [text_per_frame / 5]u8 = @splat('H');
+    for (0..10) |i| {
+        const y: f32 = @floatFromInt(10 + i * 25);
+        _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 20, .y = y, .w = 4000, .h = 14, .text = &row, .font_size = 12, .fill = .hex(0x000000) });
+    }
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 400, .height = 300 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    for (0..3) |frame| {
+        s.cam.zoom = 1.1 + 0.01 * @as(f32, @floatFromInt(frame));
+        t.frame();
+        const step = s.cache.step.?;
+        var at_step: usize = 0;
+        var it = s.cache.text_zooms.valueIterator();
+        while (it.next()) |z| at_step += @intFromBool(z.* == step);
+        // Half the rows at the step in the first frame, all by the second.
+        try testing.expectEqual(@as(usize, if (frame == 0) 5 else 10), at_step);
+        // Every row drawn, where it is at this zoom, either way.
+        const shot = try t.render(gpa);
+        defer shot.deinit(gpa);
+        const z = s.cam.zoom;
+        for (0..10) |i| {
+            const y = (@as(f32, @floatFromInt(10 + i * 25)) + 7) * z;
+            var inked = false;
+            var x: f32 = 20 * z;
+            while (x < 60 * z) : (x += 0.5) inked = inked or near(pixel(shot, t.scale, x, y), 0x000000);
+            try testing.expect(inked);
+        }
     }
 }
 
