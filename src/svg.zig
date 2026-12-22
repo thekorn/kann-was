@@ -109,7 +109,7 @@ fn writeScene(gpa: Allocator, w: *Writer, doc: *const Document, clips: []const ?
             try writeScene(gpa, w, doc, clips, shown, i, defs);
             try w.writeAll(if (across) "</g></g></g>\n" else "</g></g>\n");
         }
-        try writeShape(gpa, w, s, defs);
+        try writeShape(gpa, w, doc, s, defs);
     }
     if (open != null) try w.writeAll("</g>\n");
 }
@@ -164,7 +164,7 @@ fn writeOutline(w: *Writer, s: Shape) Writer.Error!void {
     }
 }
 
-fn writeShape(gpa: Allocator, w: *Writer, s: Shape, defs: *usize) (Writer.Error || Allocator.Error)!void {
+fn writeShape(gpa: Allocator, w: *Writer, doc: *const Document, s: Shape, defs: *usize) (Writer.Error || Allocator.Error)!void {
     switch (s.kind) {
         .rect, .ellipse, .vector => {
             const shadow = s.shadow != null and s.shadow.?.a > 0;
@@ -242,7 +242,21 @@ fn writeShape(gpa: Allocator, w: *Writer, s: Shape, defs: *usize) (Writer.Error 
     // no font is at hand here.
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const lines = try text_layout.layout(arena.allocator(), s, s.w, s.text_indent, text_layout.estimate(&s));
+    const Marks = struct {
+        doc: *const Document,
+        s: *const Shape,
+        fn width(ctx: *const anyopaque, text: []const u8, strong: bool) f32 {
+            const m: *const @This() = @ptrCast(@alignCast(ctx));
+            const e = text_layout.estimate(m.s);
+            return e.width(e.ctx, text, strong);
+        }
+        fn mark(ctx: *const anyopaque, name: []const u8) ?f32 {
+            const m: *const @This() = @ptrCast(@alignCast(ctx));
+            return (m.doc.inlineMark(m.s.*, name) orelse return null).w;
+        }
+    };
+    const marks: Marks = .{ .doc = doc, .s = &s };
+    const lines = try text_layout.layout(arena.allocator(), s, s.w, s.text_indent, .{ .ctx = &marks, .width = Marks.width, .mark = Marks.mark });
     if (lines.len == 1) {
         try writeSegments(w, s, lines[0]);
     } else {
@@ -313,11 +327,21 @@ pub fn writeGradients(gpa: Allocator, w: *Writer, s: Shape, defs: *usize) (Write
     }
 }
 
-/// A line's text, its strong runs in spans of their weight.
+/// A line's text, its strong runs in spans of their weight, its underlined
+/// ones underlined, and the room for a mark as space before what follows.
 fn writeSegments(w: *Writer, s: Shape, line: text_layout.Line) Writer.Error!void {
+    var room: f32 = 0;
     for (line.segments) |seg| {
+        if (seg.mark) {
+            room += seg.w;
+            continue;
+        }
+        const span = seg.strong or seg.underline or room > 0;
+        if (span) try w.writeAll("<tspan");
+        if (room > 0) try writeAttr(w, "dx", room);
+        room = 0;
+        if (seg.underline) try w.writeAll(" text-decoration=\"underline\"");
         if (seg.strong) {
-            try w.writeAll("<tspan");
             try writeAttr(w, "font-weight", s.strong_weight);
             if (s.strong_family.len > 0) {
                 try w.writeAll(" font-family=\"");
@@ -325,10 +349,10 @@ fn writeSegments(w: *Writer, s: Shape, line: text_layout.Line) Writer.Error!void
                 try w.print(", {s}\"", .{font_family});
             }
             if (s.strong_size > 0) try writeAttr(w, "font-size", s.strong_size);
-            try w.writeAll(">");
         }
+        if (span) try w.writeAll(">");
         try writeEscaped(w, seg.text);
-        if (seg.strong) try w.writeAll("</tspan>");
+        if (span) try w.writeAll("</tspan>");
     }
 }
 

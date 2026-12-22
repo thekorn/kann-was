@@ -11,6 +11,10 @@
 //! side by side moves by the larger growth, and one below a column of
 //! them by their sum.
 //!
+//! Inline marks (`Shape.inline`) sit where the text beside them leaves
+//! room for them (`{{name}}`), at the top of that line, with their own
+//! layers; they take no part in the flow.
+//!
 //! `apply` lays the document out again from that geometry and records
 //! how far it moved each shape in `Shape.flow_y` and `Shape.flow_h`;
 //! saving takes those off again, so the file keeps its own geometry.
@@ -20,10 +24,17 @@ const document = @import("document.zig");
 const Document = document.Document;
 const Shape = document.Shape;
 
-/// The number of lines a wrapping text shape lays out into.
+/// Where a text's line leaves room for the inline mark `name`: `x` from
+/// the text box's left edge, on line `line`, counting from 0.
+pub const MarkAt = struct { name: []const u8, x: f32, line: usize };
+
+/// How a text shape lays out in the fonts at hand.
+pub const Laid = struct { lines: usize, marks: []const MarkAt = &.{} };
+
 pub const Lines = struct {
     ctx: *const anyopaque,
-    count: *const fn (ctx: *const anyopaque, s: *const Shape) usize,
+    /// Allocates `Laid.marks` with `a`.
+    layout: *const fn (ctx: *const anyopaque, a: Allocator, s: *const Shape) Allocator.Error!Laid,
 };
 
 /// Two edges this close count as touching.
@@ -35,12 +46,14 @@ pub fn apply(d: *Document, a: Allocator, lines: Lines) Allocator.Error!bool {
     const shapes = d.shapes.items;
     const n = shapes.len;
     var any = false;
-    for (shapes) |s| if (s.reflow or s.flow_y != 0 or s.flow_h != 0) {
+    for (shapes) |s| if (s.reflow or s.@"inline" or s.flow_x != 0 or s.flow_y != 0 or s.flow_h != 0) {
         any = true;
         break;
     };
     if (!any) return false;
 
+    var laid_state: std.heap.ArenaAllocator = .init(a);
+    defer laid_state.deinit();
     var at: std.AutoHashMapUnmanaged(document.Id, u32) = .empty;
     defer at.deinit(a);
     try at.ensureTotalCapacity(a, @intCast(n));
@@ -51,6 +64,8 @@ pub fn apply(d: *Document, a: Allocator, lines: Lines) Allocator.Error!bool {
 
     // The design's own geometry, and what the layout changes of it: each
     // shape's move within its frame and how much taller it grows.
+    const left = try a.alloc(f32, n);
+    defer a.free(left);
     const top = try a.alloc(f32, n);
     defer a.free(top);
     const height = try a.alloc(f32, n);
@@ -59,14 +74,24 @@ pub fn apply(d: *Document, a: Allocator, lines: Lines) Allocator.Error!bool {
     defer a.free(move);
     const grow = try a.alloc(f32, n);
     defer a.free(grow);
+    // The marks the texts leave room for, by text.
+    const marks = try a.alloc([]const MarkAt, n);
+    defer a.free(marks);
     for (shapes, 0..) |s, i| {
+        left[i] = s.x - s.flow_x;
         top[i] = s.y - s.flow_y;
         height[i] = s.h - s.flow_h;
         move[i] = 0;
         grow[i] = 0;
-        const p = parent[i] orelse continue;
-        if (s.kind == .text and s.wrap and s.text.len > 0 and shapes[p].kind == .rect and shapes[p].reflow) {
-            const count: f32 = @floatFromInt(lines.count(lines.ctx, &s));
+        marks[i] = &.{};
+        if (s.kind != .text or s.text.len == 0) continue;
+        const flows = s.wrap and if (parent[i]) |p| shapes[p].kind == .rect and shapes[p].reflow else false;
+        const marked = std.mem.find(u8, s.text, "{{") != null;
+        if (!flows and !marked) continue;
+        const laid = try lines.layout(lines.ctx, laid_state.allocator(), &s);
+        marks[i] = laid.marks;
+        if (flows) {
+            const count: f32 = @floatFromInt(laid.lines);
             const g = count * s.font_size * s.line_height - height[i];
             // A box rounded to the hundredth holds its lines.
             grow[i] = if (@abs(g) < 0.01) 0 else g;
@@ -99,7 +124,7 @@ pub fn apply(d: *Document, a: Allocator, lines: Lines) Allocator.Error!bool {
     defer kids.deinit(a);
     for (frames.items) |f| {
         kids.clearRetainingCapacity();
-        for (parent, 0..) |p, i| if (p == f) try kids.append(a, @intCast(i));
+        for (parent, shapes, 0..) |p, k, i| if (p == f and !k.@"inline") try kids.append(a, @intCast(i));
         if (kids.items.len == 0) continue;
         std.mem.sort(u32, kids.items, top, struct {
             fn above(t: []const f32, x: u32, y: u32) bool {
@@ -131,22 +156,65 @@ pub fn apply(d: *Document, a: Allocator, lines: Lines) Allocator.Error!bool {
     }
 
     // A shape moves with every frame it is in.
-    var changed = false;
-    for (shapes, 0..) |*s, i| {
-        var dy = move[i];
+    const dx = try a.alloc(f32, n);
+    defer a.free(dx);
+    const dy = try a.alloc(f32, n);
+    defer a.free(dy);
+    for (0..n) |i| {
+        dx[i] = 0;
+        dy[i] = move[i];
         var p = parent[i];
         var steps: usize = 0;
         while (p) |pi| : (p = parent[pi]) {
-            dy += move[pi];
+            dy[i] += move[pi];
             steps += 1;
             if (steps > n) break;
         }
-        const y = top[i] + dy;
+    }
+
+    // Marks go where their text leaves room for them, with their layers.
+    const shift = try a.alloc([2]f32, n);
+    defer a.free(shift);
+    @memset(shift, .{ 0, 0 });
+    for (shapes, 0..) |s, i| for (marks[i]) |mk| {
+        for (shapes, 0..) |m, j| {
+            if (!m.@"inline" or m.kind == .text or !std.meta.eql(m.parent, s.parent) or !std.mem.eql(u8, m.name, mk.name)) continue;
+            const line: f32 = @floatFromInt(mk.line);
+            const across = left[i] + mk.x - (left[j] + dx[j]);
+            const down = top[i] + dy[i] + line * s.font_size * s.line_height - (top[j] + dy[j]);
+            // Where the design has it, but for how differently fonts at
+            // hand kern a line: up to a pixel or so.
+            if (@abs(across) >= 2 or @abs(down) >= 2) shift[j] = .{ across, down };
+            break;
+        }
+    };
+    for (0..n) |j| if (shift[j][0] != 0 or shift[j][1] != 0) {
+        for (0..n) |k| {
+            var p: ?u32 = @intCast(k);
+            var steps: usize = 0;
+            while (p) |pi| : (p = parent[pi]) {
+                if (pi == j) {
+                    dx[k] += shift[j][0];
+                    dy[k] += shift[j][1];
+                    break;
+                }
+                steps += 1;
+                if (steps > n) break;
+            }
+        }
+    };
+
+    var changed = false;
+    for (shapes, 0..) |*s, i| {
+        const x = left[i] + dx[i];
+        const y = top[i] + dy[i];
         const h = height[i] + grow[i];
-        if (y != s.y or h != s.h) changed = true;
+        if (x != s.x or y != s.y or h != s.h) changed = true;
+        s.x = x;
         s.y = y;
         s.h = h;
-        s.flow_y = dy;
+        s.flow_x = dx[i];
+        s.flow_y = dy[i];
         s.flow_h = grow[i];
     }
     return changed;
@@ -157,8 +225,10 @@ pub fn apply(d: *Document, a: Allocator, lines: Lines) Allocator.Error!bool {
 pub fn designed(a: Allocator, shapes: []const Shape) Allocator.Error![]Shape {
     const out = try a.dupe(Shape, shapes);
     for (out) |*s| {
+        s.x -= s.flow_x;
         s.y -= s.flow_y;
         s.h -= s.flow_h;
+        s.flow_x = 0;
         s.flow_y = 0;
         s.flow_h = 0;
     }
@@ -167,12 +237,17 @@ pub fn designed(a: Allocator, shapes: []const Shape) Allocator.Error![]Shape {
 
 const testing = std.testing;
 
-/// A line per 10 characters, as if each were 1 wide in a box 10 wide.
-fn tenPerLine(_: *const anyopaque, s: *const Shape) usize {
-    return (s.text.len + 9) / 10;
+/// A line per 10 characters, as if each were 1 wide in a box 10 wide,
+/// with room for the mark `{{dot}}` 2 wide.
+fn tenPerLine(_: *const anyopaque, a: Allocator, s: *const Shape) Allocator.Error!Laid {
+    const at = std.mem.find(u8, s.text, "{{dot}}") orelse return .{ .lines = (s.text.len + 9) / 10 };
+    const len = s.text.len - 7 + 2;
+    const mark = try a.alloc(MarkAt, 1);
+    mark[0] = .{ .name = "dot", .x = @floatFromInt(at % 10), .line = at / 10 };
+    return .{ .lines = (len + 9) / 10, .marks = mark };
 }
 
-const by_ten: Lines = .{ .ctx = undefined, .count = tenPerLine };
+const by_ten: Lines = .{ .ctx = undefined, .layout = tenPerLine };
 
 fn add(d: *Document, kind: document.Kind, parent: ?document.Id, y: f32, h: f32) !document.Id {
     var s: Shape = .{ .id = 0, .kind = kind, .name = "", .x = 0, .y = y, .w = 10, .h = h, .parent = parent, .line_height = 1, .font_size = 10 };
@@ -272,4 +347,42 @@ test "growth adds up down a column, takes the larger of a row, and passes up thr
     // Below the row and then the column's text.
     try testing.expectEqual(@as(f32, 80), shape(&d, rule).y);
     try testing.expectEqual(@as(f32, 130), shape(&d, page).h);
+}
+
+test "an inline mark sits where its text leaves room for it, with its own layers" {
+    var d: Document = .init(testing.allocator);
+    defer d.deinit();
+    const card = try add(&d, .rect, null, 0, 40);
+    shape(&d, card).reflow = true;
+    const body = try add(&d, .text, card, 0, 10);
+    // Designed where the room is when the text fits one line: x 5.
+    const dot = try add(&d, .rect, card, 0, 10);
+    shape(&d, dot).@"inline" = true;
+    shape(&d, dot).x = 5;
+    shape(&d, dot).w = 2;
+    try d.setName(dot, "dot");
+    const inner = try add(&d, .ellipse, dot, 4, 2);
+    shape(&d, inner).x = 5;
+    const rule = try add(&d, .rect, card, 20, 1);
+
+    try d.setText(body, "01234{{dot}}567");
+    try testing.expect(!try apply(&d, testing.allocator, by_ten));
+
+    // Ahead of the mark, a line and three characters more: the mark moves
+    // down a line and across, its dot with it; the mark takes no part in
+    // the flow, the text does.
+    try d.setText(body, "0123456789012{{dot}}567");
+    try testing.expect(try apply(&d, testing.allocator, by_ten));
+    try testing.expectEqual(@as(f32, 3), shape(&d, dot).x);
+    try testing.expectEqual(@as(f32, 10), shape(&d, dot).y);
+    try testing.expectEqual(@as(f32, 3), shape(&d, inner).x);
+    try testing.expectEqual(@as(f32, 14), shape(&d, inner).y);
+    try testing.expectEqual(@as(f32, 30), shape(&d, rule).y);
+
+    const saved = try designed(testing.allocator, d.shapes.items);
+    defer testing.allocator.free(saved);
+    for (saved) |s| if (s.id == inner) {
+        try testing.expectEqual(@as(f32, 5), s.x);
+        try testing.expectEqual(@as(f32, 4), s.y);
+    };
 }

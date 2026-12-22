@@ -161,29 +161,31 @@ pub const App = struct {
         const Ctx = struct {
             app: *App,
             c: *ui.Context,
-            fn count(ctx: *const anyopaque, sh: *const document.Shape) usize {
+            fn layout(ctx: *const anyopaque, a: std.mem.Allocator, sh: *const document.Shape) std.mem.Allocator.Error!reflow_mod.Laid {
                 const x: *const @This() = @ptrCast(@alignCast(ctx));
+                // Marks depend on other layers: laid out afresh each time.
+                if (std.mem.find(u8, sh.text, "{{") != null) return render.textLayout(x.c, &x.app.doc, a, sh);
                 var h: std.hash.Wyhash = .init(0);
                 inline for (.{ "text", "font_family", "strong_family" }) |f| {
                     h.update(@field(sh, f));
                     h.update(&.{0});
                 }
-                inline for (.{ "w", "font_size", "font_weight", "letter_spacing", "line_height", "strong_weight", "strong_size", "text_indent" }) |f|
+                inline for (.{ "w", "font_size", "font_weight", "letter_spacing", "line_height", "strong_weight", "strong_size", "underline_thickness", "text_indent" }) |f|
                     h.update(std.mem.asBytes(&@field(sh, f)));
                 h.update(&.{ @intFromBool(sh.italic), @intFromEnum(sh.wrap_style) });
                 const key = h.final();
                 const cache = &x.app.lines_cache;
-                if (cache.get(key)) |n| return n;
-                const n = render.textLines(x.c, sh);
+                if (cache.get(key)) |n| return .{ .lines = n };
+                const laid = try render.textLayout(x.c, &x.app.doc, a, sh);
                 // Fonts only measure once text has been drawn.
-                if (!x.c.text_warmed) return n;
+                if (!x.c.text_warmed) return laid;
                 if (cache.count() > 1 << 16) cache.clearRetainingCapacity();
-                cache.put(x.app.gpa, key, @intCast(n)) catch {};
-                return n;
+                cache.put(x.app.gpa, key, @intCast(laid.lines)) catch {};
+                return laid;
             }
         };
         const ctx: Ctx = .{ .app = s, .c = c };
-        _ = reflow_mod.apply(&s.doc, c.alloc(), .{ .ctx = &ctx, .count = Ctx.count }) catch {};
+        _ = reflow_mod.apply(&s.doc, c.alloc(), .{ .ctx = &ctx, .layout = Ctx.layout }) catch {};
     }
 
     // ---- view -------------------------------------------------------------

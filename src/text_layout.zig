@@ -4,7 +4,11 @@
 //! hyphen inside a word, as CSS does, and at a soft hyphen (U+00AD, HTML's
 //! `&shy;`), drawn as `-` only where a line breaks at it. The first line has
 //! `text_indent` less room. With `strong_weight` set, `**…**` marks runs drawn at that weight,
-//! the markers left out, so a sentence can hold a bold word.
+//! the markers left out, so a sentence can hold a bold word. With
+//! `underline_thickness` set, `__…__` marks underlined runs. `{{name}}`
+//! leaves room for an inline mark, such as a dot before a link: a layer
+//! the caller knows by that name (`Measure.mark`), as wide as the room,
+//! kept on one line with the word after it.
 //!
 //! Widths come from the caller's `Measure`, in whatever units it measures
 //! in; the box's width and the indent are given in the same units.
@@ -13,7 +17,8 @@ const Allocator = std.mem.Allocator;
 const Shape = @import("document.zig").Shape;
 
 /// Part of a line drawn in one weight, `x` from the line's start.
-pub const Segment = struct { text: []const u8, strong: bool, x: f32, w: f32 };
+/// A mark's segment leaves room for it: its `text` is the mark's name.
+pub const Segment = struct { text: []const u8, strong: bool, underline: bool = false, mark: bool = false, x: f32, w: f32 };
 
 /// `w` leaves out the spaces a wrapped line ends in, as CSS hangs them.
 pub const Line = struct { segments: []const Segment, w: f32 };
@@ -21,14 +26,62 @@ pub const Line = struct { segments: []const Segment, w: f32 };
 pub const Measure = struct {
     ctx: *const anyopaque,
     width: *const fn (ctx: *const anyopaque, text: []const u8, strong: bool) f32,
+    /// The width of the inline mark `name`, or null when there is none,
+    /// which leaves `{{name}}` as written.
+    mark: ?*const fn (ctx: *const anyopaque, name: []const u8) ?f32 = null,
 
     fn of(m: Measure, text: []const u8, strong: bool) f32 {
         return if (text.len == 0) 0 else m.width(m.ctx, text, strong);
     }
+
+    fn markWidth(m: Measure, name: []const u8) ?f32 {
+        const f = m.mark orelse return null;
+        return f(m.ctx, name);
+    }
 };
 
-/// The runs of `s.text`: its markup taken out when `strong_weight` is set.
-const Run = struct { text: []const u8, strong: bool };
+/// The runs of `s.text`, its markup taken out; a mark's `text` is its name.
+const Run = struct { text: []const u8, strong: bool, underline: bool = false, mark: bool = false };
+
+/// `s.text` split at its markup: `**` with `strong_weight` set, `__` with
+/// `underline_thickness` set, and `{{name}}` where `m` knows the mark.
+fn runsOf(a: Allocator, s: Shape, m: Measure) Allocator.Error![]Run {
+    var runs: std.ArrayList(Run) = .empty;
+    var strong = false;
+    var underline = false;
+    var start: usize = 0;
+    var i: usize = 0;
+    const t = s.text;
+    while (i < t.len) {
+        var skip: usize = 0;
+        var mark: ?[]const u8 = null;
+        if (s.strong_weight > 0 and std.mem.startsWith(u8, t[i..], "**")) {
+            skip = 2;
+        } else if (s.underline_thickness > 0 and std.mem.startsWith(u8, t[i..], "__")) {
+            skip = 2;
+        } else if (std.mem.startsWith(u8, t[i..], "{{")) {
+            if (std.mem.find(u8, t[i + 2 ..], "}}")) |end| {
+                const name = t[i + 2 ..][0..end];
+                if (m.markWidth(name) != null) {
+                    mark = name;
+                    skip = end + 4;
+                }
+            }
+        }
+        if (skip == 0) {
+            i += 1;
+            continue;
+        }
+        if (i > start) try runs.append(a, .{ .text = t[start..i], .strong = strong, .underline = underline });
+        if (mark) |name| {
+            try runs.append(a, .{ .text = name, .strong = strong, .underline = underline, .mark = true });
+        } else if (t[i] == '*') strong = !strong else underline = !underline;
+        i += skip;
+        start = i;
+    }
+    if (start < t.len) try runs.append(a, .{ .text = t[start..], .strong = strong, .underline = underline });
+    return runs.toOwnedSlice(a);
+}
 
 /// A soft hyphen: where a word may break, with a hyphen drawn if it does.
 const shy = "\u{AD}";
@@ -36,28 +89,27 @@ const shy = "\u{AD}";
 /// The lines of text shape `s` in a box `width` wide, the first indented
 /// by `indent`, allocated with `a`.
 pub fn layout(a: Allocator, s: Shape, width: f32, indent: f32, m: Measure) Allocator.Error![]Line {
-    var runs: std.ArrayList(Run) = .empty;
-    if (s.strong_weight > 0) {
-        var strong = false;
-        var it = std.mem.splitSequence(u8, s.text, "**");
-        while (it.next()) |t| : (strong = !strong) {
-            if (t.len > 0) try runs.append(a, .{ .text = t, .strong = strong });
-        }
-    } else try runs.append(a, .{ .text = s.text, .strong = false });
+    const runs = try runsOf(a, s, m);
 
     // The paragraphs, between `\n`s: their spaces and atoms, the words
     // with what follows them up to where a line may break.
     var paras: std.ArrayList(std.ArrayList(Part)) = .empty;
     try paras.append(a, .empty);
     var b: Builder = .{ .a = a, .m = m, .lines = undefined };
-    for (runs.items) |run| {
+    for (runs) |run| {
         var it = std.mem.splitScalar(u8, run.text, '\n');
         var first = true;
         while (it.next()) |para| : (first = false) {
             if (!first) try paras.append(a, .empty);
             const parts = &paras.items[paras.items.len - 1];
-            var rest = para;
-            while (rest.len > 0) {
+            var rest = if (run.mark) "" else para;
+            if (run.mark) {
+                // A mark is a word of its own width.
+                const w = m.markWidth(run.text).?;
+                try b.add(parts, .{ .runs = try a.dupe(Run, &.{run}), .atom = true, .hyphen = false, .w = w, .fit = w }, true);
+            }
+            var start = true;
+            while (rest.len > 0) : (start = false) {
                 // Spaces join what comes before them: a line can't break
                 // in front of them.
                 const spaces = rest.len - std.mem.trimStart(u8, rest, " ").len;
@@ -67,13 +119,13 @@ pub fn layout(a: Allocator, s: Shape, width: f32, indent: f32, m: Measure) Alloc
                 const content = std.mem.trimEnd(u8, text, " \r");
                 // Broken at a soft hyphen, the line ends in a hyphen.
                 const hyphen = spaces == 0 and std.mem.endsWith(u8, content, shy);
-                try parts.append(a, .{
-                    .run = .{ .text = text, .strong = run.strong },
+                try b.add(parts, .{
+                    .runs = try a.dupe(Run, &.{.{ .text = text, .strong = run.strong, .underline = run.underline }}),
                     .atom = spaces == 0,
                     .hyphen = hyphen,
                     .w = try b.measure(text, run.strong, false),
                     .fit = if (spaces == 0) try b.measure(content, run.strong, hyphen) else 0,
-                });
+                }, first and start);
             }
         }
     }
@@ -94,7 +146,7 @@ pub fn layout(a: Allocator, s: Shape, width: f32, indent: f32, m: Measure) Alloc
                 try b.endLine(true);
                 next += 1;
             }
-            try b.parts.append(a, part.run);
+            try b.parts.appendSlice(a, part.runs);
         }
         try b.endLine(false);
     }
@@ -104,7 +156,9 @@ pub fn layout(a: Allocator, s: Shape, width: f32, indent: f32, m: Measure) Alloc
 /// A paragraph's spaces or atom, and its width as drawn: `fit` is how much
 /// of the line an atom fills when the line ends after it, without its
 /// spaces, with the hyphen of a soft hyphen it ends in.
-const Part = struct { run: Run, atom: bool, hyphen: bool, w: f32, fit: f32 };
+/// An atom's runs are those of one word, such as a mark and the word after
+/// it, or the part of a word before a run's marker and the part after.
+const Part = struct { runs: []const Run, atom: bool, hyphen: bool, w: f32, fit: f32 };
 
 /// The units of `width` per unit of the shape's own width, as the canvas
 /// zooms it: the scores and steps below are in CSS pixels.
@@ -286,6 +340,26 @@ const Builder = struct {
     /// Of the parts so far, trailing spaces included.
     width: f32 = 0,
 
+    /// Adds `part` to a paragraph's `parts`. An atom that starts a run
+    /// (`starts_run`) right after an atom, with no space or hyphen between
+    /// (an atom keeps the spaces after it),
+    /// is the rest of that word: a line can't break inside it.
+    fn add(b: *Builder, parts: *std.ArrayList(Part), part: Part, starts_run: bool) Allocator.Error!void {
+        if (starts_run and part.atom and parts.items.len > 0) {
+            const prev = &parts.items[parts.items.len - 1];
+            const last = prev.runs[prev.runs.len - 1];
+            const ends_break = !last.mark and (last.text.len == 0 or std.mem.findScalar(u8, " -", last.text[last.text.len - 1]) != null or std.mem.endsWith(u8, last.text, shy));
+            if (prev.atom and !ends_break) {
+                prev.runs = try std.mem.concat(b.a, Run, &.{ prev.runs, part.runs });
+                prev.fit = prev.w + part.fit;
+                prev.w += part.w;
+                prev.hyphen = part.hyphen;
+                return;
+            }
+        }
+        try parts.append(b.a, part);
+    }
+
     /// The width of `text` as drawn: without its soft hyphens, and with a
     /// hyphen after it when `hyphen`.
     fn measure(b: *Builder, text: []const u8, strong: bool, hyphen: bool) Allocator.Error!f32 {
@@ -300,29 +374,30 @@ const Builder = struct {
         for (b.parts.items) |p| {
             if (segments.items.len > 0) {
                 const last = &segments.items[segments.items.len - 1];
-                if (last.strong == p.strong and last.text.ptr + last.text.len == p.text.ptr) {
+                if (!p.mark and !last.mark and last.strong == p.strong and last.underline == p.underline and last.text.ptr + last.text.len == p.text.ptr) {
                     last.text = last.text.ptr[0 .. last.text.len + p.text.len];
                     continue;
                 }
             }
-            try segments.append(b.a, .{ .text = p.text, .strong = p.strong, .x = 0, .w = 0 });
+            try segments.append(b.a, .{ .text = p.text, .strong = p.strong, .underline = p.underline, .mark = p.mark, .x = 0, .w = 0 });
         }
         b.parts.clearRetainingCapacity();
         b.width = 0;
         // A trailing `\r` of a Windows line end is not drawn.
         if (segments.items.len > 0) {
             const last = &segments.items[segments.items.len - 1];
-            last.text = std.mem.trimEnd(u8, last.text, if (soft) " \r" else "\r");
+            if (!last.mark) last.text = std.mem.trimEnd(u8, last.text, if (soft) " \r" else "\r");
             if (last.text.len == 0) segments.items.len -= 1;
         }
         for (segments.items, 0..) |*sg, i| {
+            if (sg.mark) continue;
             const hyphen = soft and i + 1 == segments.items.len and std.mem.endsWith(u8, sg.text, shy);
             if (hyphen or std.mem.find(u8, sg.text, shy) != null) sg.text = try drawn(b.a, sg.text, hyphen);
         }
         var x: f32 = 0;
         for (segments.items) |*sg| {
             sg.x = x;
-            sg.w = b.m.of(sg.text, sg.strong);
+            sg.w = if (sg.mark) b.m.markWidth(sg.text).? else b.m.of(sg.text, sg.strong);
             x += sg.w;
         }
         try b.lines.append(b.a, .{ .segments = try segments.toOwnedSlice(b.a), .w = x });
@@ -444,6 +519,50 @@ test "strong runs keep their weight across lines and leave their markers out" {
     plain.wrap = false;
     out.clearRetainingCapacity();
     try testing.expectEqualStrings("**Top story** now live", try texts(try layout(a, plain, 0, 0, m), &out, a));
+}
+
+test "underlined runs and marks: a mark keeps to the word after it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The mark "dot" is 3 wide; there is no other.
+    const m: Measure = .{ .ctx = undefined, .width = fixed, .mark = struct {
+        fn f(_: *const anyopaque, name: []const u8) ?f32 {
+            return if (std.mem.eql(u8, name, "dot")) 3 else null;
+        }
+    }.f };
+    const s: Shape = .{ .id = 0, .kind = .text, .name = "", .x = 0, .y = 0, .w = 10, .h = 0, .text = "in our {{dot}}__live ticker__.", .underline_thickness = 1, .wrap = true };
+    // "in our " fits 10, the mark and "live" (7) don't, so they move on
+    // together: a line can't end between them.
+    const lines = try layout(a, s, 10, 0, m);
+    try testing.expectEqual(@as(usize, 3), lines.len);
+    const second = lines[1].segments;
+    try testing.expect(second[0].mark);
+    try testing.expectEqualStrings("dot", second[0].text);
+    try testing.expectEqual(@as(f32, 3), second[1].x);
+    try testing.expectEqualStrings("live", second[1].text);
+    try testing.expect(second[1].underline);
+    // Underlined up to the marker, then plain.
+    const third = lines[2].segments;
+    try testing.expectEqualStrings("ticker", third[0].text);
+    try testing.expect(third[0].underline);
+    try testing.expectEqualStrings(".", third[1].text);
+    try testing.expect(!third[1].underline);
+
+    // A marker inside a word is no place to break.
+    var inside = s;
+    inside.text = "x ab__cd__ef";
+    const word = try layout(a, inside, 7, 0, m);
+    try testing.expectEqual(@as(usize, 2), word.len);
+    try testing.expectEqual(@as(usize, 3), word[1].segments.len);
+
+    // An unknown mark, and `__` without an underline, stay as written.
+    var plain = s;
+    plain.text = "a {{star}} __b__";
+    plain.underline_thickness = 0;
+    plain.wrap = false;
+    const one = try layout(a, plain, 0, 0, m);
+    try testing.expectEqualStrings("a {{star}} __b__", one[0].segments[0].text);
 }
 
 test "balance evens out a heading's lines and pretty keeps a word from ending alone" {

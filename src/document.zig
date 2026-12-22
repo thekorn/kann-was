@@ -100,6 +100,13 @@ pub const Shape = struct {
     strong_family: []const u8 = "",
     /// Text only: the size of the strong runs; 0 for the text's size.
     strong_size: f32 = 0,
+    /// Text only: above 0, `__…__` in the text marks runs underlined this
+    /// thick, the markers left out, `underline_offset` below the baseline
+    /// in `underline_color`, or the text's color when null, as CSS's
+    /// `text-decoration` draws a link's underline; 0 leaves `__` as it is.
+    underline_thickness: f32 = 0,
+    underline_offset: f32 = 0,
+    underline_color: ?Color = null,
     /// Text only: how far the first line starts in from the box's left
     /// edge, as CSS's `text-indent`; negative hangs it out. The other
     /// lines keep to the edge, so a badge or initial drawn over the
@@ -149,14 +156,20 @@ pub const Shape = struct {
     fade_bottom: f32 = 0,
     fade_left: f32 = 0,
     fade_right: f32 = 0,
+    /// Rect, ellipse and vector: an inline mark, such as a dot before a
+    /// link. A text beside it in the same frame with `{{name}}` in its
+    /// contents leaves room for it there, and the mark sits in that room,
+    /// at the top of its line, wherever the words wrap (`reflow.zig`).
+    @"inline": bool = false,
     /// Rect only: when a text in the frame wraps into more or fewer lines
     /// than its box holds, the layers below it move by as much and the
     /// frame grows or shrinks with them, as content flows in CSS
     /// (`reflow.zig`).
     reflow: bool = false,
-    /// How far `reflow.zig` moved the shape down and made it taller than
+    /// How far `reflow.zig` moved the shape across and down and made it taller than
     /// the design places it. `x`, `y`, `w` and `h` are where it shows;
     /// saving takes these off again, so the file keeps its own geometry.
+    flow_x: f32 = 0,
     flow_y: f32 = 0,
     flow_h: f32 = 0,
     /// Hidden shapes are neither drawn nor hit.
@@ -405,6 +418,15 @@ pub const Document = struct {
         const pi = at.get(s.parent orelse return true) orelse return true;
         out[i] = d.shownAt(at, out, done, pi);
         return out[i];
+    }
+
+    /// The inline mark `name` that text shape `text` leaves room for with
+    /// `{{name}}`: a layer with `inline` in the same frame.
+    pub fn inlineMark(d: *const Document, text: Shape, name: []const u8) ?*const Shape {
+        for (d.shapes.items) |*m| {
+            if (m.@"inline" and m.kind != .text and std.meta.eql(m.parent, text.parent) and std.mem.eql(u8, m.name, name)) return m;
+        }
+        return null;
     }
 
     /// Whether the shape at `i` shows (`shown`), for one shape.

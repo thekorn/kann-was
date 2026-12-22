@@ -140,6 +140,10 @@ pub const Key = enum {
     shadow_blur,
     backdrop_blur,
     reflow,
+    underline_thickness,
+    underline_offset,
+    underline_color,
+    @"inline",
     fade_top,
     fade_bottom,
     fade_left,
@@ -179,11 +183,11 @@ pub const Key = enum {
     pub fn valueType(k: Key) Type {
         return switch (k) {
             .name, .contents, .font_family, .strong_family, .path, .image, .gradient, .mode => .string,
-            .fill, .stroke, .background, .shadow => .color,
+            .fill, .stroke, .background, .shadow, .underline_color => .color,
             .@"align" => .text_align,
             .image_fit => .image_fit,
             .text_wrap_style => .wrap_style,
-            .visible, .locked, .clip, .italic, .stroke_round, .wrap, .reflow => .boolean,
+            .visible, .locked, .clip, .italic, .stroke_round, .wrap, .reflow, .@"inline" => .boolean,
             else => .number,
         };
     }
@@ -198,10 +202,10 @@ pub const Key = enum {
     /// The fields a layer of `kind` has, in the order they are written.
     pub fn fields(kind: Kind) []const Key {
         return switch (kind) {
-            .rect => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .backdrop_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .reflow, .visible, .locked },
-            .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
-            .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .italic, .strong_weight, .strong_family, .strong_size, .letter_spacing, .line_height, .text_indent, .wrap, .text_wrap_style, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
-            .vector => &.{ .name, .left, .top, .width, .height, .path, .fill, .stroke, .stroke_width, .stroke_dash, .stroke_gap, .stroke_round, .opacity, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
+            .rect => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .backdrop_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .reflow, .@"inline", .visible, .locked },
+            .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .@"inline", .visible, .locked },
+            .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .italic, .strong_weight, .strong_family, .strong_size, .underline_thickness, .underline_offset, .underline_color, .letter_spacing, .line_height, .text_indent, .wrap, .text_wrap_style, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
+            .vector => &.{ .name, .left, .top, .width, .height, .path, .fill, .stroke, .stroke_width, .stroke_dash, .stroke_gap, .stroke_round, .opacity, .shadow, .shadow_x, .shadow_y, .shadow_blur, .@"inline", .visible, .locked },
         };
     }
 };
@@ -1004,6 +1008,10 @@ fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
         .shadow_blur => .{ .number = s.shadow_blur },
         .backdrop_blur => .{ .number = s.backdrop_blur },
         .reflow => .{ .boolean = s.reflow },
+        .underline_thickness => .{ .number = s.underline_thickness },
+        .underline_offset => .{ .number = s.underline_offset },
+        .underline_color => .{ .color = s.underline_color },
+        .@"inline" => .{ .boolean = s.@"inline" },
         .fade_top => .{ .number = s.fade_top },
         .fade_bottom => .{ .number = s.fade_bottom },
         .fade_left => .{ .number = s.fade_left },
@@ -1055,6 +1063,10 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
         .shadow_blur = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_blur).number else 12,
         .backdrop_blur = if (e.kind == .rect) resolved(src, c, .backdrop_blur).number else 0,
         .reflow = if (e.kind == .rect) resolved(src, c, .reflow).boolean else false,
+        .underline_thickness = if (e.kind == .text) resolved(src, c, .underline_thickness).number else 0,
+        .underline_offset = if (e.kind == .text) resolved(src, c, .underline_offset).number else 0,
+        .underline_color = if (e.kind == .text) resolved(src, c, .underline_color).color else null,
+        .@"inline" = e.kind != .text and resolved(src, c, .@"inline").boolean,
         .fade_top = if (Key.fade_top.allowed(e.kind)) resolved(src, c, .fade_top).number else 0,
         .fade_bottom = if (Key.fade_bottom.allowed(e.kind)) resolved(src, c, .fade_bottom).number else 0,
         .fade_left = if (Key.fade_left.allowed(e.kind)) resolved(src, c, .fade_left).number else 0,
@@ -2575,9 +2587,9 @@ test "auto layout saves where the design places layers, and a move by hand from 
     defer l.deinit();
     try testing.expect(l.shape("card", 0).reflow);
     // The title takes a line more than its box holds, as in a wider font.
-    const two: reflow.Lines = .{ .ctx = undefined, .count = struct {
-        fn f(_: *const anyopaque, _: *const Shape) usize {
-            return 2;
+    const two: reflow.Lines = .{ .ctx = undefined, .layout = struct {
+        fn f(_: *const anyopaque, _: Allocator, _: *const Shape) Allocator.Error!reflow.Laid {
+            return .{ .lines = 2 };
         }
     }.f };
     try testing.expect(try reflow.apply(&l.doc, testing.allocator, two));

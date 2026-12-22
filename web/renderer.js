@@ -529,8 +529,12 @@ function layoutText(measure, s, p, fontFamily, lineHeight) {
   measure.font = `${size * p.dpr}px ${fontFamily}`;
   const out = [];
   out.size = size;
-  // Strong runs are drawn in the text's own weight here, their markers left out.
-  const plain = s.strongWeight > 0 ? s.text.replaceAll("**", "") : s.text;
+  // Strong runs are drawn in the text's own weight here and underlined runs
+  // without their underline, their markers left out; an inline mark's room
+  // is two no-break spaces.
+  let plain = s.strongWeight > 0 ? s.text.replaceAll("**", "") : s.text;
+  if (s.underlineThickness > 0) plain = plain.replaceAll("__", "");
+  plain = plain.replace(/\{\{[^{}]*\}\}/g, "\u00a0\u00a0");
   const width = (t) => measure.measureText(t).width / p.dpr;
   const raw = s.wrap ? wrapLines(plain, r.w, width) : plain.split("\n");
   for (let i = 0; i < raw.length; i++) {

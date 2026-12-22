@@ -22,6 +22,7 @@ const theme = @import("theme.zig");
 const path = @import("path.zig");
 const svg = @import("svg.zig");
 const text_layout = @import("text_layout.zig");
+const reflow = @import("reflow.zig");
 
 pub const Theme = struct {
     backdrop: ui.Color = theme.canvas_bg,
@@ -52,7 +53,7 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     defer root.end();
     // Vectors and pictures up to the window's size, several at once.
     ui.imageLimits(c, .{ .picture_side = 4096, .atlas_side = 8192, .decoded_bytes = 64 << 20 });
-    var p: Painter = .{ .c = c, .view = view, .px = 1 / c.scale, .visible = .{ .w = c.size.w, .h = c.size.h } };
+    var p: Painter = .{ .c = c, .doc = doc, .view = view, .px = 1 / c.scale, .visible = .{ .w = c.size.w, .h = c.size.h } };
 
     p.artboard(doc, th);
     // Out of memory: nothing is clipped this frame.
@@ -106,9 +107,18 @@ fn textStyles(s: document.Shape, zoom: f32) [2]ui.TextStyle {
 const TextMeasure = struct {
     c: *ui.Context,
     styles: *const [2]ui.TextStyle,
+    /// The document and shape the inline marks are looked up in.
+    doc: ?*const document.Document = null,
+    shape: ?*const document.Shape = null,
 
     fn measure(m: *const TextMeasure) text_layout.Measure {
-        return .{ .ctx = m, .width = width };
+        return .{ .ctx = m, .width = width, .mark = markWidth };
+    }
+
+    fn markWidth(ctx: *const anyopaque, name: []const u8) ?f32 {
+        const m: *const TextMeasure = @ptrCast(@alignCast(ctx));
+        const mk = (m.doc orelse return null).inlineMark((m.shape orelse return null).*, name) orelse return null;
+        return mk.w;
     }
 
     /// The exact width: `ui.measureText` rounds a box's width up to the
@@ -122,17 +132,31 @@ const TextMeasure = struct {
     }
 };
 
-/// How many lines text shape `s` lays out into in its fonts, at its own
-/// size: for auto layout (`reflow.zig`).
-pub fn textLines(c: *ui.Context, s: *const document.Shape) usize {
+/// How text shape `s` lays out in its fonts, at its own size: its lines
+/// and where they leave room for marks, for auto layout (`reflow.zig`).
+/// Allocates with `a`.
+pub fn textLayout(c: *ui.Context, doc: *const document.Document, a: std.mem.Allocator, s: *const document.Shape) std.mem.Allocator.Error!reflow.Laid {
     const styles = textStyles(s.*, 1);
-    const m: TextMeasure = .{ .c = c, .styles = &styles };
-    const lines = text_layout.layout(c.alloc(), s.*, s.w, s.text_indent, m.measure()) catch return 0;
-    return lines.len;
+    const m: TextMeasure = .{ .c = c, .styles = &styles, .doc = doc, .shape = s };
+    const lines = try text_layout.layout(c.alloc(), s.*, s.w, s.text_indent, m.measure());
+    var marks: std.ArrayList(reflow.MarkAt) = .empty;
+    var shift = s.firstLineShift();
+    for (lines, 0..) |line, i| {
+        defer shift = 0;
+        const x = shift + switch (s.text_align) {
+            .left => 0,
+            .center => (s.w - line.w) / 2,
+            .right => s.w - line.w,
+        };
+        for (line.segments) |seg| if (seg.mark)
+            try marks.append(a, .{ .name = try a.dupe(u8, seg.text), .x = x + seg.x, .line = i });
+    }
+    return .{ .lines = lines.len, .marks = try marks.toOwnedSlice(a) };
 }
 
 const Painter = struct {
     c: *ui.Context,
+    doc: *const document.Document,
     view: *const canvas.Canvas,
     /// One device pixel, in points.
     px: f32,
@@ -515,8 +539,14 @@ const Painter = struct {
         // Strong runs in a font or size of their own sit on the line's
         // baseline, as CSS aligns an inline element.
         const strong_dy = baselineOf(p.c, style) - baselineOf(p.c, strong);
-        const m: TextMeasure = .{ .c = p.c, .styles = &styles };
-        const lines = text_layout.layout(p.c.alloc(), s.*, r.w, s.text_indent * p.view.zoom, m.measure()) catch return;
+        // Lines broken at the design's own size, as auto layout breaks
+        // them (`reflow.zig`), so they break alike at every zoom and inline
+        // marks find their room; then drawn at the zoom.
+        const z = p.view.zoom;
+        const unit = textStyles(s.*, 1);
+        const m: TextMeasure = .{ .c = p.c, .styles = &unit, .doc = p.doc, .shape = s };
+        const lines = text_layout.layout(p.c.alloc(), s.*, s.w, s.text_indent, m.measure()) catch return;
+        const under: ui.Color = if (s.underline_color != null) color(s.underline_color, s.opacity) else styles[0].color.?;
         const anchor = switch (s.text_align) {
             .left => r.x,
             .center => r.x + r.w / 2,
@@ -531,13 +561,31 @@ const Painter = struct {
             }
             const x = shift + switch (s.text_align) {
                 .left => anchor,
-                .center => anchor - line.w / 2,
-                .right => anchor - line.w,
+                .center => anchor - line.w * z / 2,
+                .right => anchor - line.w * z,
             };
             for (line.segments) |seg| {
-                const holder = p.place(p.snap(x + seg.x), p.snap(y + if (seg.strong) strong_dy else 0));
+                // A mark's room: the mark draws itself.
+                if (seg.mark) continue;
+                const holder = p.place(p.snap(x + seg.x * z), p.snap(y + if (seg.strong) strong_dy else 0));
                 defer holder.end();
                 ui.text(p.c, seg.text, styles[@intFromBool(seg.strong)]);
+            }
+            // Underlined runs: a bar under each, below the baseline, joined
+            // where they meet.
+            var i: usize = 0;
+            while (i < line.segments.len) {
+                const first = line.segments[i];
+                if (!first.underline) {
+                    i += 1;
+                    continue;
+                }
+                var end = first.x + first.w;
+                i += 1;
+                while (i < line.segments.len and line.segments[i].underline) : (i += 1) end = line.segments[i].x + line.segments[i].w;
+                const bar_y = y + baselineOf(p.c, style) + s.underline_offset * z;
+                const bar = p.local(.{ .x = x + first.x * z, .y = bar_y, .w = (end - first.x) * z, .h = @max(s.underline_thickness * p.view.zoom, p.px) });
+                quad(p.layer(), bar, under, transparent, 0, 0);
             }
         }
     }

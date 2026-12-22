@@ -476,6 +476,7 @@ pub const Editor = struct {
             .lineHeight = s.line_height,
             .wrap = s.wrap,
             .strongWeight = s.strong_weight,
+            .underlineThickness = s.underline_thickness,
             .textAlign = s.text_align,
             .visible = s.visible,
             // Visible, in frames that are too.
