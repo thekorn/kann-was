@@ -247,17 +247,143 @@ pub const Shape = struct {
 
 pub const Arrange = enum { forward, backward, front, back };
 
+/// One remark in a thread: who wrote it, when and what.
+pub const Comment = struct {
+    /// The author, such as git's `user.name`.
+    by: []const u8,
+    /// When, in UTC to the second: "2026-12-21T09:14:00Z" (`formatTime`).
+    at: []const u8,
+    text: []const u8,
+};
+
+/// A conversation about a layer, or about one of its properties. The whole
+/// thread is resolved or open, not each comment.
+pub const Thread = struct {
+    /// The property it is about, as a design writes it, such as "fill";
+    /// "" for the layer itself.
+    property: []const u8 = "",
+    /// Who resolved the thread and when; both "" while it is open.
+    resolved_by: []const u8 = "",
+    resolved_at: []const u8 = "",
+    /// Oldest first; replies are added at the end.
+    comments: []const Comment = &.{},
+
+    pub fn resolved(t: Thread) bool {
+        return t.resolved_at.len > 0;
+    }
+
+    pub fn equals(a: Thread, b: Thread) bool {
+        const eq = std.mem.eql;
+        if (!eq(u8, a.property, b.property) or !eq(u8, a.resolved_by, b.resolved_by) or !eq(u8, a.resolved_at, b.resolved_at)) return false;
+        if (a.comments.len != b.comments.len) return false;
+        for (a.comments, b.comments) |x, y| {
+            if (!eq(u8, x.by, y.by) or !eq(u8, x.at, y.at) or !eq(u8, x.text, y.text)) return false;
+        }
+        return true;
+    }
+
+    /// `list` with every string copied to `a`.
+    pub fn cloneList(a: Allocator, list: []const Thread) Allocator.Error![]Thread {
+        const out = try a.alloc(Thread, list.len);
+        var done: usize = 0;
+        errdefer {
+            for (out[0..done]) |t| t.deinit(a);
+            a.free(out);
+        }
+        for (list, out) |t, *slot| {
+            slot.* = try t.clone(a);
+            done += 1;
+        }
+        return out;
+    }
+
+    pub fn freeList(a: Allocator, list: []const Thread) void {
+        for (list) |t| t.deinit(a);
+        a.free(list);
+    }
+
+    fn clone(t: Thread, a: Allocator) Allocator.Error!Thread {
+        var c: Thread = .{};
+        errdefer c.deinit(a);
+        c.property = try a.dupe(u8, t.property);
+        c.resolved_by = try a.dupe(u8, t.resolved_by);
+        c.resolved_at = try a.dupe(u8, t.resolved_at);
+        const comments = try a.alloc(Comment, t.comments.len);
+        @memset(comments, .{ .by = "", .at = "", .text = "" });
+        c.comments = comments;
+        for (t.comments, comments) |x, *slot| {
+            slot.by = try a.dupe(u8, x.by);
+            slot.at = try a.dupe(u8, x.at);
+            slot.text = try a.dupe(u8, x.text);
+        }
+        return c;
+    }
+
+    fn deinit(t: Thread, a: Allocator) void {
+        a.free(t.property);
+        a.free(t.resolved_by);
+        a.free(t.resolved_at);
+        for (t.comments) |x| {
+            a.free(x.by);
+            a.free(x.at);
+            a.free(x.text);
+        }
+        a.free(t.comments);
+    }
+};
+
+/// Seconds since 1970 in UTC as a comment's time: "2026-12-21T09:14:00Z".
+pub fn formatTime(buf: *[20]u8, unix: i64) []const u8 {
+    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(0, unix)) };
+    const day = es.getEpochDay().calculateYearDay();
+    const md = day.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        day.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+    }) catch unreachable;
+}
+
+/// Whether `s` is a time as `formatTime` writes it.
+pub fn validTime(s: []const u8) bool {
+    if (s.len != 20) return false;
+    for (s, "0000-00-00T00:00:00Z") |c, f| {
+        if (f == '0') {
+            if (!std.ascii.isDigit(c)) return false;
+        } else if (c != f) return false;
+    }
+    return true;
+}
+
+const ThreadMap = std.AutoHashMapUnmanaged(Id, []Thread);
+
+fn cloneThreadMap(gpa: Allocator, m: *const ThreadMap) Allocator.Error!ThreadMap {
+    var out: ThreadMap = .empty;
+    errdefer freeThreadMap(gpa, &out);
+    try out.ensureTotalCapacity(gpa, m.count());
+    var it = m.iterator();
+    while (it.next()) |kv| out.putAssumeCapacity(kv.key_ptr.*, try Thread.cloneList(gpa, kv.value_ptr.*));
+    return out;
+}
+
+fn freeThreadMap(gpa: Allocator, m: *ThreadMap) void {
+    var it = m.valueIterator();
+    while (it.next()) |v| Thread.freeList(gpa, v.*);
+    m.deinit(gpa);
+}
+
 const Snapshot = struct {
     width: f32,
     height: f32,
     background: ?Color,
     shapes: std.ArrayList(Shape),
     selection: std.ArrayList(Id),
+    threads: ThreadMap,
     next_id: Id,
 
     fn deinit(s: *Snapshot, gpa: Allocator) void {
         freeShapes(gpa, &s.shapes);
         s.selection.deinit(gpa);
+        freeThreadMap(gpa, &s.threads);
     }
 };
 
@@ -287,6 +413,10 @@ pub const Document = struct {
     /// Every image any shape has had (`Shape.image`), each kept once until
     /// the document goes, so shapes, copies and undo steps share them.
     images: std.StringHashMapUnmanaged(void) = .empty,
+    /// The comment threads on each layer that has any, in the order the
+    /// design writes them. Owned; undo and redo restore them with the shapes.
+    /// A shape's copies start without threads.
+    threads: ThreadMap = .empty,
 
     pub const max_history = 100;
     pub const Error = Allocator.Error || error{UnknownShape};
@@ -305,6 +435,7 @@ pub const Document = struct {
         var it = d.images.keyIterator();
         while (it.next()) |k| d.gpa.free(k.*);
         d.images.deinit(d.gpa);
+        freeThreadMap(d.gpa, &d.threads);
         d.* = undefined;
     }
 
@@ -507,14 +638,18 @@ pub const Document = struct {
         var shapes: std.ArrayList(Shape) = try .initCapacity(d.gpa, d.shapes.items.len);
         errdefer freeShapes(d.gpa, &shapes);
         for (d.shapes.items) |s| shapes.appendAssumeCapacity(try s.clone(d.gpa));
-        const selection = try d.selection.clone(d.gpa);
-        return .{ .width = d.width, .height = d.height, .background = d.background, .shapes = shapes, .selection = selection, .next_id = d.next_id };
+        var selection = try d.selection.clone(d.gpa);
+        errdefer selection.deinit(d.gpa);
+        const threads = try cloneThreadMap(d.gpa, &d.threads);
+        return .{ .width = d.width, .height = d.height, .background = d.background, .shapes = shapes, .selection = selection, .threads = threads, .next_id = d.next_id };
     }
 
     /// Takes ownership of `s`.
     fn restore(d: *Document, s: Snapshot) void {
         freeShapes(d.gpa, &d.shapes);
         d.selection.deinit(d.gpa);
+        freeThreadMap(d.gpa, &d.threads);
+        d.threads = s.threads;
         d.width = s.width;
         d.height = s.height;
         d.background = s.background;
@@ -743,6 +878,25 @@ pub const Document = struct {
         d.find(id).?.image = kept;
     }
 
+    /// The comment threads on layer `id`, oldest first; empty for none.
+    /// Valid until the next change, undo or redo.
+    pub fn threadsOf(d: *const Document, id: Id) []const Thread {
+        return d.threads.get(id) orelse &.{};
+    }
+
+    /// Replaces layer `id`'s threads with copies of `list`, as one undo step.
+    pub fn setThreads(d: *Document, id: Id, list: []const Thread) Error!void {
+        if (d.indexOf(id) == null) return error.UnknownShape;
+        const copy = try Thread.cloneList(d.gpa, list);
+        errdefer Thread.freeList(d.gpa, copy);
+        try d.threads.ensureUnusedCapacity(d.gpa, 1);
+        try d.record();
+        if (d.threads.fetchRemove(id)) |old| Thread.freeList(d.gpa, old.value);
+        if (copy.len == 0) {
+            d.gpa.free(copy);
+        } else d.threads.putAssumeCapacity(id, copy);
+    }
+
     fn setString(d: *Document, id: Id, value: []const u8, comptime field: enum { name, text, font_family, path }) Error!void {
         if (d.indexOf(id) == null) return error.UnknownShape;
         const copy = try d.gpa.dupe(u8, value);
@@ -832,6 +986,7 @@ pub const Document = struct {
         try d.record();
         d.adoptOrphans(&.{id});
         d.shapes.orderedRemove(i).deinit(d.gpa);
+        d.dropThreads(id);
         if (std.mem.findScalar(Id, d.selection.items, id)) |j| _ = d.selection.orderedRemove(j);
     }
 
@@ -844,10 +999,16 @@ pub const Document = struct {
         var i: usize = 0;
         while (i < d.shapes.items.len) {
             if (d.isSelected(d.shapes.items[i].id)) {
+                d.dropThreads(d.shapes.items[i].id);
                 d.shapes.orderedRemove(i).deinit(d.gpa);
             } else i += 1;
         }
         d.selection.clearRetainingCapacity();
+    }
+
+    /// A removed layer's threads go with it; undo brings both back.
+    fn dropThreads(d: *Document, id: Id) void {
+        if (d.threads.fetchRemove(id)) |old| Thread.freeList(d.gpa, old.value);
     }
 
     /// Copies every selected shape with all its descendants, offset by 16
@@ -1422,6 +1583,55 @@ test "deleteSelection removes all selected as one step" {
     try testing.expectEqual(@as(usize, 3), d.shapes.items.len);
 }
 
+test "threads are undoable, go with their layer, and copies start without them" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    const a = try d.addShape(.rect, 0, 0, 10, 10);
+    var text = "Darker?".*;
+    const thread: Thread = .{ .property = "fill", .comments = &.{.{ .by = "mia", .at = "2026-12-21T10:02:00Z", .text = &text }} };
+    try d.setThreads(a, &.{thread});
+    // The document keeps its own copy.
+    text[0] = 'X';
+    try testing.expectEqualStrings("Darker?", d.threadsOf(a)[0].comments[0].text);
+
+    var resolved = thread;
+    resolved.resolved_by = "thekorn";
+    resolved.resolved_at = "2026-12-22T08:30:00Z";
+    const revision = d.revision;
+    try d.setThreads(a, &.{resolved});
+    try testing.expect(d.revision > revision);
+    try testing.expect(d.threadsOf(a)[0].resolved());
+    _ = try d.undo();
+    try testing.expect(!d.threadsOf(a)[0].resolved());
+    _ = try d.redo();
+    try testing.expect(d.threadsOf(a)[0].resolved());
+
+    try d.select(a);
+    try d.duplicateSelection();
+    const copy = d.selection.items[0];
+    try testing.expect(copy != a);
+    try testing.expectEqual(@as(usize, 0), d.threadsOf(copy).len);
+
+    try d.select(a);
+    try d.deleteSelection();
+    try testing.expectEqual(@as(usize, 0), d.threadsOf(a).len);
+    _ = try d.undo();
+    try testing.expectEqualStrings("thekorn", d.threadsOf(a)[0].resolved_by);
+
+    try d.setThreads(a, &.{});
+    try testing.expectEqual(@as(usize, 0), d.threadsOf(a).len);
+    try testing.expectError(error.UnknownShape, d.setThreads(99, &.{thread}));
+}
+
+test "comment times are UTC to the second" {
+    var buf: [20]u8 = undefined;
+    try testing.expectEqualStrings("2026-12-21T09:14:05Z", formatTime(&buf, 1_797_844_445));
+    try testing.expectEqualStrings("1970-01-01T00:00:00Z", formatTime(&buf, 0));
+    try testing.expect(validTime("2026-12-21T09:14:05Z"));
+    try testing.expect(!validTime("2026-12-21 09:14:05Z"));
+    try testing.expect(!validTime("2026-12-21T09:14:05"));
+}
+
 test "allocation failures leak nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: Allocator) !void {
@@ -1431,6 +1641,7 @@ test "allocation failures leak nothing" {
             try d.addToSelection(7);
             try d.duplicateSelection();
             try d.setText(7, "Changed");
+            try d.setThreads(7, &.{.{ .property = "fill", .comments = &.{.{ .by = "mia", .at = "2026-12-21T10:02:00Z", .text = "Darker?" }} }});
             _ = try d.undo();
             _ = try d.redo();
             try d.deleteSelection();

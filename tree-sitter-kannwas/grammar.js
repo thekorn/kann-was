@@ -84,9 +84,22 @@ module.exports = grammar({
 
     block: $ => seq(
       '{',
-      commaOptional(choice($.property, $.layer, $.override)),
+      commaOptional(choice($.property, $.layer, $.override, $.thread)),
       '}',
     ),
+
+    // A comment thread on the layer, or on one property: `thread fill {
+    // resolved-by: "mia", resolved-at: "…" comment {by: "…", at: "…",
+    // text: "…"} }`. `thread` names no child layer, so it is a keyword here.
+    thread: $ => seq(
+      'thread',
+      optional(field('property', $.identifier)),
+      field('body', $.thread_block),
+    ),
+
+    thread_block: $ => seq('{', commaOptional(choice($.property, $.thread_comment)), '}'),
+
+    thread_comment: $ => seq('comment', field('body', $.block)),
 
     property: $ => seq(
       field('key', $.identifier),

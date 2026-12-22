@@ -221,6 +221,36 @@ title = text {contents: "Discard changes?", fill: colors.ink}
 
 The editor refuses a design whose imports it can't read, and names the file and line: a missing file, a file that imports itself through others, or a name used twice. The web editor can't read other files, so it refuses designs that import any.
 
+### Comment threads
+
+A layer can carry conversations about itself or about one of its properties. Each thread sits in the body of the layer it's about, after its properties:
+
+```text
+export button = frame {
+  fill: colors.ink,
+  corner-radius: 32
+
+  thread {
+    comment {by: "thekorn", at: "2026-12-21T09:14:00Z", text: "64 tall feels heavy on mobile."}
+  }
+
+  thread fill {
+    resolved-by: "thekorn", resolved-at: "2026-12-22T08:30:00Z"
+    comment {by: "mia", at: "2026-12-21T10:02:00Z", text: "Ink fails contrast on the dark card."}
+    comment {by: "thekorn", at: "2026-12-21T11:40:00Z", text: "Dark mode maps it to coral now. OK?"}
+  }
+}
+```
+
+- **What a thread is about:** `thread { … }` is about the layer, and `thread fill { … }` about that property, which must be one the layer can have. Threads go in layers, in an instance's override blocks to talk about one instance's part, and on the artboard.
+- **Comments:** one `comment {by, at, text}` per line, oldest first, replies at the end. `at` is a UTC time to the second, ending in `Z`. A thread holds at least one comment.
+- **Resolving:** a whole thread is resolved, not single comments. `resolved-by` and `resolved-at` come together, on the thread's first line. Reopening removes that line. Resolved threads stay in the file until someone deletes them.
+- **What keeps them:** a thread belongs to the layer it's written in. Saving, renaming the layer, editing its properties and moving it keep it. Deleting the layer deletes its threads, and a duplicate starts without any. An instance shows only its own threads, not its component's, and threads in imported files stay there.
+- **Merging in Git:** each comment is one line, so threads on different layers merge cleanly. Two replies added to the same thread at once conflict; keep both lines.
+- **Reserved word:** `thread` opens a thread inside a body, so no child layer may be named `thread`. New layers named so get `thread-2`.
+
+Older versions of the editor refuse files with threads and name the line, so they never drop them silently.
+
 ## Importing Figma files
 
 The desktop editor imports Figma's `.fig` files, the ones **File → Save local copy…** writes in Figma. Choose Open… and pick the file, or start the editor with it: `kann-was Website.fig`. To try it, import `examples/figma-sample.fig`: `just run-app examples/figma-sample.fig`. It is a real Figma export from [fig2sketch](https://github.com/sketch-hq/fig2sketch)'s tests, under the MIT license in `examples/figma-sample.LICENSE`, with a component, two instances that override it, groups, image fills and vector icons. The import is a new, unsaved design: Save asks where to put the `.kw` file, and the editor never writes to the `.fig`. Opening a file over unsaved changes asks first, as for any design.

@@ -10,6 +10,8 @@
   "tokens"
   "mode"
   "artboard"
+  "thread"
+  "comment"
 ] @keyword
 
 ; `= frame`, `= text`, `= ellipse`, and the component after `:`.
@@ -27,6 +29,7 @@
 (override name: (identifier) @variable)
 
 (property key: (identifier) @property)
+(thread property: (identifier) @property)
 
 ; `colors.ink`, and a token aliasing another token of its group.
 (reference file: (identifier) @namespace)

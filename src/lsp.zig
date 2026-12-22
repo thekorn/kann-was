@@ -820,6 +820,22 @@ const Parser = struct {
         return n;
     }
 
+    /// Skips a block from its `{` past its matching `}`, or to the end.
+    fn skipBlock(p: *Parser) void {
+        var depth: usize = 0;
+        while (p.peek(0)) |t| {
+            p.i += 1;
+            switch (t.tag) {
+                .l_brace => depth += 1,
+                .r_brace => {
+                    depth -= 1;
+                    if (depth == 0) return;
+                },
+                else => {},
+            }
+        }
+    }
+
     /// Parses a body from its `{` to its `}` or the end of the text.
     fn body(p: *Parser, n: *Node) Allocator.Error!void {
         const a = p.an.a;
@@ -837,6 +853,17 @@ const Parser = struct {
                 continue;
             }
             const after = p.peek(1) orelse break;
+            // A comment thread: `thread { … }` or `thread fill { … }`. Its
+            // comments are text, not layers or properties.
+            if (std.mem.eql(u8, p.text(t), "thread")) {
+                const open: usize = if (after.tag == .l_brace) 1 else if (after.tag == .ident and p.isTag(2, .l_brace)) 2 else 0;
+                if (open > 0) {
+                    try p.an.add(t.span, .{ .keyword = "thread" }, false);
+                    p.i += open;
+                    p.skipBlock();
+                    continue;
+                }
+            }
             switch (after.tag) {
                 .colon => {
                     p.i += 2;
@@ -1081,6 +1108,7 @@ fn keywordDoc(s: []const u8) ?[]const u8 {
         .{ "export", "Marks a component, token group or mode as public: files that import this one can use it." },
         .{ "import", "Brings in another `.kw` file, by its path relative to this one. With `as Alias`, use its exported names as `Alias.name`; without, by their own names." },
         .{ "as", "Names an imported file: its exports are then `Alias.component` and `Alias.group.token`." },
+        .{ "thread", "A comment thread on the layer, or with a property name, such as `thread fill`, on that property: `comment {by, at, text}` lines, oldest first, and `resolved-by` and `resolved-at` once someone resolves it." },
         .{ "none", "No color." },
         .{ "true", "Boolean true." },
         .{ "false", "Boolean false." },
@@ -2742,6 +2770,28 @@ test "diagnostics name unknown references, missing values and kinds" {
 
     // The sample is clean, down to what the editor's own reader checks.
     try testing.expectEqual(0, (try (try features(a, sample)).diagnostics(testing.allocator)).len);
+
+    // Comment threads are neither layers nor properties, and the reader
+    // checks what is in them.
+    const threads =
+        \\kannwas 2
+        \\b = frame {
+        \\  thread fill {
+        \\    resolved-by: "mia", resolved-at: "2026-12-22T08:30:00Z"
+        \\    comment {by: "mia", at: "2026-12-21T10:02:00Z", text: "Darker?"}
+        \\  }
+        \\  label = text {}
+        \\}
+        \\x = frame : b {
+        \\  label {thread {comment {by: "mia", at: "2026-12-21T10:03:00Z", text: "Hi"}}}
+        \\}
+    ;
+    try testing.expectEqual(0, (try (try features(a, threads)).diagnostics(testing.allocator)).len);
+    try testing.expectEqualStrings(keywordDoc("thread").?, (try hoverOn(a, threads, "thread fill", 0)).?);
+    const late = try std.mem.replaceOwned(u8, a, threads, "10:03:00Z", "10:03");
+    d = try (try features(a, late)).diagnostics(testing.allocator);
+    try testing.expectEqual(1, d.len);
+    try testing.expectEqual(9, d[0].range.start.line);
 
     // Every problem the analysis sees, not just the first.
     const text =

@@ -300,6 +300,15 @@ const Prop = struct {
     line: usize = 0,
 };
 
+/// `thread [property] { … }` in a body: a conversation about the layer,
+/// or about one of its properties.
+const ThreadNode = struct {
+    thread: document.Thread,
+    /// The `//` comments above it and inside it, which a save writes above.
+    comments: []const []const u8 = &.{},
+    line: usize = 0,
+};
+
 const Node = struct {
     /// The identifier other layers and overrides use.
     name: []const u8,
@@ -318,6 +327,8 @@ const Node = struct {
     /// Child layers of a frame, or override blocks of an instance.
     children: std.ArrayList(*Node) = .empty,
     comments: []const []const u8 = &.{},
+    /// Comment threads written in its body, in order.
+    threads: []const ThreadNode = &.{},
     /// Comments before the closing brace.
     trailing: []const []const u8 = &.{},
     line: usize = 0,
@@ -812,6 +823,7 @@ const Parser = struct {
 
     fn parseBody(p: *Parser, n: *Node, body: Body, depth: usize) (Error || Allocator.Error)!void {
         if (depth > max_depth) return p.fail(error.Unsupported, n.line, "nesting too deep");
+        var threads: std.ArrayList(ThreadNode) = .empty;
         while (true) {
             const t = try p.next();
             switch (t.tag) {
@@ -823,6 +835,19 @@ const Parser = struct {
             }
             const comments = try p.takeComments();
             const after = try p.next();
+            // `thread { … }` or `thread fill { … }`.
+            if (std.mem.eql(u8, t.text, thread_word) and after.tag != .colon and after.tag != .equals) {
+                var property: []const u8 = "";
+                var open = after;
+                if (after.tag == .ident) {
+                    property = after.text;
+                    if (Key.parse(property) == null) return p.fail(error.Unsupported, after.line, property);
+                    open = try p.next();
+                }
+                if (open.tag != .l_brace) return p.fail(error.Malformed, open.line, open.text);
+                try threads.append(p.a, try p.parseThread(property, comments, t.line));
+                continue;
+            }
             switch (after.tag) {
                 .colon => {
                     const key = Key.parse(t.text) orelse return p.fail(error.Unsupported, t.line, t.text);
@@ -833,6 +858,9 @@ const Parser = struct {
                 },
                 .equals => {
                     const name = try p.identifier(t);
+                    // `thread { … }` would read as a comment thread, so no
+                    // override block could name such a child.
+                    if (std.mem.eql(u8, name, thread_word)) return p.fail(error.Malformed, t.line, name);
                     // Instances list what differs; they cannot add layers yet.
                     if (body == .instance or body == .override) return p.fail(error.Unsupported, t.line, name);
                     if (body != .layer or n.kind.? != .rect) return p.fail(error.Malformed, t.line, name);
@@ -852,7 +880,72 @@ const Parser = struct {
                 else => return p.fail(error.Malformed, after.line, after.text),
             }
         }
+        n.threads = threads.items;
         n.trailing = try p.takeComments();
+    }
+
+    /// Parses a thread's body after its `{`: `resolved-by` and
+    /// `resolved-at`, then one `comment {by, at, text}` per remark.
+    fn parseThread(p: *Parser, property: []const u8, comments: []const []const u8, line: usize) (Error || Allocator.Error)!ThreadNode {
+        var t: document.Thread = .{ .property = property };
+        var list: std.ArrayList(document.Comment) = .empty;
+        while (true) {
+            const k = try p.next();
+            switch (k.tag) {
+                .r_brace => break,
+                .comma => continue,
+                .ident => {},
+                else => return p.fail(error.Malformed, k.line, k.text),
+            }
+            if (std.mem.eql(u8, k.text, "comment")) {
+                _ = try p.expect(.l_brace);
+                var c: [3]?[]const u8 = .{ null, null, null };
+                while (true) {
+                    const f = try p.next();
+                    switch (f.tag) {
+                        .r_brace => break,
+                        .comma => continue,
+                        .ident => {},
+                        else => return p.fail(error.Malformed, f.line, f.text),
+                    }
+                    const slot = for ([_][]const u8{ "by", "at", "text" }, 0..) |name, i| {
+                        if (std.mem.eql(u8, f.text, name)) break &c[i];
+                    } else return p.fail(error.Unsupported, f.line, f.text);
+                    if (slot.* != null) return p.fail(error.Malformed, f.line, f.text);
+                    _ = try p.expect(.colon);
+                    slot.* = try p.string();
+                }
+                const by = c[0] orelse return p.fail(error.Malformed, k.line, "comment");
+                const at = c[1] orelse return p.fail(error.Malformed, k.line, "comment");
+                if (by.len == 0) return p.fail(error.Malformed, k.line, "comment");
+                if (!document.validTime(at)) return p.fail(error.Malformed, k.line, at);
+                try list.append(p.a, .{ .by = by, .at = at, .text = c[2] orelse return p.fail(error.Malformed, k.line, "comment") });
+                continue;
+            }
+            const slot = if (std.mem.eql(u8, k.text, "resolved-by"))
+                &t.resolved_by
+            else if (std.mem.eql(u8, k.text, "resolved-at"))
+                &t.resolved_at
+            else
+                return p.fail(error.Unsupported, k.line, k.text);
+            if (slot.len > 0) return p.fail(error.Malformed, k.line, k.text);
+            _ = try p.expect(.colon);
+            slot.* = try p.string();
+            if (slot.len == 0) return p.fail(error.Malformed, k.line, k.text);
+        }
+        // Resolved needs both who and when; a thread holds at least one comment.
+        if ((t.resolved_by.len > 0) != (t.resolved_at.len > 0) or list.items.len == 0) return p.fail(error.Malformed, line, thread_word);
+        if (t.resolved_at.len > 0 and !document.validTime(t.resolved_at)) return p.fail(error.Malformed, line, t.resolved_at);
+        t.comments = list.items;
+        const inside = try p.takeComments();
+        var all: std.ArrayList([]const u8) = .empty;
+        try all.appendSlice(p.a, comments);
+        try all.appendSlice(p.a, inside);
+        return .{ .thread = t, .comments = all.items, .line = line };
+    }
+
+    fn string(p: *Parser) (Error || Allocator.Error)![]const u8 {
+        return p.unescape(try p.expect(.string));
     }
 
     fn parseTokens(p: *Parser, g: *Group) (Error || Allocator.Error)!void {
@@ -939,6 +1032,9 @@ const Parser = struct {
         return out.items;
     }
 };
+
+/// Opens a comment thread in a body, so no child layer may have it as name.
+const thread_word = "thread";
 
 fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
@@ -1073,6 +1169,15 @@ const Resolver = struct {
 
     /// The token a mode's entry, such as `colors.ink` or
     /// `Colors.colors.ink`, gives a value.
+    /// Each thread is about the layer or a property `kind` has; null is the
+    /// artboard.
+    fn checkThreads(r: *Resolver, n: *const Node, kind: ?Kind) Error!void {
+        for (n.threads) |t| {
+            const p = t.thread.property;
+            if (p.len > 0 and !Key.parse(p).?.allowed(kind)) return r.fail(error.Unsupported, t.line, p);
+        }
+    }
+
     fn modeTarget(r: *Resolver, mode: *Group, e: *const TokenEntry) Error!*TokenEntry {
         const dot = std.mem.findScalarLast(u8, e.name, '.').?;
         return r.find(mode.file, null, .{ .group = e.name[0..dot], .name = e.name[dot + 1 ..] }, e.line);
@@ -1134,6 +1239,7 @@ const Resolver = struct {
             if (!p.key.allowed(kind.?)) return r.fail(error.Unsupported, p.line, p.key.text());
             try r.bind(&p.value, p.key, p.line);
         }
+        try r.checkThreads(head, kind);
 
         // Children: the deepest base's declarations first, then each more
         // specific node's overrides in front of the chain they override.
@@ -1356,6 +1462,14 @@ fn addShapes(r: *Resolver, doc: *Document, e: *Entry, parent: ?Id, px: f32, py: 
     s.parent = parent;
     try checkShape(r, e, s);
     e.id = try doc.insert(s);
+    if (e.head.threads.len > 0) {
+        const list = try r.a.alloc(document.Thread, e.head.threads.len);
+        for (e.head.threads, list) |t, *slot| slot.* = t.thread;
+        doc.setThreads(e.id, list) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnknownShape => unreachable, // inserted above
+        };
+    }
     e.base = try cloneShape(r.a, s);
     e.base.id = e.id;
     try r.src.entries.put(r.a, e.id, e);
@@ -1462,9 +1576,12 @@ pub fn readFiles(gpa: Allocator, text: []const u8, first_line: usize, files: ?Fi
                     if (v.valueType() != was.valueType()) return r.fail(error.TypeMismatch, e.line, e.name);
                 } else if (e.value.valueType() != was.valueType()) return r.fail(error.TypeMismatch, e.line, e.name);
             },
-            .artboard => |n| for (n.props.items) |*pr| {
-                if (!pr.key.allowed(null)) return r.fail(error.Unsupported, pr.line, pr.key.text());
-                try r.bind(&pr.value, pr.key, pr.line);
+            .artboard => |n| {
+                for (n.props.items) |*pr| {
+                    if (!pr.key.allowed(null)) return r.fail(error.Unsupported, pr.line, pr.key.text());
+                    try r.bind(&pr.value, pr.key, pr.line);
+                }
+                try r.checkThreads(n, null);
             },
             .layer, .import => {},
         };
@@ -1664,6 +1781,30 @@ const Merge = struct {
             if (changed) try m.apply(e, key, shapeValue(s, key, px, py));
         }
         e.base = try keepStrings(m.src.arena(), e.base, s);
+        e.head.threads = try m.threadsFor(e.head.threads, e.id, m.src.arena());
+    }
+
+    /// The threads the document has for layer `id`, as nodes allocated from
+    /// `a`: `old`, the threads written before, when they are the same, and
+    /// otherwise each keeping the `//` comments of the thread it was.
+    fn threadsFor(m: *Merge, old: []const ThreadNode, id: Id, a: Allocator) Allocator.Error![]const ThreadNode {
+        const want = m.doc.threadsOf(id);
+        if (want.len == old.len) {
+            for (want, old) |t, o| {
+                if (!t.equals(o.thread)) break;
+            } else return old;
+        }
+        const copies = try document.Thread.cloneList(a, want);
+        const out = try a.alloc(ThreadNode, want.len);
+        for (copies, out) |t, *slot| {
+            slot.* = .{ .thread = t };
+            // A thread is the one that started with the same comment.
+            for (old) |o| if (sameStart(o.thread, t)) {
+                slot.comments = o.comments;
+                break;
+            };
+        }
+        return out;
     }
 
     fn markNeeded(m: *Merge, e: *Entry, keep: bool) Allocator.Error!bool {
@@ -1743,6 +1884,7 @@ const Merge = struct {
             };
             if (!skip) try n.props.append(m.tmp, .{ .key = key, .value = value });
         }
+        n.threads = try m.threadsFor(e.head.threads, e.id, m.tmp);
         const o = try m.tmp.create(Out);
         o.* = .{ .node = n, .key = m.index(e), .moved = true };
         for (e.children) |c| try m.materialize(c, s.x, s.y, &o.children);
@@ -1834,7 +1976,7 @@ const Merge = struct {
         var i: usize = 1;
         while (true) : (i += 1) {
             const candidate = if (i == 1) stem else try m.tmp.print("{s}-{d}", .{ stem, i });
-            if (parent.child(candidate) == null) return m.src.arena().dupe(u8, candidate);
+            if (parent.child(candidate) == null and !std.mem.eql(u8, candidate, thread_word)) return m.src.arena().dupe(u8, candidate);
         }
     }
 
@@ -2000,9 +2142,16 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
     try printComments(w, src.root.trailing, 0);
 }
 
+fn sameStart(a: document.Thread, b: document.Thread) bool {
+    if (!std.mem.eql(u8, a.property, b.property) or a.comments.len == 0 or b.comments.len == 0) return false;
+    const x = a.comments[0];
+    const y = b.comments[0];
+    return std.mem.eql(u8, x.by, y.by) and std.mem.eql(u8, x.at, y.at);
+}
+
 fn isEmpty(o: *Out) bool {
     const n = o.node;
-    if (n.kind != null or n.props.items.len > 0 or n.comments.len > 0 or n.trailing.len > 0) return false;
+    if (n.kind != null or n.props.items.len > 0 or n.comments.len > 0 or n.threads.len > 0 or n.trailing.len > 0) return false;
     for (o.children.items) |c| if (!isEmpty(c)) return false;
     return true;
 }
@@ -2082,6 +2231,33 @@ fn printNode(w: *Io.Writer, n: *Node, o: ?*Out, indent: usize) Io.Writer.Error!v
 
 const max_line = 90;
 
+fn printThread(w: *Io.Writer, t: ThreadNode, indent: usize) Io.Writer.Error!void {
+    const th = t.thread;
+    try printComments(w, t.comments, indent);
+    try w.splatByteAll(' ', indent);
+    try w.print("{s}{s}{s} {{\n", .{ thread_word, if (th.property.len > 0) " " else "", th.property });
+    if (th.resolved()) {
+        try w.splatByteAll(' ', indent + 2);
+        try w.writeAll("resolved-by: ");
+        try printValue(w, .{ .string = th.resolved_by });
+        try w.writeAll(", resolved-at: ");
+        try printValue(w, .{ .string = th.resolved_at });
+        try w.writeByte('\n');
+    }
+    for (th.comments) |c| {
+        try w.splatByteAll(' ', indent + 2);
+        try w.writeAll("comment {by: ");
+        try printValue(w, .{ .string = c.by });
+        try w.writeAll(", at: ");
+        try printValue(w, .{ .string = c.at });
+        try w.writeAll(", text: ");
+        try printValue(w, .{ .string = c.text });
+        try w.writeAll("}\n");
+    }
+    try w.splatByteAll(' ', indent);
+    try w.writeAll("}\n");
+}
+
 fn printBody(w: *Io.Writer, n: *Node, o: ?*Out, indent: usize, header: []const u8) Io.Writer.Error!void {
     const children: []const *Out = if (o) |x| x.children.items else &.{};
     var visible_children: usize = 0;
@@ -2094,7 +2270,7 @@ fn printBody(w: *Io.Writer, n: *Node, o: ?*Out, indent: usize, header: []const u
     };
 
     // Short bodies stay on one line: `label {contents: "OK"}`.
-    if (visible_children == 0 and !props_have_comments and n.trailing.len == 0) {
+    if (visible_children == 0 and !props_have_comments and n.threads.len == 0 and n.trailing.len == 0) {
         var buf: [max_line]u8 = undefined;
         var line: Io.Writer = .fixed(&buf);
         const fits = blk: {
@@ -2117,6 +2293,10 @@ fn printBody(w: *Io.Writer, n: *Node, o: ?*Out, indent: usize, header: []const u
         try w.print("{s}: ", .{p.key.text()});
         try printValue(w, p.value);
         try w.writeAll(if (i + 1 < n.props.items.len) ",\n" else "\n");
+    }
+    for (n.threads, 0..) |t, i| {
+        if (i > 0 or n.props.items.len > 0) try w.writeByte('\n');
+        try printThread(w, t, indent + 2);
     }
     for (children) |c| if (!isEmpty(c)) {
         // A blank line sets off each child layer; overrides follow directly.
@@ -3035,6 +3215,200 @@ test "auto layout saves where the design places layers, and a move by hand from 
     try expectContains(moved, "    top: 45,");
 }
 
+/// Written exactly as `write` formats it, threads included.
+const threaded =
+    \\kannwas 2
+    \\
+    \\artboard {
+    \\  width: 400,
+    \\  height: 600
+    \\
+    \\  thread {
+    \\    comment {by: "mia", at: "2026-12-20T08:00:00Z", text: "Too small?"}
+    \\  }
+    \\}
+    \\
+    \\// The component.
+    \\export button = frame {
+    \\  left: 0,
+    \\  top: 500,
+    \\  width: 100,
+    \\  height: 40,
+    \\  fill: #1F1B16
+    \\
+    \\  thread {
+    \\    comment {by: "thekorn", at: "2026-12-21T09:14:00Z", text: "64 tall feels \"heavy\" on mobile."}
+    \\  }
+    \\
+    \\  // Contrast.
+    \\  thread fill {
+    \\    resolved-by: "thekorn", resolved-at: "2026-12-22T08:30:00Z"
+    \\    comment {by: "mia", at: "2026-12-21T10:02:00Z", text: "Ink fails contrast."}
+    \\    comment {by: "thekorn", at: "2026-12-21T11:40:00Z", text: "Coral now. OK?"}
+    \\  }
+    \\
+    \\  label = text {top: 10, width: 100, height: 20, contents: "Button", fill: #FFFFFF}
+    \\}
+    \\
+    \\ok = frame : button {
+    \\  left: 20,
+    \\  top: 200
+    \\  label {
+    \\    contents: "OK"
+    \\
+    \\    thread contents {
+    \\      comment {by: "mia", at: "2026-12-21T12:00:00Z", text: "Say Continue?"}
+    \\    }
+    \\  }
+    \\}
+    \\
+;
+
+test "comment threads belong to their layer and survive edits, saves and reopening" {
+    var l = try Loaded.open(threaded, null);
+    defer l.deinit();
+    const untouched = try l.save();
+    defer testing.allocator.free(untouched);
+    try testing.expectEqualStrings(threaded, untouched);
+
+    const button = l.id("button", 0);
+    const part = l.id("label", 1);
+    try testing.expectEqual(@as(usize, 2), l.doc.threadsOf(button).len);
+    const fill = l.doc.threadsOf(button)[1];
+    try testing.expectEqualStrings("fill", fill.property);
+    try testing.expectEqualStrings("thekorn", fill.resolved_by);
+    try testing.expectEqualStrings("Coral now. OK?", fill.comments[1].text);
+    // Threads are the layer's own: the instance and the component's label
+    // have none, the instance's label has its override's.
+    try testing.expectEqual(@as(usize, 0), l.doc.threadsOf(l.id("ok", 0)).len);
+    try testing.expectEqual(@as(usize, 0), l.doc.threadsOf(l.id("label", 0)).len);
+    try testing.expectEqualStrings("contents", l.doc.threadsOf(part)[0].property);
+
+    // Rename the component as F2 does, reopen its fill thread, and reply
+    // on the instance's label.
+    try l.doc.setName(button, "Primary");
+    var reopened = fill;
+    reopened.resolved_by = "";
+    reopened.resolved_at = "";
+    try l.doc.setThreads(button, &.{ l.doc.threadsOf(button)[0], reopened });
+    const question = l.doc.threadsOf(part)[0];
+    var answered = question;
+    answered.comments = &.{ question.comments[0], .{ .by = "thekorn", .at = "2026-12-22T09:00:00Z", .text = "Yes.\nDone." } };
+    try l.doc.setThreads(part, &.{answered});
+
+    var again: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &again);
+    defer testing.allocator.free(bytes);
+    defer again.deinit();
+    var want: []const u8 = threaded;
+    var owned: [3][]u8 = undefined;
+    const edits = [_][2][]const u8{
+        .{ "  fill: #1F1B16\n\n  thread {\n", "  fill: #1F1B16,\n  name: \"Primary\"\n\n  thread {\n" },
+        .{ "    resolved-by: \"thekorn\", resolved-at: \"2026-12-22T08:30:00Z\"\n", "" },
+        .{ "text: \"Say Continue?\"}\n", "text: \"Say Continue?\"}\n      comment {by: \"thekorn\", at: \"2026-12-22T09:00:00Z\", text: \"Yes.\\nDone.\"}\n" },
+    };
+    for (edits, &owned) |e, *o| {
+        o.* = try std.mem.replaceOwned(u8, testing.allocator, want, e[0], e[1]);
+        want = o.*;
+    }
+    defer for (owned) |o| testing.allocator.free(o);
+    try testing.expectEqualStrings(want, bytes);
+
+    const kept = again.doc.threadsOf(again.id("Primary", 0));
+    try testing.expectEqual(@as(usize, 2), kept.len);
+    try testing.expect(!kept[1].resolved());
+    try testing.expectEqualStrings("Yes.\nDone.", again.doc.threadsOf(again.id("label", 1))[0].comments[1].text);
+}
+
+test "threads on parts, new layers and deleted layers" {
+    const text =
+        \\kannwas 2
+        \\
+        \\b = frame {
+        \\  width: 100,
+        \\  height: 40
+        \\
+        \\  label = text {width: 100, height: 20}
+        \\}
+        \\
+        \\x = frame : b {left: 200}
+        \\
+        \\gone = frame {
+        \\  width: 10,
+        \\  height: 10
+        \\
+        \\  thread {
+        \\    comment {by: "mia", at: "2026-12-21T10:02:00Z", text: "Remove?"}
+        \\  }
+        \\}
+        \\
+    ;
+    var l = try Loaded.open(text, null);
+    defer l.deinit();
+    const note: document.Thread = .{ .comments = &.{.{ .by = "mia", .at = "2026-12-21T10:03:00Z", .text = "Hi" }} };
+    try l.doc.setThreads(l.id("label", 1), &.{note});
+    try l.doc.remove(l.id("gone", 0));
+    // A new layer named like the keyword, inside a frame.
+    const frame = l.id("b", 0);
+    const fresh = try l.doc.addShape(.rect, 0, 0, 5, 5);
+    try l.doc.setName(fresh, "Thread");
+    (try l.doc.edit(fresh)).parent = frame;
+    try l.doc.setThreads(fresh, &.{note});
+
+    var again: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &again);
+    defer testing.allocator.free(bytes);
+    defer again.deinit();
+    try expectContains(bytes,
+        \\x = frame : b {
+        \\  left: 200
+        \\  label {
+        \\    thread {
+        \\      comment {by: "mia", at: "2026-12-21T10:03:00Z", text: "Hi"}
+        \\    }
+        \\  }
+        \\}
+    );
+    try expectContains(bytes, "  thread-2 = frame {\n    name: \"Thread\",");
+    try testing.expect(std.mem.find(u8, bytes, "Remove?") == null);
+    try testing.expectEqualStrings("Hi", again.doc.threadsOf(again.id("label", 1))[0].comments[0].text);
+    try testing.expectEqualStrings("Hi", again.doc.threadsOf(again.id("Thread", 0))[0].comments[0].text);
+    try testing.expectEqual(@as(usize, 0), again.doc.threadsOf(again.id("label", 0)).len);
+}
+
+test "malformed threads name their line" {
+    const head = "kannwas 2\nb = frame {label = text {}}\n";
+    const ok = "comment {by: \"mia\", at: \"2026-12-21T10:02:00Z\", text: \"x\"}";
+    const cases = [_]struct { src: []const u8, err: anyerror, line: usize, subject: []const u8 }{
+        .{ .src = head ++ "x = frame {thread padding {" ++ ok ++ "}}\n", .err = error.Unsupported, .line = 3, .subject = "padding" },
+        .{ .src = head ++ "x = ellipse {\n  thread corner-radius {" ++ ok ++ "}\n}\n", .err = error.Unsupported, .line = 4, .subject = "corner-radius" },
+        .{ .src = head ++ "artboard {thread fill {" ++ ok ++ "}}\n", .err = error.Unsupported, .line = 3, .subject = "fill" },
+        .{ .src = head ++ "x = frame {thread {}}\n", .err = error.Malformed, .line = 3, .subject = "thread" },
+        .{ .src = head ++ "x = frame {thread {resolved-by: \"mia\" " ++ ok ++ "}}\n", .err = error.Malformed, .line = 3, .subject = "thread" },
+        .{ .src = head ++ "x = frame {thread {resolved-by: \"mia\", resolved-at: \"yesterday\" " ++ ok ++ "}}\n", .err = error.Malformed, .line = 3, .subject = "yesterday" },
+        .{ .src = head ++ "x = frame {thread {\n  comment {by: \"mia\", at: \"2026-12-21\", text: \"x\"}\n}}\n", .err = error.Malformed, .line = 4, .subject = "2026-12-21" },
+        .{ .src = head ++ "x = frame {thread {comment {by: \"mia\", text: \"x\"}}}\n", .err = error.Malformed, .line = 3, .subject = "comment" },
+        .{ .src = head ++ "x = frame {thread {comment {by: \"mia\", at: \"2026-12-21T10:02:00Z\", text: \"x\", likes: \"3\"}}}\n", .err = error.Unsupported, .line = 3, .subject = "likes" },
+        .{ .src = head ++ "x = frame {thread {reaction: \"+1\"}}\n", .err = error.Unsupported, .line = 3, .subject = "reaction" },
+        .{ .src = head ++ "x = frame {\n  thread = frame {}\n}\n", .err = error.Malformed, .line = 4, .subject = "thread" },
+    };
+    for (cases) |c| {
+        var diag: Diagnostics = .{};
+        testing.expectError(c.err, Loaded.open(c.src, &diag)) catch |e| {
+            std.debug.print("source:\n{s}\n", .{c.src});
+            return e;
+        };
+        testing.expectEqual(c.line, diag.line) catch |e| {
+            std.debug.print("source:\n{s}\nline {d}\n", .{ c.src, diag.line });
+            return e;
+        };
+        testing.expectEqualStrings(c.subject, diag.subject()) catch |e| {
+            std.debug.print("source:\n{s}\n", .{c.src});
+            return e;
+        };
+    }
+}
+
 test "invalid references and unsupported constructs name their line" {
     const head = "kannwas 2\nsizes = tokens {pill: 32}\nb = frame {label = text {}}\n";
     const cases = [_]struct { src: []const u8, err: anyerror, line: usize, subject: []const u8 }{
@@ -3108,14 +3482,15 @@ test "running out of memory while reading imports leaks nothing" {
 }
 
 test "running out of memory while reading or saving leaks nothing" {
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
-        fn run(gpa: Allocator) !void {
-            const doc, const src = try read(gpa, sample["kannwas 2\n".len..], 2, null);
+    for ([_][]const u8{ sample, threaded }) |text| try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: Allocator, design: []const u8) !void {
+            const doc, const src = try read(gpa, design["kannwas 2\n".len..], 2, null);
             var d = doc;
             defer d.deinit();
             defer src.destroy();
             try d.remove(d.shapes.items[2].id);
-            _ = try d.addShape(.text, 1, 2, 3, 4);
+            const t = try d.addShape(.text, 1, 2, 3, 4);
+            try d.setThreads(t, &.{.{ .comments = &.{.{ .by = "mia", .at = "2026-12-21T10:02:00Z", .text = "New" }} }});
             var out: Io.Writer.Allocating = .init(gpa);
             defer out.deinit();
             write(src, &d, &out.writer) catch |err| switch (err) {
@@ -3123,7 +3498,7 @@ test "running out of memory while reading or saving leaks nothing" {
                 else => |e| return e,
             };
         }
-    }.run, .{});
+    }.run, .{text});
 }
 
 /// Files for `readFiles`, by path relative to the design's folder.

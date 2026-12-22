@@ -358,3 +358,78 @@ ok = frame : Button.quiet {
             (identifier)
             (string
               (string_content))))))))
+
+==================
+Comment threads
+==================
+
+button = frame {
+  fill: #1F1B16
+
+  thread {
+    comment {by: "thekorn", at: "2026-12-21T09:14:00Z", text: "Too tall?"}
+  }
+
+  thread fill {
+    resolved-by: "thekorn", resolved-at: "2026-12-22T08:30:00Z"
+    comment {by: "mia", at: "2026-12-21T10:02:00Z", text: "Darker?"}
+  }
+}
+
+thread = frame {}
+
+---
+
+(source_file
+  (layer
+    (identifier)
+    (identifier)
+    (block
+      (property
+        (identifier)
+        (color))
+      (thread
+        (thread_block
+          (thread_comment
+            (block
+              (property
+                (identifier)
+                (string
+                  (string_content)))
+              (property
+                (identifier)
+                (string
+                  (string_content)))
+              (property
+                (identifier)
+                (string
+                  (string_content)))))))
+      (thread
+        (identifier)
+        (thread_block
+          (property
+            (identifier)
+            (string
+              (string_content)))
+          (property
+            (identifier)
+            (string
+              (string_content)))
+          (thread_comment
+            (block
+              (property
+                (identifier)
+                (string
+                  (string_content)))
+              (property
+                (identifier)
+                (string
+                  (string_content)))
+              (property
+                (identifier)
+                (string
+                  (string_content)))))))))
+  (layer
+    (identifier)
+    (identifier)
+    (block)))

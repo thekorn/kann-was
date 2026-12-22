@@ -34,6 +34,10 @@
         {
           "type": "property",
           "named": true
+        },
+        {
+          "type": "thread",
+          "named": true
         }
       ]
     }
@@ -428,6 +432,67 @@
     }
   },
   {
+    "type": "thread",
+    "named": true,
+    "fields": {
+      "body": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "thread_block",
+            "named": true
+          }
+        ]
+      },
+      "property": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "thread_block",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "property",
+          "named": true
+        },
+        {
+          "type": "thread_comment",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "thread_comment",
+    "named": true,
+    "fields": {
+      "body": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "block",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
     "type": "token_block",
     "named": true,
     "fields": {},
@@ -556,6 +621,10 @@
   },
   {
     "type": "comment",
+    "named": false
+  },
+  {
+    "type": "comment",
     "named": true,
     "extra": true
   },
@@ -602,6 +671,10 @@
   {
     "type": "string_content",
     "named": true
+  },
+  {
+    "type": "thread",
+    "named": false
   },
   {
     "type": "tokens",
