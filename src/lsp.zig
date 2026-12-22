@@ -2532,6 +2532,8 @@ test "pages hold their artboard and layers, which share one namespace" {
     // uses is the file's.
     try expectLocations(f, "button", &.{6}, &.{f.definition(@intCast(std.mem.find(u8, text, ": button").? + 2)).?});
     try expectLocations(f, "ink", &.{1}, &.{f.definition(@intCast(std.mem.find(u8, text, "fill: colors.ink").? + 13)).?});
+    // The editor's reader takes the file as it is.
+    try testing.expectEqual(0, (try f.diagnostics(testing.allocator)).len);
     try testing.expectEqualStrings(keywordDoc("page").?, (try hoverOn(a, text, "page \"Dialog", 0)).?);
 
     // In a page: its artboard and layers, but no page inside it.
@@ -2984,6 +2986,13 @@ test "diagnostics fall back to the first error the editor's reader reports" {
         .{ .src = "kannwas 2\nt = tokens {\n  a: b,\n  b: c,\n  c: a\n}\n", .msg = "`a` refers to itself", .line = 2, .start = 2, .end = 3 },
         .{ .src = "kannwas 2\nc = tokens {ink: #111111}\nartboard {width: c.ink}\n", .msg = "`width` has the wrong kind of value", .line = 2, .start = 10, .end = 15 },
         .{ .src = "kannwas 2\nartboard {width: 10}\nartboard {width: 20}\n", .msg = "kann-was can't read `artboard` here", .line = 2, .start = 0, .end = 8 },
+        // Pages: a layer outside them, a title or layer name used twice, a
+        // page's own mode and a second artboard in one page.
+        .{ .src = "kannwas 2\nx = frame {}\npage \"A\" {}\n", .msg = "kann-was can't read `page` here", .line = 1, .start = 0, .end = 12 },
+        .{ .src = "kannwas 2\npage \"A\" {}\npage \"A\" {}\n", .msg = "uses A for two things", .line = 2, .start = 6, .end = 7 },
+        .{ .src = "kannwas 2\npage \"A\" {\n  x = frame {}\n}\npage \"B\" {\n  x = frame {}\n}\n", .msg = "kann-was can't read `x` here", .line = 5, .start = 2, .end = 3 },
+        .{ .src = "kannwas 2\npage \"A\" {\n  artboard {mode: \"dark\"}\n}\n", .msg = "kann-was can't keep `mode` yet", .line = 2, .start = 12, .end = 16 },
+        .{ .src = "kannwas 2\npage \"A\" {\n  artboard {width: 1}\n  artboard {width: 2}\n}\n", .msg = "kann-was can't read `artboard` here", .line = 3, .start = 2, .end = 10 },
         // Without a subject, the line from its first character.
         .{ .src = "kannwas 2\nx = text {\n  contents: \"\xff\"\n}\n", .msg = "kann-was can't read this line", .line = 2, .start = 2, .end = 15 },
     };
