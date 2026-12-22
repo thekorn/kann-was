@@ -4,6 +4,8 @@
 
 [
   "kannwas"
+  "import"
+  "as"
   "export"
   "tokens"
   "mode"
@@ -13,6 +15,9 @@
 ; `= frame`, `= text`, `= ellipse`, and the component after `:`.
 (layer kind: (identifier) @type)
 (layer base: (identifier) @type)
+(imported_name file: (identifier) @namespace)
+(imported_name name: (identifier) @type)
+(import alias: (identifier) @namespace)
 
 ; Names that the file defines.
 (token_group name: (identifier) @namespace)
@@ -24,6 +29,7 @@
 (property key: (identifier) @property)
 
 ; `colors.ink`, and a token aliasing another token of its group.
+(reference file: (identifier) @namespace)
 (reference group: (identifier) @namespace)
 (reference name: (identifier) @constant)
 (token_definition value: (identifier) @constant)
@@ -47,6 +53,7 @@
 ] @punctuation.delimiter
 
 (reference "." @punctuation.delimiter)
+(imported_name "." @punctuation.delimiter)
 
 [
   "{"

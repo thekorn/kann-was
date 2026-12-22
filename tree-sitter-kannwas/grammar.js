@@ -22,7 +22,15 @@ module.exports = grammar({
   rules: {
     source_file: $ => seq(
       optional($.header),
-      repeat(choice($.token_group, $.mode, $.artboard, $.layer)),
+      repeat(choice($.import, $.token_group, $.mode, $.artboard, $.layer)),
+    ),
+
+    // `import "library/button.kannwas" as Button`, or without `as` to use
+    // the file's exported names unqualified.
+    import: $ => seq(
+      'import',
+      field('path', $.string),
+      optional(seq('as', field('alias', $.identifier))),
     ),
 
     // `kannwas 2`, the first line.
@@ -47,6 +55,7 @@ module.exports = grammar({
 
     // `dark = mode { colors.paper: #0F1A2A }`: other values for tokens.
     mode: $ => seq(
+      optional('export'),
       field('name', $.identifier),
       '=',
       'mode',
@@ -69,7 +78,7 @@ module.exports = grammar({
       field('name', $.identifier),
       '=',
       field('kind', $.identifier),
-      optional(seq(':', field('base', $.identifier))),
+      optional(seq(':', field('base', choice($.identifier, $.imported_name)))),
       field('body', $.block),
     ),
 
@@ -100,9 +109,25 @@ module.exports = grammar({
       $.identifier,
     ),
 
-    // `colors.ink`
-    reference: $ => seq(
-      field('group', $.identifier),
+    // `colors.ink`, or `Colors.colors.ink` for a group an import exports.
+    reference: $ => choice(
+      seq(
+        field('group', $.identifier),
+        token.immediate('.'),
+        field('name', alias(token.immediate(IDENTIFIER), $.identifier)),
+      ),
+      seq(
+        field('file', $.identifier),
+        token.immediate('.'),
+        field('group', alias(token.immediate(IDENTIFIER), $.identifier)),
+        token.immediate('.'),
+        field('name', alias(token.immediate(IDENTIFIER), $.identifier)),
+      ),
+    ),
+
+    // `Button.quiet`: a component an import exports.
+    imported_name: $ => seq(
+      field('file', $.identifier),
       token.immediate('.'),
       field('name', alias(token.immediate(IDENTIFIER), $.identifier)),
     ),

@@ -302,3 +302,59 @@ t = tokens {none: 1, true: 2}
       (token_definition
         (identifier)
         (number)))))
+
+==================
+Imports
+==================
+
+import "library/tokens.kannwas"
+import "library/button.kannwas" as Button
+
+export dark = mode {
+  Colors.colors.ink: #EEEEEE
+}
+
+ok = frame : Button.quiet {
+  fill: Colors.colors.ink
+  label {contents: "OK"}
+}
+
+---
+
+(source_file
+  (import
+    (string
+      (string_content)))
+  (import
+    (string
+      (string_content))
+    (identifier))
+  (mode
+    (identifier)
+    (mode_block
+      (mode_definition
+        (reference
+          (identifier)
+          (identifier)
+          (identifier))
+        (color))))
+  (layer
+    (identifier)
+    (identifier)
+    (imported_name
+      (identifier)
+      (identifier))
+    (block
+      (property
+        (identifier)
+        (reference
+          (identifier)
+          (identifier)
+          (identifier)))
+      (override
+        (identifier)
+        (block
+          (property
+            (identifier)
+            (string
+              (string_content))))))))
