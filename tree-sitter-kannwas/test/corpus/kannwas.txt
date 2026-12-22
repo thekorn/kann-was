@@ -433,3 +433,84 @@ thread = frame {}
     (identifier)
     (identifier)
     (block)))
+
+==================
+Pages
+==================
+
+kannwas 2
+
+colors = tokens {ink: #1F1B16}
+artboard {mode: "dark"}
+
+page "Sign in" {
+  artboard {width: 640, height: 400}
+  export button = frame {fill: colors.ink}
+}
+
+// A layer may still be named page.
+page "Dialog" {
+  page = frame : button {
+    page: 1
+    label {contents: "OK"}
+  }
+}
+
+---
+
+(source_file
+  (header
+    (number))
+  (token_group
+    (identifier)
+    (token_block
+      (token_definition
+        (identifier)
+        (color))))
+  (artboard
+    (block
+      (property
+        (identifier)
+        (string
+          (string_content)))))
+  (page
+    (string
+      (string_content))
+    (page_block
+      (artboard
+        (block
+          (property
+            (identifier)
+            (number))
+          (property
+            (identifier)
+            (number))))
+      (layer
+        (identifier)
+        (identifier)
+        (block
+          (property
+            (identifier)
+            (reference
+              (identifier)
+              (identifier)))))))
+  (comment)
+  (page
+    (string
+      (string_content))
+    (page_block
+      (layer
+        (identifier)
+        (identifier)
+        (identifier)
+        (block
+          (property
+            (identifier)
+            (number))
+          (override
+            (identifier)
+            (block
+              (property
+                (identifier)
+                (string
+                  (string_content))))))))))

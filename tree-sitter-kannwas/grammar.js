@@ -22,8 +22,15 @@ module.exports = grammar({
   rules: {
     source_file: $ => seq(
       optional($.header),
-      repeat(choice($.import, $.token_group, $.mode, $.artboard, $.layer)),
+      repeat(choice($.import, $.token_group, $.mode, $.artboard, $.layer, $.page)),
     ),
+
+    // `page "Sign in" { artboard {…} card = frame {…} }`: one canvas of a
+    // file with several. Imports, token groups and modes stay at the top
+    // level, shared by every page; a file without pages is a single page.
+    page: $ => seq('page', field('title', $.string), field('body', $.page_block)),
+
+    page_block: $ => seq('{', repeat(choice($.artboard, $.layer)), '}'),
 
     // `import "library/button.kw" as Button`, or without `as` to use
     // the file's exported names unqualified.
@@ -75,7 +82,7 @@ module.exports = grammar({
     // `name = frame { ... }`, or an instance `name = frame : base { ... }`.
     layer: $ => seq(
       optional('export'),
-      field('name', $.identifier),
+      field('name', name($)),
       '=',
       field('kind', $.identifier),
       optional(seq(':', field('base', choice($.identifier, $.imported_name)))),
@@ -102,13 +109,13 @@ module.exports = grammar({
     thread_comment: $ => seq('comment', field('body', $.block)),
 
     property: $ => seq(
-      field('key', $.identifier),
+      field('key', name($)),
       ':',
       field('value', $._value),
     ),
 
     // `label { contents: "OK" }` inside an instance.
-    override: $ => seq(field('name', $.identifier), field('body', $.block)),
+    override: $ => seq(field('name', name($)), field('body', $.block)),
 
     _value: $ => choice(
       $.number,
@@ -173,6 +180,17 @@ module.exports = grammar({
     comment: _ => token(seq('//', /[^\n]*/)),
   },
 });
+
+/**
+ * The name of a layer, property or override, where `page` is still a name,
+ * as in files from before pages.
+ *
+ * @param {GrammarSymbols<string>} $
+ * @returns {RuleOrLiteral}
+ */
+function name($) {
+  return choice($.identifier, alias('page', $.identifier));
+}
 
 /**
  * Items separated by commas, newlines or nothing, as the app's parser allows.

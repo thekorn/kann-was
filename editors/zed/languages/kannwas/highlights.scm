@@ -10,6 +10,7 @@
   "tokens"
   "mode"
   "artboard"
+  "page"
   "thread"
   "comment"
 ] @keyword
@@ -40,6 +41,8 @@
 (header version: (number) @number)
 (number) @number
 (string) @string
+; A page's title, after (string) so it wins.
+(page title: (string) @title)
 (escape_sequence) @string.escape
 (color) @number
 (enum_literal) @enum

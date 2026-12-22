@@ -287,6 +287,51 @@
     }
   },
   {
+    "type": "page",
+    "named": true,
+    "fields": {
+      "body": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "page_block",
+            "named": true
+          }
+        ]
+      },
+      "title": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "string",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "page_block",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "artboard",
+          "named": true
+        },
+        {
+          "type": "layer",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "property",
     "named": true,
     "fields": {
@@ -403,6 +448,10 @@
         },
         {
           "type": "mode",
+          "named": true
+        },
+        {
+          "type": "page",
           "named": true
         },
         {
@@ -667,6 +716,10 @@
   {
     "type": "number",
     "named": true
+  },
+  {
+    "type": "page",
+    "named": false
   },
   {
     "type": "string_content",

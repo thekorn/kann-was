@@ -1,5 +1,5 @@
-; Imports, token groups, the artboard and layers, nested as in the file,
-; such as `card = frame` > `actions = frame` > `confirm = frame : button`.
+; Imports, token groups, pages, the artboard and layers, nested as in the
+; file, such as `page "Sign in"` > `card = frame` > `confirm = frame : button`.
 
 (import
   "import" @context
@@ -15,6 +15,10 @@
 (mode
   name: (identifier) @name
   "mode" @context) @item
+
+(page
+  "page" @context
+  title: (string) @name) @item
 
 (artboard "artboard" @name) @item
 

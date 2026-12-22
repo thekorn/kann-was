@@ -1,0 +1,25 @@
+kannwas 2
+
+colors = tokens {ink: #1F1B16, paper: #FFFFFF}
+dark = mode {colors.paper: #1F1B16}
+// The mode is file-wide.
+artboard {mode: "dark"}
+// <- keyword
+
+page "Sign in" {
+// <- keyword
+//    ^ title
+  artboard {width: 640, height: 400, background: colors.paper}
+  // <- keyword
+  export button = frame {fill: colors.ink}
+  // <- keyword
+  //      ^ variable
+  //               ^ type
+}
+
+page "Dialog" {
+//      ^ title
+  page = frame : button {}
+  // <- variable
+  //             ^ type
+}
