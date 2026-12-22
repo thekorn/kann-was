@@ -162,6 +162,8 @@ pub fn main(init: std.process.Init) !void {
         state.fitted = false;
         if (sc.zoom) |z| state.cv.zoomAt(center, z / state.cv.zoom);
         t.settle(1);
+        // Past the moving zoom's rest, so it starts painted exactly.
+        t.advance(0.3);
 
         const n = opts.frames;
         const frame_ms = try arena.alloc(f64, n);
@@ -196,6 +198,8 @@ pub fn main(init: std.process.Init) !void {
         };
         try results.append(arena, r);
         if (opts.snap) |dir| {
+            // As it rests: painted exactly.
+            t.advance(0.3);
             std.Io.Dir.cwd().createDirPath(io, dir) catch {};
             try t.screenshot(try arena.print("{s}/{s}.png", .{ dir, sc.name }));
         }

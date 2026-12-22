@@ -54,7 +54,31 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     // Vectors and pictures up to the window's size, several at once.
     ui.imageLimits(c, .{ .picture_side = 4096, .atlas_side = 8192, .decoded_bytes = 64 << 20 });
     cache.trim();
-    var p: Painter = .{ .c = c, .doc = doc, .view = view, .cache = cache, .px = 1 / c.scale, .visible = .{ .w = c.size.w, .h = c.size.h } };
+    // While the zoom moves, the design is painted at the zoom step at or
+    // above it and scaled down to it: glyphs, pictures and vectors are
+    // then made once a step, not once a frame. Exact once it rests.
+    var at = view.*;
+    var by: f32 = 1;
+    if (cache.zooming(c, view.zoom)) {
+        // The step painted last while it is near enough, so a step is
+        // drawn afresh only every few frames: scaled up a little blurred,
+        // or down.
+        const close = if (cache.step) |st| view.zoom / st >= 0.6 and view.zoom / st <= 1.25 else false;
+        if (!close) cache.step = zoomStep(view.zoom);
+        at.zoom = cache.step.?;
+        by = view.zoom / at.zoom;
+        at.pan = view.pan.scale(1 / by);
+    }
+    const screen: ui.Rect = .{ .w = c.size.w / by, .h = c.size.h / by };
+    // As large as the screen is at that step, so what it holds fills the
+    // window once scaled.
+    const scaled = ui.div(c).absolute().w(screen.w).h(screen.h);
+    if (by != 1) {
+        // About the canvas's top left, where it was last frame.
+        const o = if (c.rects.get(root.id())) |r| r else ui.Rect{};
+        c.node(scaled.index).style.transform = .{ .a = by, .d = by, .e = o.x * (1 - by), .f = o.y * (1 - by) };
+    }
+    var p: Painter = .{ .c = c, .doc = doc, .view = &at, .cache = cache, .px = 1 / c.scale, .screen = screen, .visible = screen, .rough = by != 1 };
 
     p.artboard(doc, th);
     // Out of memory: nothing is clipped this frame.
@@ -74,8 +98,22 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
         }
     }
     p.clipTo(null);
-    p.overlay(doc, fb, th);
+    scaled.end();
+    // The selection and guides are drawn at the zoom itself.
+    var o: Painter = .{ .c = c, .doc = doc, .view = view, .cache = cache, .px = 1 / c.scale, .screen = .{ .w = c.size.w, .h = c.size.h }, .visible = .{ .w = c.size.w, .h = c.size.h } };
+    o.overlay(doc, fb, th);
 }
+
+/// Zoom steps a quarter of an octave apart, which a moving zoom is painted at.
+const steps_per_octave = 4;
+
+/// The zoom step at or above `zoom`.
+fn zoomStep(zoom: f32) f32 {
+    return std.math.exp2(@ceil(std.math.log2(zoom) * steps_per_octave - 1e-3) / steps_per_octave);
+}
+
+/// How long the zoom rests before it is painted exactly, in seconds.
+const zoom_rest = 0.15;
 
 const transparent: ui.Color = .{ .a = 0 };
 
@@ -169,6 +207,11 @@ pub const Cache = struct {
     /// Pictures, by the address of their data URL, which the document
     /// keeps once (`Document.images`) for as long as it is open.
     pictures: std.AutoHashMapUnmanaged(usize, Picture) = .empty,
+    /// The zoom painted last, and when it last changed (`zooming`).
+    zoom: ?f32 = null,
+    zoomed_at: f64 = -std.math.inf(f64),
+    /// The zoom step a moving zoom is painted at; null once it rests.
+    step: ?f32 = null,
 
     const Picture = struct {
         /// The length of the URL and the hash of its end, which tell it from
@@ -188,6 +231,22 @@ pub const Cache = struct {
 
     pub fn deinit(cache: *Cache) void {
         cache.arena.deinit();
+    }
+
+    /// Whether the zoom has moved in the last `zoom_rest` seconds; asks for
+    /// a frame once it has rested that long, to paint it exactly.
+    fn zooming(cache: *Cache, c: *ui.Context, zoom: f32) bool {
+        if (cache.zoom) |was| if (was != zoom) {
+            cache.zoomed_at = c.time;
+        };
+        cache.zoom = zoom;
+        const since: f32 = @floatCast(c.time - cache.zoomed_at);
+        if (since >= zoom_rest) {
+            cache.step = null;
+            return false;
+        }
+        c.frameIn(zoom_rest - since);
+        return true;
     }
 
     /// Lets everything go once it holds more than `budget`; only between
@@ -272,8 +331,14 @@ const Painter = struct {
     clip_box: ?ui.Div = null,
     /// The box's top left on screen: what goes in it is placed from there.
     origin: ui.Point = .{},
+    /// The screen, in points from the canvas's top left, as painted at
+    /// `view`'s zoom: larger than the window while a zoom is scaled down.
+    screen: ui.Rect,
     /// What can show on screen, in points from the canvas's top left.
     visible: ui.Rect = .{},
+    /// Painted for a moving zoom: text is placed by its widths at its own
+    /// size, not measured again at this one.
+    rough: bool = false,
 
     /// Puts the shapes that follow in a box cut to `clip`, or in none.
     fn clipTo(p: *Painter, clip: ?document.Document.Clip) void {
@@ -283,7 +348,7 @@ const Painter = struct {
         p.clip = clip;
         p.cv = null;
         p.origin = .{};
-        p.visible = .{ .w = p.c.size.w, .h = p.c.size.h };
+        p.visible = p.screen;
         const cl = clip orelse return;
         const r = p.snapRect(upright(p.view.rectToScreen(.{ .x = cl.x, .y = cl.y, .w = cl.w, .h = cl.h })));
         p.clip_box = ui.div(p.c).absolute().offset(r.x, r.y).w(r.w).h(r.h).clip().rounded(cl.radius * p.view.zoom);
@@ -353,7 +418,7 @@ const Painter = struct {
         var m = s.stroke_width * z + 2;
         if (s.shadow != null) m += (2 * s.shadow_blur + @max(@abs(s.shadow_x), @abs(s.shadow_y))) * z;
         const r = upright(p.view.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h }));
-        const out = intersect(.{ .x = r.x - m, .y = r.y - m, .w = r.w + 2 * m, .h = r.h + 2 * m }, .{ .w = p.c.size.w, .h = p.c.size.h });
+        const out = intersect(.{ .x = r.x - m, .y = r.y - m, .w = r.w + 2 * m, .h = r.h + 2 * m }, p.screen);
         return out.w <= 0 or out.h <= 0;
     }
 
@@ -712,7 +777,7 @@ const Painter = struct {
             const xs = p.c.alloc().alloc(f32, line.segments.len + 1) catch return;
             xs[0] = 0;
             for (line.segments, 0..) |seg, k| {
-                const sw = if (seg.mark) seg.w * z else TextMeasure.width(&m, seg.text, seg.strong);
+                const sw = if (seg.mark or p.rough) seg.w * z else TextMeasure.width(&m, seg.text, seg.strong);
                 xs[k + 1] = xs[k] + sw;
             }
             const w = xs[line.segments.len];
@@ -1260,4 +1325,38 @@ test "a frame's backdrop blur blurs what lies under it, and only there, fading a
     try testing.expect(near(pixel(shot, sc, 172, 22), 0xFFFFFF));
     const low = pixel(shot, sc, 172, 116);
     try testing.expect(low[0] > 40 and low[0] < 220);
+}
+
+test "a moving zoom draws the whole window, scaled from its step, and exactly once it rests" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 400;
+    doc.height = 300;
+    doc.background = .hex(0xFFFFFF);
+    // Near the window's far corner once zoomed: outside what the window
+    // holds at the zoom's step, unless that is scaled to the window.
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 330, .y = 240, .w = 20, .h = 20, .fill = .hex(0xFF0000) });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 400, .height = 300 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    // Zoomed by 10%: painted at the step above, 2^(1/4), scaled down.
+    s.cam.zoom = 1.1;
+    t.frame();
+    try testing.expect(t.ctx.frame_in != null);
+    const moving = try t.render(gpa);
+    defer moving.deinit(gpa);
+    try testing.expect(near(pixel(moving, t.scale, 340 * 1.1, 250 * 1.1), 0xFF0000));
+    try testing.expect(near(pixel(moving, t.scale, 320 * 1.1, 250 * 1.1), 0xFFFFFF));
+
+    t.advance(0.3);
+    const rested = try t.render(gpa);
+    defer rested.deinit(gpa);
+    try testing.expect(near(pixel(rested, t.scale, 340 * 1.1, 250 * 1.1), 0xFF0000));
+    try testing.expect(near(pixel(rested, t.scale, 320 * 1.1, 250 * 1.1), 0xFFFFFF));
 }
