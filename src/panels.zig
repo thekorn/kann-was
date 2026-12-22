@@ -106,7 +106,7 @@ pub const Panels = struct {
             if (doc.indexOf(p.reveal) == null) p.reveal = 0 else p.expandAncestors(doc, p.reveal);
         }
 
-        header(c, "Layers", c.print("{d}", .{doc.shapes.items.len}));
+        p.layersHeader(c, doc);
         const inset = ui.div(c).wFull().px(theme.inset).pb(8);
         const filter = ui.div(c).row().wFull().h(30).px(8).gap(6).itemsCenter().rounded(8).bg(theme.input_bg);
         ui.icon(c, "magnifyingglass", .{ .size = 13, .color = theme.muted });
@@ -166,6 +166,34 @@ pub const Panels = struct {
 
         ui.divider(c);
         arrangeBar(c, doc);
+    }
+
+    /// "Layers" with the layer count and, when frames hold layers, Collapse
+    /// all while any of them is open, else Expand all. A search lists the
+    /// layers flat, so it hides the control.
+    fn layersHeader(p: *Panels, c: *ui.Context, doc: *Document) void {
+        ui.row(c, .{ .width = .fill, .height = .{ .px = 36 }, .padding = .xy(theme.inset + 6, 0), .gap = 10, .align_items = .center });
+        defer ui.end(c);
+        ui.text(c, "Layers", .{ .size = theme.font_size, .weight = .semibold, .color = theme.text });
+        ui.spacer(c);
+        const frames = if (p.search.text().len > 0) &.{} else frameIds(c.alloc(), doc) catch &.{};
+        if (frames.len > 0) {
+            const open = for (frames) |id| {
+                if (!p.collapsed.contains(id)) break true;
+            } else false;
+            const b = c.open(.{ .padding = .xy(6, 3), .radius = 5 }, null);
+            const hit = c.interact(b, .{});
+            if (hit.hovered) c.node(b).style.background = theme.hover_bg;
+            ui.text(c, if (open) "Collapse all" else "Expand all", .{ .size = theme.title_size, .color = if (hit.hovered) theme.text else theme.muted });
+            ui.end(c);
+            if (hit.clicked) {
+                if (open) {
+                    for (frames) |id| p.collapsed.put(doc.gpa, id, {}) catch |e| report(e);
+                } else p.collapsed.clearRetainingCapacity();
+                c.animationFrame();
+            }
+        }
+        ui.text(c, c.print("{d}", .{doc.shapes.items.len}), .{ .size = theme.title_size, .color = theme.muted });
     }
 
     /// Opens every collapsed layer `id` sits in, and only those.
@@ -659,6 +687,23 @@ fn treeRows(a: std.mem.Allocator, doc: *const Document, collapsed: *const std.Au
         }
     }
     return rows.items;
+}
+
+/// Every layer that holds another one, each once.
+fn frameIds(a: std.mem.Allocator, doc: *const Document) std.mem.Allocator.Error![]const Id {
+    var ids: std.AutoHashMapUnmanaged(Id, bool) = .empty;
+    try ids.ensureTotalCapacity(a, @intCast(doc.shapes.items.len));
+    for (doc.shapes.items) |s| ids.putAssumeCapacity(s.id, false);
+    var out: std.ArrayList(Id) = .empty;
+    for (doc.shapes.items) |s| {
+        const pid = s.parent orelse continue;
+        if (pid == s.id) continue;
+        const holds = ids.getPtr(pid) orelse continue;
+        if (holds.*) continue;
+        holds.* = true;
+        try out.append(a, pid);
+    }
+    return out.items;
 }
 
 /// The layers whose names contain `query`, ignoring case, top first.
@@ -1600,4 +1645,50 @@ test "a layer clicked in the list keeps the list where it is" {
     t.settle(0.3);
     try testing.expect(h.doc.primarySelected() != null);
     try testing.expectEqual(before, listOffset(&t));
+}
+
+test "Collapse all closes every frame and Expand all opens them again" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try openNested(&t, &h);
+    defer Host.deinit(&t, &h);
+    try testing.expect(inList(&t, "Aside 29"));
+    // One frame already collapsed by hand counts as closed, not open.
+    try toggleRow(&t, "Screen 28");
+
+    try t.clickText("Collapse all");
+    t.settle(0.2);
+    // Only the 30 screens are left, the top one first, all closed.
+    try testing.expect(rowInView(&t, "Screen 29") and rowInView(&t, "Screen 20"));
+    try testing.expectApproxEqAbs(theme.row_height + row_gap, t.findText("Screen 28").?.y - t.findText("Screen 29").?.y, 0.5);
+    try testing.expect(!inList(&t, "Aside 29") and !inList(&t, "Body 29"));
+    try testing.expect(t.hasText("Expand all") and !t.hasText("Collapse all"));
+    // Every frame is collapsed, at every depth: opening a screen shows
+    // its children closed.
+    try toggleRow(&t, "Screen 29");
+    try testing.expect(inList(&t, "Body 29") and !inList(&t, "Group 29") and !inList(&t, "Aside item 29"));
+    try testing.expect(t.hasText("Collapse all")); // a frame is open again
+    try toggleRow(&t, "Screen 29");
+
+    try t.clickText("Expand all");
+    t.settle(0.2);
+    try testing.expect(inList(&t, "Aside 29") and inList(&t, "Aside item 29") and inList(&t, "Body 29"));
+    try testing.expectEqual(@as(usize, 0), h.panels.collapsed.count());
+    // The design itself is untouched.
+    try testing.expect(!h.doc.canUndo());
+
+    // A flat design and a search have nothing to fold.
+    try t.clickText("Search layers");
+    t.typeText("Screen");
+    t.settle(0.2);
+    try testing.expect(!t.hasText("Collapse all") and !t.hasText("Expand all"));
+}
+
+test "a flat design shows no Collapse all" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.init(&t, &h);
+    defer Host.deinit(&t, &h);
+    try testing.expect(t.hasText("Layers"));
+    try testing.expect(!t.hasText("Collapse all") and !t.hasText("Expand all"));
 }
