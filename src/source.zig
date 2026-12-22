@@ -1462,18 +1462,22 @@ fn addShapes(r: *Resolver, doc: *Document, e: *Entry, parent: ?Id, px: f32, py: 
     s.parent = parent;
     try checkShape(r, e, s);
     e.id = try doc.insert(s);
-    if (e.head.threads.len > 0) {
-        const list = try r.a.alloc(document.Thread, e.head.threads.len);
-        for (e.head.threads, list) |t, *slot| slot.* = t.thread;
-        doc.setThreads(e.id, list) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.UnknownShape => unreachable, // inserted above
-        };
-    }
+    try loadThreads(r, doc, e.head, e.id);
     e.base = try cloneShape(r.a, s);
     e.base.id = e.id;
     try r.src.entries.put(r.a, e.id, e);
     for (e.children) |c| try addShapes(r, doc, c, e.id, s.x, s.y);
+}
+
+/// Gives layer `id`, or the artboard, the threads written in `n`.
+fn loadThreads(r: *Resolver, doc: *Document, n: *const Node, id: Id) Allocator.Error!void {
+    if (n.threads.len == 0) return;
+    const list = try r.a.alloc(document.Thread, n.threads.len);
+    for (n.threads, list) |t, *slot| slot.* = t.thread;
+    doc.setThreads(id, list) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownShape => unreachable, // the artboard, or inserted
+    };
 }
 
 /// `s`, its strings copied to `a`; its image is the source's own already.
@@ -1605,6 +1609,7 @@ pub fn readFiles(gpa: Allocator, text: []const u8, first_line: usize, files: ?Fi
         if (n.prop(.height)) |pr| doc.height = evalValue(pr.value).number;
         if (n.prop(.background)) |pr| doc.background = evalValue(pr.value).color;
         if (doc.width <= 0 or doc.height <= 0) return r.fail(error.Malformed, n.line, "artboard");
+        try loadThreads(&r, &doc, n, Document.artboard);
     }
     for (src.root.items.items) |it| if (it == .layer) try addShapes(&r, &doc, it.layer.entry.?, null, 0, 0);
     doc.clearHistory();
@@ -2036,7 +2041,8 @@ const Merge = struct {
     fn syncArtboard(m: *Merge) Allocator.Error!void {
         const defaults: Document = .{ .gpa = undefined };
         const n = m.src.artboard() orelse blk: {
-            if (m.doc.width == defaults.width and m.doc.height == defaults.height and std.meta.eql(m.doc.background, defaults.background)) return;
+            if (m.doc.width == defaults.width and m.doc.height == defaults.height and std.meta.eql(m.doc.background, defaults.background) and
+                m.doc.threadsOf(Document.artboard).len == 0) return;
             const a = m.src.arena();
             const n = try a.create(Node);
             n.* = .{ .name = "artboard", .file = &m.src.root };
@@ -2055,6 +2061,7 @@ const Merge = struct {
                 try n.props.append(m.src.arena(), .{ .key = f[0], .value = f[1] });
             }
         }
+        n.threads = try m.threadsFor(n.threads, Document.artboard, m.src.arena());
     }
 };
 
@@ -3283,6 +3290,7 @@ test "comment threads belong to their layer and survive edits, saves and reopeni
     try testing.expectEqual(@as(usize, 0), l.doc.threadsOf(l.id("ok", 0)).len);
     try testing.expectEqual(@as(usize, 0), l.doc.threadsOf(l.id("label", 0)).len);
     try testing.expectEqualStrings("contents", l.doc.threadsOf(part)[0].property);
+    try testing.expectEqualStrings("Too small?", l.doc.threadsOf(Document.artboard)[0].comments[0].text);
 
     // Rename the component as F2 does, reopen its fill thread, and reply
     // on the instance's label.
@@ -3354,6 +3362,8 @@ test "threads on parts, new layers and deleted layers" {
     try l.doc.setName(fresh, "Thread");
     (try l.doc.edit(fresh)).parent = frame;
     try l.doc.setThreads(fresh, &.{note});
+    // A design without an artboard line gets one for its threads.
+    try l.doc.setThreads(Document.artboard, &.{note});
 
     var again: Loaded = undefined;
     const bytes = try saveAndReopen(&l, &again);
@@ -3370,6 +3380,8 @@ test "threads on parts, new layers and deleted layers" {
         \\}
     );
     try expectContains(bytes, "  thread-2 = frame {\n    name: \"Thread\",");
+    try expectContains(bytes, "kannwas 2\n\nartboard {\n  thread {\n    comment {by: \"mia\", at: \"2026-12-21T10:03:00Z\", text: \"Hi\"}\n  }\n}\n");
+    try testing.expectEqualStrings("Hi", again.doc.threadsOf(Document.artboard)[0].comments[0].text);
     try testing.expect(std.mem.find(u8, bytes, "Remove?") == null);
     try testing.expectEqualStrings("Hi", again.doc.threadsOf(again.id("label", 1))[0].comments[0].text);
     try testing.expectEqualStrings("Hi", again.doc.threadsOf(again.id("Thread", 0))[0].comments[0].text);

@@ -251,7 +251,7 @@ export button = frame {
 
 Older versions of the editor refuse files with threads and name the line, so they never drop them silently.
 
-In the desktop editor, select one layer and scroll the inspector to **Comments**. Pick what a new comment is about, the layer or one of the properties the inspector shows, type it and press Enter to start a thread. Each open thread has Reply, ✓ to resolve it and the bin to delete it. Resolved threads fold to their first comment: the chevron opens them, and ↻ reopens one. Comments are signed with git's `user.name` for the design's folder, or your login name without one, and timed in UTC. Adding, answering, resolving and deleting are each one undo step and unsaved until you save. The layer list shows how many open threads a layer has. The web editor keeps threads but doesn't show them.
+In the desktop editor, select one layer and scroll the inspector to **Comments**, or select nothing for the threads on the artboard. Pick what a new comment is about, the layer or one of the properties the inspector shows, or the artboard or its size and background, type it and press Enter to start a thread. Shift+Enter starts a new line in a comment or reply. Each open thread has Reply, ✓ to resolve it and the bin to delete it. Resolved threads fold to their first comment: the chevron opens them, and ↻ reopens one. Comments are signed with git's `user.name` for the design's folder, or your login name without one, and timed in UTC. Adding, answering, resolving and deleting are each one undo step and unsaved until you save. The layer list shows how many open threads a layer has. The web editor keeps threads but doesn't show them.
 
 ## Importing Figma files
 

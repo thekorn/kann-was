@@ -413,12 +413,16 @@ pub const Document = struct {
     /// Every image any shape has had (`Shape.image`), each kept once until
     /// the document goes, so shapes, copies and undo steps share them.
     images: std.StringHashMapUnmanaged(void) = .empty,
-    /// The comment threads on each layer that has any, in the order the
-    /// design writes them. Owned; undo and redo restore them with the shapes.
-    /// A shape's copies start without threads.
+    /// The comment threads on each layer that has any, and on the artboard
+    /// under `artboard`, in the order the design writes them. Owned; undo and
+    /// redo restore them with the shapes. A shape's copies start without
+    /// threads.
     threads: ThreadMap = .empty,
 
     pub const max_history = 100;
+    /// The id `threadsOf` and `setThreads` take for the threads on the artboard;
+    /// no shape has it.
+    pub const artboard: Id = 0;
     pub const Error = Allocator.Error || error{UnknownShape};
 
     pub fn init(gpa: Allocator) Document {
@@ -884,9 +888,10 @@ pub const Document = struct {
         return d.threads.get(id) orelse &.{};
     }
 
-    /// Replaces layer `id`'s threads with copies of `list`, as one undo step.
+    /// Replaces the threads of layer `id`, or of the artboard, with copies of
+    /// `list`, as one undo step.
     pub fn setThreads(d: *Document, id: Id, list: []const Thread) Error!void {
-        if (d.indexOf(id) == null) return error.UnknownShape;
+        if (id != artboard and d.indexOf(id) == null) return error.UnknownShape;
         const copy = try Thread.cloneList(d.gpa, list);
         errdefer Thread.freeList(d.gpa, copy);
         try d.threads.ensureUnusedCapacity(d.gpa, 1);
@@ -1621,6 +1626,11 @@ test "threads are undoable, go with their layer, and copies start without them" 
     try d.setThreads(a, &.{});
     try testing.expectEqual(@as(usize, 0), d.threadsOf(a).len);
     try testing.expectError(error.UnknownShape, d.setThreads(99, &.{thread}));
+    // The artboard has an id of its own for its threads.
+    try d.setThreads(Document.artboard, &.{thread});
+    try testing.expectEqualStrings("fill", d.threadsOf(Document.artboard)[0].property);
+    _ = try d.undo();
+    try testing.expectEqual(@as(usize, 0), d.threadsOf(Document.artboard).len);
 }
 
 test "comment times are UTC to the second" {

@@ -417,6 +417,7 @@ pub const Panels = struct {
                 section(c, "Mode");
                 modeRow(p, c, modes, src.activeMode());
             }
+            p.comments(c, doc, Document.artboard, null, &focused);
             ui.end(c);
             p.focus = focused;
             p.endUnlessActive(c, doc);
@@ -615,10 +616,11 @@ pub const Panels = struct {
 
     // ---- comments --------------------------------------------------------
 
-    /// The layer's comment threads, then a field to start one about the
-    /// layer or one of its properties. Open threads show their comments and
-    /// a reply field; resolved ones fold to one line until opened.
-    fn comments(p: *Panels, c: *ui.Context, doc: *Document, id: Id, kind: document.Kind, focused: *?Field) void {
+    /// The comment threads of layer `id`, or of the artboard for a null
+    /// `kind`, then a field to start one about it or one of its properties.
+    /// Open threads show their comments and a reply field; resolved ones
+    /// fold to one line until opened.
+    fn comments(p: *Panels, c: *ui.Context, doc: *Document, id: Id, kind: ?document.Kind, focused: *?Field) void {
         const threads = doc.threadsOf(id);
         var open: usize = 0;
         for (threads) |t| {
@@ -633,7 +635,7 @@ pub const Panels = struct {
         for (threads, 0..) |t, i| {
             // A change replaces the threads this loop walks; the next frame
             // shows the new ones.
-            if (p.thread(c, doc, id, t, i, focused)) {
+            if (p.thread(c, doc, id, kind == null, t, i, focused)) {
                 c.animationFrame();
                 break;
             }
@@ -648,12 +650,12 @@ pub const Panels = struct {
             const seg = c.open(.{ .grow = 1, .height = .{ .px = theme.row_height - 6 }, .padding = .xy(7, 0), .radius = theme.radius - 2, .align_items = .center, .justify = .center, .background = if (on) theme.text else null }, null);
             const hit = c.interact(seg, .{});
             if (hit.hovered and !on) c.node(seg).style.background = theme.hover_bg.alpha(0.5);
-            ui.text(c, if (key) |x| x.text() else "Layer", .{ .size = theme.title_size, .color = if (on) .white else theme.muted, .weight = if (on) .medium else .regular });
+            ui.text(c, if (key) |x| x.text() else if (kind == null) "Artboard" else "Layer", .{ .size = theme.title_size, .color = if (on) .white else theme.muted, .weight = if (on) .medium else .regular });
             ui.end(c);
             if (hit.clicked) p.target = key;
         }
         ui.end(c);
-        const about = if (p.target) |key| c.print("Comment on {s}", .{key.text()}) else "Comment on this layer";
+        const about = if (p.target) |key| c.print("Comment on {s}", .{key.text()}) else if (kind == null) "Comment on the artboard" else "Comment on this layer";
         if (p.commentField(c, .comment, about, focused)) |text| {
             const property = if (p.target) |key| key.text() else "";
             var list: std.ArrayList(document.Thread) = .empty;
@@ -665,7 +667,7 @@ pub const Panels = struct {
     }
 
     /// One thread as a card; returns true when the user changed it.
-    fn thread(p: *Panels, c: *ui.Context, doc: *Document, id: Id, t: document.Thread, i: usize, focused: *?Field) bool {
+    fn thread(p: *Panels, c: *ui.Context, doc: *Document, id: Id, on_artboard: bool, t: document.Thread, i: usize, focused: *?Field) bool {
         const key: ThreadKey = .{ .id = id, .index = i };
         const shows = !t.resolved() or p.expanded.contains(key);
         ui.keyInt(c, i);
@@ -680,7 +682,7 @@ pub const Panels = struct {
             }
         }
         ui.row(c, .{ .padding = .xy(7, 3), .radius = 5, .background = theme.accent.alpha(0.1) });
-        ui.text(c, if (t.property.len > 0) t.property else "Layer", .{ .size = theme.font_size - 1, .mono = t.property.len > 0, .color = theme.accent });
+        ui.text(c, if (t.property.len > 0) t.property else if (on_artboard) "Artboard" else "Layer", .{ .size = theme.font_size - 1, .mono = t.property.len > 0, .color = theme.accent });
         ui.end(c);
         if (t.resolved()) ui.text(c, "Resolved", .{ .size = theme.title_size, .color = theme.muted });
         ui.spacer(c);
@@ -709,8 +711,10 @@ pub const Panels = struct {
 
         if (!shows) {
             const first = t.comments[0];
+            // Its first line: the summary is one line.
+            const line = first.text[0 .. std.mem.findScalar(u8, first.text, '\n') orelse first.text.len];
             const more = t.comments.len - 1;
-            ui.text(c, if (more > 0) c.print("{s}: {s} · {d} more", .{ first.by, first.text, more }) else c.print("{s}: {s}", .{ first.by, first.text }), .{ .size = theme.font_size, .color = theme.muted, .truncate = .ellipsis });
+            ui.text(c, if (more > 0) c.print("{s}: {s} · {d} more", .{ first.by, line, more }) else c.print("{s}: {s}", .{ first.by, line }), .{ .size = theme.font_size, .color = theme.muted, .truncate = .ellipsis });
             return false;
         }
         for (t.comments) |m| {
@@ -761,18 +765,18 @@ pub const Panels = struct {
         return false;
     }
 
-    /// A one-line field for a comment; returns its trimmed text when the
-    /// user pressed Enter on some, and empties it.
+    /// A field for a comment, Shift+Enter starting a new line; returns its
+    /// trimmed text when the user pressed Enter on some, and empties it.
     fn commentField(p: *Panels, c: *ui.Context, field: Field, placeholder: []const u8, focused: *?Field) ?[]const u8 {
         const buf = p.bufs.getPtr(field);
         const frame = c.open(.{ .direction = .row, .width = .fill, .min_height = theme.row_height, .padding = .xy(8, 6), .align_items = .center, .radius = theme.radius, .background = theme.input_bg, .border = theme.input_bg }, null);
-        const r = ui.textField(c, buf, .{ .width = .fill, .size = theme.font_size, .bare = true, .placeholder = placeholder, .label = placeholder });
+        const r = ui.textField(c, buf, .{ .width = .fill, .size = theme.font_size, .bare = true, .placeholder = placeholder, .label = placeholder, .multiline = true, .max_lines = 6 });
         ui.end(c);
         if (!r.focused) return null;
         focused.* = field;
         c.node(frame).style.border = theme.accent;
         if (!r.submitted) return null;
-        const text = std.mem.trim(u8, buf.text(), " \t");
+        const text = std.mem.trim(u8, buf.text(), " \t\r\n");
         if (text.len == 0) return null;
         const out = c.alloc().dupe(u8, text) catch |e| {
             report(e);
@@ -1146,9 +1150,9 @@ fn kindLabel(kind: document.Kind) []const u8 {
 // ---- values --------------------------------------------------------------
 
 /// The properties a new comment can be about: those the inspector shows
-/// for a layer of `kind`.
-fn commentKeys(kind: document.Kind) []const source.Key {
-    return switch (kind) {
+/// for a layer of `kind`, or those of the artboard for null.
+fn commentKeys(kind: ?document.Kind) []const source.Key {
+    return switch (kind orelse return &.{ .width, .height, .background }) {
         .rect => &.{ .fill, .width, .height, .left, .top, .opacity, .corner_radius },
         .text => &.{ .contents, .fill, .font_size, .width, .height, .left, .top, .opacity },
         .ellipse, .vector => &.{ .fill, .width, .height, .left, .top, .opacity },
@@ -1533,6 +1537,43 @@ test "comments are added, answered, resolved, reopened and deleted in the inspec
     // The layer list counts open threads.
     t.settle(0.2);
     try testing.expect(t.hasText("2"));
+}
+
+test "with nothing selected, the inspector holds the threads on the artboard; Shift+Enter starts a line" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.open(&t, &h, threaded);
+    defer Host.deinit(&t, &h);
+    h.panels.author = "thekorn";
+    h.panels.now = 1_797_844_445;
+    t.settle(0.2);
+    toComments(&t);
+    try testing.expect(t.hasText("Artboard"));
+    try testing.expect(t.hasText("Comment on the artboard"));
+    try t.clickText("Comment on the artboard");
+    t.typeText("Wider for");
+    t.setMods(.{ .shift = true });
+    t.key(.enter);
+    t.setMods(.{});
+    t.typeText("tablets?");
+    // Shift+Enter started a line and sent nothing.
+    try testing.expectEqual(@as(usize, 0), h.doc.threadsOf(Document.artboard).len);
+    t.key(.enter);
+    t.settle(0.2);
+    const threads = h.doc.threadsOf(Document.artboard);
+    try testing.expectEqual(@as(usize, 1), threads.len);
+    try testing.expectEqualStrings("", threads[0].property);
+    try testing.expectEqualStrings("Wider for\ntablets?", threads[0].comments[0].text);
+
+    // A comment about the background of the artboard.
+    toComments(&t);
+    try t.clickText("background");
+    t.settle(0.1);
+    try t.clickText("Comment on background");
+    t.typeText("Warmer?");
+    t.key(.enter);
+    t.settle(0.2);
+    try testing.expectEqualStrings("background", h.doc.threadsOf(Document.artboard)[1].property);
 }
 
 fn fillOf(h: *Host, name: []const u8) ?document.Color {
