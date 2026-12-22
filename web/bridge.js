@@ -277,6 +277,23 @@ class Editor {
    * removed) and closes the field. */
   clearEditText() { this.#run('kw_clear_edit_text'); }
 
+  // ---- pages ---------------------------------------------------------------
+  // state().pages lists every page as {id, name} and state().page is the
+  // index of the one in view; everything else in state() is that page's.
+  // Each page keeps its own undo history and the canvas view it was left at.
+
+  /** Shows page `index`. Returns whether it had a view to return to; when
+   * not, the UI should zoom to fit, as after load. */
+  showPage(index) { return this.#run('kw_show_page', index) === 1; }
+  /** Adds a "Page N" after the others and shows it; zoom to fit after. */
+  addPage() { this.#run('kw_add_page'); }
+  /** Throws on an empty name, a line break, or a name another page has. */
+  renamePage(index, name) { this.#withBytes(name, (p, n) => this.#run('kw_rename_page', index, p, n)); }
+  /** Throws on the last page. Returns, like showPage, whether the page now
+   * in view had a view to return to. */
+  removePage(index) { return this.#run('kw_remove_page', index) === 1; }
+  movePage(from, to) { this.#run('kw_move_page', from, to); }
+
   // ---- files ---------------------------------------------------------------
 
   /** An empty design. Call zoomToFit afterwards, as after load. */

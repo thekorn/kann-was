@@ -74,6 +74,10 @@ pub const Editor = struct {
     /// The undo step `update` or `setDocument` opened, closed when the
     /// update or group ends.
     owns_edit: bool = false,
+    /// Where the canvas last looked at each page not in view, by page id.
+    views: std.AutoHashMapUnmanaged(u32, View) = .empty,
+
+    pub const View = struct { pan: Vec2, zoom: f32 };
 
     pub fn init(gpa: Allocator) Allocator.Error!Editor {
         var doc = try Document.example(gpa);
@@ -85,6 +89,7 @@ pub const Editor = struct {
         e.doc.deinit();
         e.source.destroy();
         e.edit_text.deinit(e.gpa);
+        e.views.deinit(e.gpa);
     }
 
     pub fn dirty(e: *const Editor) bool {
@@ -380,6 +385,65 @@ pub const Editor = struct {
         return .handled;
     }
 
+    // ---- pages ---------------------------------------------------------------
+
+    /// Switches to page `i`, keeping where the canvas looked at the page it
+    /// leaves. Returns whether page `i` had a view to return to; without one
+    /// the canvas keeps its view, and the UI fits the artboard.
+    pub fn showPage(e: *Editor, i: usize) !bool {
+        if (i >= e.doc.pageCount()) return error.UnknownPage;
+        if (i == e.doc.page) return true;
+        e.cancel();
+        e.settle();
+        try e.views.put(e.gpa, e.doc.pageId(e.doc.page), .{ .pan = e.cv.pan, .zoom = e.cv.zoom });
+        e.doc.showPage(i);
+        return e.enterPage();
+    }
+
+    /// A fresh canvas on the page in view, at its last view if it has one:
+    /// the pointer state and hover of the last page do not carry over.
+    fn enterPage(e: *Editor) bool {
+        e.cv = .{ .space = e.cv.space, .tool = e.cv.tool, .pan = e.cv.pan, .zoom = e.cv.zoom };
+        const v = e.views.get(e.doc.pageId(e.doc.page)) orelse return false;
+        e.cv.pan = v.pan;
+        e.cv.zoom = v.zoom;
+        return true;
+    }
+
+    /// Adds a page named "Page N" after the others and shows it.
+    pub fn addPage(e: *Editor) !void {
+        var buf: [32]u8 = undefined;
+        const i = try e.doc.addPage(e.doc.newPageName(&buf));
+        _ = try e.showPage(i);
+    }
+
+    pub fn renamePage(e: *Editor, i: usize, name: []const u8) !void {
+        if (i >= e.doc.pageCount()) return error.UnknownPage;
+        try e.doc.renamePage(i, name);
+    }
+
+    /// Removes page `i`. Removing the page in view shows the one the
+    /// document moves to; returns whether it had a view to return to.
+    pub fn removePage(e: *Editor, i: usize) !bool {
+        if (i >= e.doc.pageCount()) return error.UnknownPage;
+        if (e.doc.pageCount() == 1) return error.LastPage;
+        if (i != e.doc.page) {
+            _ = e.views.remove(e.doc.pageId(i));
+            try e.doc.removePage(i);
+            return true;
+        }
+        e.cancel();
+        e.settle();
+        try e.doc.removePage(i);
+        return e.enterPage();
+    }
+
+    pub fn movePage(e: *Editor, from: usize, to: usize) !void {
+        const n = e.doc.pageCount();
+        if (from >= n or to >= n) return error.UnknownPage;
+        e.doc.movePage(from, to);
+    }
+
     // ---- files ---------------------------------------------------------------
 
     fn replaceDocument(e: *Editor, doc: Document, source: *storage.Source) void {
@@ -393,6 +457,7 @@ pub const Editor = struct {
         e.source = source;
         const space = e.cv.space;
         e.cv = .{ .space = space };
+        e.views.clearRetainingCapacity();
         e.saved_revision = e.doc.revision;
     }
 
@@ -453,6 +518,14 @@ pub const Editor = struct {
         try j.write(revision);
         try j.objectField("doc");
         try j.write(.{ .width = d.width, .height = d.height, .background = rgba(d.background) });
+        // Every page, in order; `page` is the index of the one in view,
+        // which `doc` and `shapes` describe.
+        try j.objectField("pages");
+        try j.beginArray();
+        for (0..d.pageCount()) |i| try j.write(.{ .id = d.pageId(i), .name = d.pageName(i) });
+        try j.endArray();
+        try j.objectField("page");
+        try j.write(d.page);
         try j.objectField("shapes");
         try j.beginArray();
         const shown = d.shown(e.gpa) catch return error.WriteFailed;
@@ -616,6 +689,10 @@ const wasm = struct {
         r catch |err| return switch (err) {
             error.OutOfMemory => fail("Out of memory"),
             error.UnknownShape => fail("No shape with that id"),
+            error.UnknownPage => fail("No page with that number"),
+            error.LastPage => fail("A design keeps at least one page"),
+            error.InvalidPageName => fail("A page name can't be empty or have line breaks"),
+            error.PageNameTaken => fail("Another page has that name"),
             else => fail("Failed"),
         };
         return 0;
@@ -814,6 +891,29 @@ const wasm = struct {
         return @intFromBool(editor.keyUp(bytes(ptr, len)));
     }
 
+    /// 1 when the page had a view to return to, 0 when the UI should fit
+    /// the artboard, -1 on failure.
+    fn viewed(r: anyerror!bool) i32 {
+        const had_view = r catch |err| return status(err);
+        changed();
+        return @intFromBool(had_view);
+    }
+    pub fn showPage(i: u32) callconv(.c) i32 {
+        return viewed(editor.showPage(i));
+    }
+    pub fn addPage() callconv(.c) i32 {
+        return status(editor.addPage());
+    }
+    pub fn renamePage(i: u32, ptr: [*]const u8, len: usize) callconv(.c) i32 {
+        return status(editor.renamePage(i, bytes(ptr, len)));
+    }
+    pub fn removePage(i: u32) callconv(.c) i32 {
+        return viewed(editor.removePage(i));
+    }
+    pub fn movePage(from: u32, to: u32) callconv(.c) i32 {
+        return status(editor.movePage(from, to));
+    }
+
     pub fn newDocument() callconv(.c) i32 {
         return status(editor.newDocument());
     }
@@ -1008,6 +1108,120 @@ test "a version 2 design reopens with its references and saves them back" {
     try testing.expect(std.mem.startsWith(u8, saved.written(), "kannwas 2\n"));
     try e.load(saved.written(), "new.kw", &msg.writer);
     try testing.expectEqual(1, e.doc.shapes.items.len);
+}
+
+test "each page keeps its layers, view and undo history, and every page reopens" {
+    var e = try testEditor();
+    defer e.deinit();
+    const a = try e.doc.addShape(.rect, 10, 10, 50, 50);
+    try e.set(a, .x, .{ .num = 20 });
+    e.endUpdate();
+    e.cv.zoom = 2;
+    e.cv.pan = .{ .x = 7, .y = 8 };
+
+    try e.addPage();
+    try testing.expectEqual(1, e.doc.page);
+    try testing.expectEqualStrings("Page 2", e.doc.pageName(1));
+    try testing.expectEqual(0, e.doc.shapes.items.len);
+    try testing.expect(!e.doc.canUndo());
+    const b = try e.doc.addShape(.text, 1, 2, 300, 40);
+    try e.renamePage(1, "Detail");
+    try testing.expectError(error.PageNameTaken, e.renamePage(1, "Page 1"));
+    try testing.expectError(error.InvalidPageName, e.renamePage(1, "Two\nlines"));
+    try testing.expectError(error.UnknownPage, e.showPage(2));
+    e.cv.zoom = 3;
+    // A text field open on the page left commits there.
+    try e.startTextEdit(b);
+    try e.setEditText("Typed on Detail");
+
+    try testing.expect(try e.showPage(0));
+    try testing.expectEqual(null, e.editing);
+    try testing.expectEqual(.{ 2, 7, 8 }, .{ e.cv.zoom, e.cv.pan.x, e.cv.pan.y });
+    try testing.expectEqual(a, e.doc.shapes.items[0].id);
+    try e.undo();
+    try testing.expectEqual(10, e.doc.find(a).?.x);
+    try testing.expect(try e.showPage(1));
+    try testing.expectEqual(3, e.cv.zoom);
+    try testing.expectEqualStrings("Typed on Detail", e.doc.find(b).?.text);
+
+    // The state JSON lists the pages and the one in view.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try e.writeState(1, &out.writer);
+    const State = struct { pages: []const struct { id: u32, name: []const u8 }, page: usize };
+    const parsed = try std.json.parseFromSlice(State, testing.allocator, out.written(), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try testing.expectEqual(2, parsed.value.pages.len);
+    try testing.expectEqualStrings("Page 1", parsed.value.pages[0].name);
+    try testing.expectEqualStrings("Detail", parsed.value.pages[1].name);
+    try testing.expectEqual(1, parsed.value.page);
+    try testing.expect(parsed.value.pages[0].id != parsed.value.pages[1].id);
+
+    // Saved and reopened, every page comes back; the design opens on the
+    // first, and the others have no view yet, so the UI fits them.
+    out.clearRetainingCapacity();
+    try e.save(&out.writer);
+    var msg: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer msg.deinit();
+    try e.load(out.written(), "pages.kw", &msg.writer);
+    try testing.expect(!e.dirty());
+    try testing.expectEqual(2, e.doc.pageCount());
+    try testing.expectEqual(0, e.doc.page);
+    try testing.expectEqual(1, e.doc.shapes.items.len);
+    try testing.expectEqual(10, e.doc.shapes.items[0].x);
+    try testing.expect(!try e.showPage(1));
+    try testing.expectEqualStrings("Detail", e.doc.pageName(1));
+    try testing.expectEqualStrings("Typed on Detail", e.doc.shapes.items[0].text);
+
+    // Removing the page in view shows the one left, at its view.
+    e.cv.zoom = 5;
+    try testing.expect(try e.removePage(1));
+    try testing.expectEqual(1, e.doc.pageCount());
+    try testing.expect(e.cv.zoom != 5);
+    try testing.expectEqual(.rect, e.doc.shapes.items[0].kind);
+    try testing.expect(e.dirty());
+    try testing.expectError(error.LastPage, e.removePage(0));
+}
+
+test "a design without pages saves back without them" {
+    var e = try Editor.init(testing.allocator);
+    defer e.deinit();
+    var msg: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer msg.deinit();
+    const plain = "kannwas 2\n\nb = frame {left: 1, top: 2, width: 3, height: 4}\n";
+    try e.load(plain, "plain.kw", &msg.writer);
+    try testing.expectEqual(1, e.doc.pageCount());
+    var saved: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer saved.deinit();
+    try e.save(&saved.writer);
+    try testing.expectEqualStrings(plain, saved.written());
+
+    // A second page writes both as pages, and the first keeps its layer.
+    try e.addPage();
+    saved.clearRetainingCapacity();
+    try e.save(&saved.writer);
+    try testing.expect(std.mem.find(u8, saved.written(), "page \"Page 1\"") != null);
+    try e.load(saved.written(), "plain.kw", &msg.writer);
+    try testing.expectEqual(2, e.doc.pageCount());
+    try testing.expectEqual(1, e.doc.shapes.items.len);
+}
+
+test "kw_ page calls name what went wrong" {
+    kwOpen(null);
+    defer kwClose();
+    try testing.expectEqual(0, wasm.init());
+    try testing.expectEqual(0, wasm.newDocument());
+    try expectFail(wasm.removePage(0), "A design keeps at least one page");
+    try expectFail(wasm.showPage(1), "No page with that number");
+    try testing.expectEqual(0, wasm.addPage());
+    try expectFail(withString(wasm.renamePage, .{@as(u32, 1)}, "Page 1"), "Another page has that name");
+    try expectFail(withString(wasm.renamePage, .{@as(u32, 1)}, ""), "A page name can't be empty or have line breaks");
+    try expectFail(wasm.movePage(0, 2), "No page with that number");
+    try testing.expectEqual(0, wasm.movePage(1, 0));
+    try testing.expectEqualStrings("Page 2", wasm.editor.doc.pageName(0));
+    // The page in view moves with it, and the one left keeps its view.
+    try testing.expectEqual(0, wasm.editor.doc.page);
+    try testing.expectEqual(1, wasm.showPage(1));
 }
 
 test "export numbers match what web/bridge.js sends" {
