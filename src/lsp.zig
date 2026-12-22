@@ -69,6 +69,8 @@ const Node = struct {
     /// The component an instance names after `:`.
     base: ?Span = null,
     exported: bool = false,
+    /// A group declared with `mode`: its entries name tokens of other groups.
+    mode: bool = false,
     parent: ?*Node = null,
     has_body: bool = false,
     /// Just after `{`, and the start of `}`.
@@ -99,11 +101,14 @@ const Target = union(enum) {
     key: *Prop,
     color: Color,
     keyword: []const u8,
+    /// An imported file, named by the path in its `import`.
+    file: *const Analysis,
     /// A reference to something that does not exist, with the reason.
     unknown: []const u8,
 
     fn same(a: Target, b: Target) bool {
         return switch (a) {
+            .file => |x| b == .file and b.file == x,
             .group => |x| b == .group and b.group == x,
             .entry => |x| b == .entry and b.entry == x,
             .layer => |x| b == .layer and b.layer == x,
@@ -148,6 +153,36 @@ const Literal = union(enum) {
 /// Links to follow at most, so circular aliases end.
 const max_hops = 32;
 
+/// A top-level item a name can refer to, and the alias of the import it
+/// comes from.
+const Visible = struct { alias: ?[]const u8 = null, n: *Node };
+
+/// An `import "path"` line.
+const Import = struct {
+    /// The path, with its quotes.
+    span: Span,
+    alias: ?[]const u8 = null,
+    /// The file it names, when a `World` read it.
+    file: ?*const Analysis = null,
+};
+
+/// The files of one design: the one an analysis starts from and those it
+/// imports, directly or not, each analyzed once. A file's spans start
+/// after the previous file's text, so every span names its file.
+pub const World = struct {
+    /// Reads a file by its path relative to the first file's folder.
+    read: source.Files,
+    /// The URI of that folder, without a trailing slash.
+    dir_uri: []const u8,
+    files: std.ArrayList(*Analysis) = .empty,
+    next: u32 = 0,
+
+    fn of(w: *const World, pos: u32) ?*const Analysis {
+        for (w.files.items) |f| if (f.base <= pos and pos <= f.base + f.text.len) return f;
+        return null;
+    }
+};
+
 pub const Analysis = struct {
     a: Allocator,
     text: []const u8,
@@ -164,13 +199,44 @@ pub const Analysis = struct {
     /// Whether an `import "…"` without an alias brings in names this
     /// analysis cannot see.
     open_import: bool = false,
+    imports: std.ArrayList(Import) = .empty,
+    /// Where this file's spans start; 0 for the file being edited.
+    base: u32 = 0,
+    /// The other files, when imports are read.
+    world: ?*World = null,
+    /// The path relative to the first file's folder, and its URI.
+    path: []const u8 = "",
+    uri: []const u8 = "",
 
     /// Analyzes `text`, allocating everything in `a`, which should be an
     /// arena. It never fails on bad input.
     pub fn init(a: Allocator, text: []const u8) Allocator.Error!Analysis {
         var an: Analysis = .{ .a = a, .text = text };
-        try an.lines.append(a, 0);
-        for (text, 0..) |c, i| if (c == '\n') try an.lines.append(a, @intCast(i + 1));
+        try an.build();
+        return an;
+    }
+
+    /// Analyzes `text`, the file `w.read.name`, and the files it imports,
+    /// which `w` reads. Names from them then resolve like the file's own.
+    pub fn initWith(a: Allocator, text: []const u8, w: *World) Allocator.Error!*Analysis {
+        return open(a, text, w, w.read.name);
+    }
+
+    fn open(a: Allocator, text: []const u8, w: *World, path: []const u8) Allocator.Error!*Analysis {
+        const an = try a.create(Analysis);
+        an.* = .{ .a = a, .text = text, .world = w, .path = path, .base = w.next };
+        an.uri = try fileUri(a, w.dir_uri, path);
+        w.next += @intCast(text.len + 1);
+        try w.files.append(a, an);
+        try an.build();
+        return an;
+    }
+
+    fn build(an: *Analysis) Allocator.Error!void {
+        const a = an.a;
+        const text = an.text;
+        try an.lines.append(a, an.base);
+        for (text, 0..) |c, i| if (c == '\n') try an.lines.append(a, an.base + @as(u32, @intCast(i + 1)));
 
         var body: usize = 0;
         if (std.mem.startsWith(u8, text, "kannwas")) {
@@ -179,14 +245,41 @@ pub const Analysis = struct {
             body = end;
         }
         an.lexemes = try an.lex(body);
-        var p: Parser = .{ .an = &an };
+        var p: Parser = .{ .an = an };
         try p.parseTop();
+        if (an.world) |w| for (an.imports.items) |*imp| {
+            imp.file = try an.load(w, imp.*);
+            if (imp.file) |f| try an.add(imp.span, .{ .file = f }, false);
+        };
         for (an.items.items) |n| try an.link(n);
+    }
+
+    /// The file `imp` names, read once per world; null when it can't be read.
+    fn load(an: *Analysis, w: *World, imp: Import) Allocator.Error!?*const Analysis {
+        const quoted = an.slice(imp.span);
+        if (quoted.len < 2 or quoted[quoted.len - 1] != '"') return null;
+        const rel = quoted[1 .. quoted.len - 1];
+        if (!source.isDesignName(rel) or std.mem.startsWith(u8, rel, "/")) return null;
+        const dir = Io.Dir.path.dirnamePosix(an.path) orelse ".";
+        const path = try Io.Dir.path.resolveAllocPosix(an.a, &.{ dir, rel });
+        for (w.files.items) |f| if (std.mem.eql(u8, f.path, path)) return f;
+        const text = w.read.readFn(w.read.ctx, an.a, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        return try open(an.a, text, w, path);
+    }
+
+    /// The file a span or offset is in: this one, or one it imports.
+    fn fileOf(an: *const Analysis, pos: u32) *const Analysis {
+        if (pos >= an.base and pos <= an.base + an.text.len) return an;
+        if (an.world) |w| if (w.of(pos)) |f| return f;
         return an;
     }
 
     fn slice(an: *const Analysis, s: Span) []const u8 {
-        return an.text[s.start..s.end];
+        const f = an.fileOf(s.start);
+        return f.text[s.start - f.base .. s.end - f.base];
     }
 
     fn lex(an: *Analysis, start: usize) Allocator.Error![]Lexeme {
@@ -201,7 +294,7 @@ pub const Analysis = struct {
             }
             if (c == '/' and i + 1 < s.len and s[i + 1] == '/') {
                 const end = std.mem.findScalarPos(u8, s, i, '\n') orelse s.len;
-                try an.comments.append(an.a, .{ .start = @intCast(i), .end = @intCast(end) });
+                try an.comments.append(an.a, .{ .start = an.base + @as(u32, @intCast(i)), .end = an.base + @as(u32, @intCast(end)) });
                 i = end;
                 continue;
             }
@@ -241,35 +334,72 @@ pub const Analysis = struct {
                     break :blk .other;
                 },
             };
-            try out.append(an.a, .{ .tag = tag, .span = .{ .start = @intCast(b), .end = @intCast(i) } });
+            try out.append(an.a, .{ .tag = tag, .span = .{ .start = an.base + @as(u32, @intCast(b)), .end = an.base + @as(u32, @intCast(i)) } });
         }
         return out.items;
     }
 
     // ---- lookups
 
-    /// Whether `name`, a component or token group not declared here, may
-    /// come from an imported file, which this analysis does not read:
-    /// `Alias.name`, or any name once an import brings names in unqualified.
+    /// Whether `name`, a component or token group not found here, may
+    /// come from an imported file this analysis didn't read: `Alias.name`,
+    /// or any name while an import without an alias is unread.
     fn imported(an: *const Analysis, name: []const u8) bool {
         if (std.mem.findScalar(u8, name, '.')) |dot| {
-            for (an.aliases.items) |al| if (std.mem.eql(u8, al, name[0..dot])) return true;
+            for (an.imports.items) |imp| if (imp.alias) |al| if (std.mem.eql(u8, al, name[0..dot])) return imp.file == null;
             return false;
         }
-        return an.open_import;
+        for (an.imports.items) |imp| if (imp.alias == null and imp.file == null) return true;
+        return false;
+    }
+
+    /// The top-level items names here can refer to: this file's, then what
+    /// its imports export, with the alias they are named by.
+    fn visible(an: *const Analysis) Allocator.Error![]const Visible {
+        var out: std.ArrayList(Visible) = .empty;
+        for (an.items.items) |n| try out.append(an.a, .{ .n = n });
+        for (an.imports.items) |imp| if (imp.file) |f| for (f.items.items) |n| if (n.exported) try out.append(an.a, .{ .alias = imp.alias, .n = n });
+        return out.items;
+    }
+
+    /// The file imported as `alias`, when it was read.
+    fn aliased(an: *const Analysis, alias: []const u8) ?*const Analysis {
+        for (an.imports.items) |imp| if (imp.alias) |al| if (std.mem.eql(u8, al, alias)) return imp.file;
+        return null;
+    }
+
+    /// What this file exports as `name`. Files see only what their own
+    /// imports export, so this doesn't look further.
+    fn exportedTop(an: *const Analysis, name: []const u8, what: What) ?*Node {
+        for (an.items.items) |n| if (n.what == what and n.exported and std.mem.eql(u8, an.slice(n.name), name)) return n;
+        return null;
+    }
+
+    /// The component an instance builds on, looked up in the instance's file.
+    fn baseOf(an: *const Analysis, n: *const Node) ?*Node {
+        const b = n.base orelse return null;
+        const f = an.fileOf(b.start);
+        return f.top(f.slice(b), .layer);
     }
 
     /// Whether override `o` sits in an instance of an imported component.
     fn inImported(an: *const Analysis, o: *Node) bool {
         var cur: ?*Node = o.parent;
         while (cur) |n| : (cur = n.parent) {
-            if (n.base) |b| if (an.top(an.slice(b), .layer) == null and an.imported(an.slice(b))) return true;
+            if (n.base) |b| if (an.baseOf(n) == null and an.imported(an.slice(b))) return true;
         }
         return false;
     }
 
+    /// The top-level item `name` declares: this file's, `Alias.name` of
+    /// an import, or an export of an import without an alias.
     fn top(an: *const Analysis, name: []const u8, what: What) ?*Node {
         for (an.items.items) |n| if (n.what == what and std.mem.eql(u8, an.slice(n.name), name)) return n;
+        if (std.mem.findScalar(u8, name, '.')) |dot| {
+            const f = an.aliased(name[0..dot]) orelse return null;
+            return f.exportedTop(name[dot + 1 ..], what);
+        }
+        for (an.imports.items) |imp| if (imp.alias == null) if (imp.file) |f| if (f.exportedTop(name, what)) |n| return n;
         return null;
     }
 
@@ -297,7 +427,7 @@ pub const Analysis = struct {
         for (scope.children.items) |c| {
             if (c.what == .layer and std.mem.eql(u8, an.slice(c.name), name)) return c;
         }
-        const base = an.top(an.slice(scope.base orelse return null), .layer) orelse return null;
+        const base = an.baseOf(scope) orelse return null;
         return an.childOf(base, name, depth + 1);
     }
 
@@ -314,7 +444,7 @@ pub const Analysis = struct {
     /// The child layers an instance or override block can override.
     fn overridable(an: *const Analysis, n: *Node, out: *std.ArrayList(*Node)) Allocator.Error!void {
         var scope = an.layerOf(n) orelse return;
-        if (n.what == .layer) scope = an.top(an.slice(n.base orelse return), .layer) orelse return;
+        if (n.what == .layer) scope = an.baseOf(n) orelse return;
         var depth: usize = 0;
         while (depth < max_hops) : (depth += 1) {
             for (scope.children.items) |c| if (c.what == .layer) {
@@ -322,7 +452,7 @@ pub const Analysis = struct {
                     if (std.mem.eql(u8, an.slice(seen.name), an.slice(c.name))) break;
                 } else try out.append(an.a, c);
             };
-            scope = an.top(an.slice(scope.base orelse return), .layer) orelse return;
+            scope = an.baseOf(scope) orelse return;
         }
     }
 
@@ -333,7 +463,7 @@ pub const Analysis = struct {
         var depth: usize = 0;
         while (depth < max_hops) : (depth += 1) {
             for (cur.props.items) |p| if (Key.parse(an.slice(p.key)) == key) return p;
-            cur = an.top(an.slice(cur.base orelse return null), .layer) orelse return null;
+            cur = an.baseOf(cur) orelse return null;
         }
         return null;
     }
@@ -358,10 +488,10 @@ pub const Analysis = struct {
                     if (std.mem.eql(u8, s, "none")) return .{ .color = null };
                     if (std.mem.eql(u8, s, "true")) return .{ .boolean = true };
                     if (std.mem.eql(u8, s, "false")) return .{ .boolean = false };
-                    const e = an.reference(s, g) orelse return null;
+                    const e = an.fileOf(cur.span.start).reference(s, g) orelse return null;
                     if (chain) |c| try c.append(an.a, e);
                     cur = e.value orelse return null;
-                    g = e.owner;
+                    g = an.aliasScope(e);
                 },
                 else => return null,
             }
@@ -369,13 +499,25 @@ pub const Analysis = struct {
         return null;
     }
 
-    /// The token `group.name`, or `name` in `group` for an alias.
+    /// The token `group.name` or `Alias.group.name`, or `name` in `group`
+    /// for an alias.
     fn reference(an: *const Analysis, s: []const u8, group: ?*Node) ?*Prop {
         if (std.mem.findScalar(u8, s, '.')) |dot| {
-            const g = an.top(s[0..dot], .group) orelse return null;
-            return an.entry(g, s[dot + 1 ..]);
+            if (an.top(s[0..dot], .group)) |g| return an.entry(g, s[dot + 1 ..]);
+            const f = an.aliased(s[0..dot]) orelse return null;
+            const rest = s[dot + 1 ..];
+            const d = std.mem.findScalar(u8, rest, '.') orelse return null;
+            return f.entry(f.exportedTop(rest[0..d], .group) orelse return null, rest[d + 1 ..]);
         }
         return an.entry(group orelse return null, s);
+    }
+
+    /// Where a bare name in `e`'s value is looked up: its group, or for a
+    /// mode's entry the group of the token it changes, as the reader does.
+    fn aliasScope(an: *const Analysis, e: *const Prop) ?*Node {
+        if (!e.owner.mode) return e.owner;
+        const f = an.fileOf(e.key.start);
+        return (f.reference(f.slice(e.key), null) orelse return null).owner;
     }
 
     // ---- occurrences
@@ -394,8 +536,13 @@ pub const Analysis = struct {
                 if (n.kind_span) |k| try an.add(k, .{ .keyword = an.slice(k) }, false);
                 if (n.base) |b| {
                     const name = an.slice(b);
+                    const dot = std.mem.findScalar(u8, name, '.');
+                    const file = if (dot) |d| an.aliased(name[0..d]) else null;
+                    if (file) |f| try an.add(.{ .start = b.start, .end = b.start + @as(u32, @intCast(dot.?)) }, .{ .file = f }, false);
                     if (an.top(name, .layer)) |base|
                         try an.add(b, .{ .layer = base }, false)
+                    else if (file != null)
+                        try an.add(b, .{ .unknown = try an.a.print("`{s}` exports no component named `{s}`", .{ name[0..dot.?], name[dot.? + 1 ..] }) }, false)
                     else if (!an.imported(name))
                         try an.add(b, .{ .unknown = try an.a.print("No component named `{s}`", .{name}) }, false);
                 }
@@ -407,7 +554,16 @@ pub const Analysis = struct {
         }
         for (n.props.items) |p| {
             if (n.what == .group) try an.add(p.key, .{ .entry = p }, true) else try an.add(p.key, .{ .key = p }, false);
-            if (p.value) |v| try an.linkValue(v, if (n.what == .group) n else null);
+            const v = p.value orelse continue;
+            if (n.what != .group) {
+                try an.linkValue(v, null);
+            } else if (an.aliasScope(p)) |g| {
+                try an.linkValue(v, g);
+            } else if (std.mem.findScalar(u8, an.slice(v.span), '.') != null or v.tag != .ident) {
+                // A mode's entry for a token that isn't there: the key's
+                // error says so, and a bare name has nothing to resolve in.
+                try an.linkValue(v, null);
+            }
         }
         for (n.children.items) |c| try an.link(c);
     }
@@ -431,8 +587,24 @@ pub const Analysis = struct {
                 const group_span: Span = .{ .start = v.span.start, .end = v.span.start + @as(u32, @intCast(dot)) };
                 const name_span: Span = .{ .start = group_span.end + 1, .end = v.span.end };
                 if (dot + 1 == s.len) return an.add(v.span, .{ .unknown = try an.a.print("Name a token of `{s}` after the dot", .{s[0..dot]}) }, false);
-                // `Alias.group.token`, or a group an import brings in.
+                // From an import that wasn't read: the editor's reader checks it.
                 if (an.imported(s) or (an.top(s[0..dot], .group) == null and an.imported(s[0..dot]))) return;
+                // `Alias.group.token`.
+                if (an.top(s[0..dot], .group) == null) if (an.aliased(s[0..dot])) |f| {
+                    try an.add(group_span, .{ .file = f }, false);
+                    const rest = s[dot + 1 ..];
+                    const d = std.mem.findScalar(u8, rest, '.') orelse
+                        return an.add(name_span, .{ .unknown = try an.a.print("Name a token after `{s}.{s}`", .{ s[0..dot], rest }) }, false);
+                    const g_span: Span = .{ .start = name_span.start, .end = name_span.start + @as(u32, @intCast(d)) };
+                    const t_span: Span = .{ .start = g_span.end + 1, .end = v.span.end };
+                    const g = f.exportedTop(rest[0..d], .group) orelse
+                        return an.add(g_span, .{ .unknown = try an.a.print("`{s}` exports no token group named `{s}`", .{ s[0..dot], rest[0..d] }) }, false);
+                    try an.add(g_span, .{ .group = g }, false);
+                    return if (f.entry(g, rest[d + 1 ..])) |e|
+                        an.add(t_span, .{ .entry = e }, false)
+                    else
+                        an.add(t_span, .{ .unknown = try an.a.print("No token `{s}` in `{s}`", .{ rest[d + 1 ..], rest[0..d] }) }, false);
+                };
                 const g = an.top(s[0..dot], .group) orelse
                     return an.add(v.span, .{ .unknown = try an.a.print("No token group named `{s}`", .{s[0..dot]}) }, false);
                 try an.add(group_span, .{ .group = g }, false);
@@ -472,7 +644,7 @@ pub const Analysis = struct {
 
     /// The LSP position of a byte offset, counting UTF-16 code units.
     fn position(an: *const Analysis, byte: usize) Position {
-        const off = @min(byte, an.text.len);
+        const off = std.math.clamp(byte, an.base, an.base + an.text.len);
         var line: usize = 0;
         var hi = an.lines.items.len;
         while (line + 1 < hi) {
@@ -482,7 +654,7 @@ pub const Analysis = struct {
         var units: u32 = 0;
         var i: usize = an.lines.items[line];
         while (i < off) {
-            const n = std.unicode.utf8ByteSequenceLength(an.text[i]) catch 1;
+            const n = std.unicode.utf8ByteSequenceLength(an.text[i - an.base]) catch 1;
             units += if (n == 4) 2 else 1;
             i += n;
         }
@@ -491,20 +663,22 @@ pub const Analysis = struct {
 
     /// The byte offset of an LSP position, clamped to its line.
     fn offset(an: *const Analysis, p: Position) u32 {
-        if (p.line >= an.lines.items.len) return @intCast(an.text.len);
+        if (p.line >= an.lines.items.len) return @intCast(an.base + an.text.len);
         var i: usize = an.lines.items[p.line];
-        const end = if (p.line + 1 < an.lines.items.len) an.lines.items[p.line + 1] - 1 else an.text.len;
+        const end = if (p.line + 1 < an.lines.items.len) an.lines.items[p.line + 1] - 1 else an.base + an.text.len;
         var units: u32 = 0;
         while (i < end and units < p.character) {
-            const n = std.unicode.utf8ByteSequenceLength(an.text[i]) catch 1;
+            const n = std.unicode.utf8ByteSequenceLength(an.text[i - an.base]) catch 1;
             units += if (n == 4) 2 else 1;
             i += n;
         }
         return @intCast(@min(i, end));
     }
 
+    /// The range of `s` in its own file.
     fn range(an: *const Analysis, s: Span) Range {
-        return .{ .start = an.position(s.start), .end = an.position(s.end) };
+        const f = an.fileOf(s.start);
+        return .{ .start = f.position(s.start), .end = f.position(s.end) };
     }
 
     /// The 0-based line holding `offset`.
@@ -515,13 +689,15 @@ pub const Analysis = struct {
     /// Line `line` without its line break.
     fn lineSpan(an: *const Analysis, line: usize) Span {
         const start = an.lines.items[line];
-        var end: u32 = if (line + 1 < an.lines.items.len) an.lines.items[line + 1] - 1 else @intCast(an.text.len);
-        if (end > start and an.text[end - 1] == '\r') end -= 1;
+        var end: u32 = if (line + 1 < an.lines.items.len) an.lines.items[line + 1] - 1 else an.base + @as(u32, @intCast(an.text.len));
+        if (end > start and an.text[end - 1 - an.base] == '\r') end -= 1;
         return .{ .start = start, .end = end };
     }
 
     /// The `//` comment lines right above the line holding `offset`.
     fn docComments(an: *const Analysis, off: usize) Allocator.Error![]const []const u8 {
+        const f = an.fileOf(@intCast(off));
+        if (f != an) return f.docComments(off);
         var out: std.ArrayList([]const u8) = .empty;
         var line = an.lineOf(off);
         while (line > 0) {
@@ -558,7 +734,7 @@ const Parser = struct {
     }
 
     fn lineBreak(p: *const Parser, from: u32, to: u32) bool {
-        return std.mem.findScalar(u8, p.an.text[from..to], '\n') != null;
+        return std.mem.findScalar(u8, p.an.slice(.{ .start = from, .end = to }), '\n') != null;
     }
 
     fn node(p: *Parser, n: Node) Allocator.Error!*Node {
@@ -575,12 +751,15 @@ const Parser = struct {
             }
             if (std.mem.eql(u8, p.text(t), "import") and p.isTag(1, .string)) {
                 try p.an.add(t.span, .{ .keyword = "import" }, false);
+                var imp: Import = .{ .span = p.peek(1).?.span };
                 p.i += 2;
                 if (p.isTag(0, .ident) and std.mem.eql(u8, p.text(p.peek(0).?), "as") and p.isTag(1, .ident)) {
                     try p.an.add(p.peek(0).?.span, .{ .keyword = "as" }, false);
-                    try p.an.aliases.append(p.an.a, p.text(p.peek(1).?));
+                    imp.alias = p.text(p.peek(1).?);
+                    try p.an.aliases.append(p.an.a, imp.alias.?);
                     p.i += 2;
                 } else p.an.open_import = true;
+                try p.an.imports.append(p.an.a, imp);
                 continue;
             }
             if (std.mem.eql(u8, p.text(t), "artboard") and p.isTag(1, .l_brace)) {
@@ -609,7 +788,7 @@ const Parser = struct {
             } else null else null;
             if (group_word) |word| {
                 try p.an.add(kind.?.span, .{ .keyword = word }, false);
-                const n = try p.node(.{ .what = .group, .name = name.span, .exported = exported });
+                const n = try p.node(.{ .what = .group, .name = name.span, .exported = exported, .mode = std.mem.eql(u8, word, "mode") });
                 p.i += 1;
                 if (p.isTag(0, .l_brace)) try p.body(n);
                 try p.an.items.append(p.an.a, n);
@@ -691,7 +870,7 @@ const Parser = struct {
                 else => p.i += 1,
             }
         }
-        n.close = @intCast(p.an.text.len);
+        n.close = p.an.base + @as(u32, @intCast(p.an.text.len));
     }
 };
 
@@ -1001,7 +1180,7 @@ pub const Features = struct {
         var out: std.ArrayList(ColorInformation) = .empty;
         for (f.an.props.items) |p| {
             const v = p.value orelse continue;
-            const group = if (p.owner.what == .group) p.owner else null;
+            const group = if (p.owner.what == .group) f.an.aliasScope(p) else null;
             const lit = try f.an.eval(v, group, null) orelse continue;
             const c = (if (lit == .color) lit.color else null) orelse continue;
             try out.append(f.a(), .{ .range = f.an.range(v.span), .color = .{
@@ -1046,9 +1225,24 @@ pub const Features = struct {
                 }
             },
             .keyword => |k| try w.writeAll(keywordDoc(k) orelse return null),
+            .file => |file| try f.hoverFile(w, file),
             .unknown => |why| try w.print("{s}.", .{why}),
         }
         return aw.written();
+    }
+
+    fn hoverFile(f: Features, w: *Io.Writer, file: *const Analysis) Io.Writer.Error!void {
+        try w.print("**{s}**", .{file.path});
+        for (f.an.imports.items) |imp| if (imp.file == file) {
+            if (imp.alias) |al| try w.print(" · imported as `{s}`", .{al}) else try w.writeAll(" · imported by name");
+            break;
+        };
+        var first = true;
+        for (file.items.items) |n| if (n.exported) {
+            try w.print("{s}`{s}`", .{ if (first) "\n\nExports " else ", ", file.slice(n.name) });
+            first = false;
+        };
+        if (first) try w.writeAll("\n\nExports nothing.");
     }
 
     fn printResolved(f: Features, w: *Io.Writer, lit: Literal) (Allocator.Error || Io.Writer.Error)!void {
@@ -1077,7 +1271,7 @@ pub const Features = struct {
         const an = f.an;
         const group = an.slice(e.owner.name);
         var chain: std.ArrayList(*Prop) = .empty;
-        const lit = if (e.value) |v| try an.eval(v, e.owner, &chain) else null;
+        const lit = if (e.value) |v| try an.eval(v, an.aliasScope(e), &chain) else null;
         const kind = if (lit) |l| typeText(l.valueType()) else "unresolved";
         try w.print("**{s}.{s}** · {s} token", .{ group, an.slice(e.key), kind });
         try w.print("\n\n`{s}.{s}`", .{ group, an.slice(e.key) });
@@ -1102,7 +1296,7 @@ pub const Features = struct {
                 break;
             }
             try w.print("\n- **{s}** ", .{an.slice(e.key)});
-            const lit = if (e.value) |v| try an.eval(v, g, null) else null;
+            const lit = if (e.value) |v| try an.eval(v, an.aliasScope(e), null) else null;
             if (lit) |l| try f.printResolved(w, l) else try w.writeAll("unresolved");
         }
     }
@@ -1135,18 +1329,17 @@ pub const Features = struct {
             for (kids.items) |c| try w.print(" `{s}`", .{an.slice(c.name)});
         }
         if (n.parent == null) {
-            const count = f.instances(an.items.items, an.slice(n.name));
+            const count = f.instances(an.items.items, n);
             try w.print("\n\n{d} instance{s}.", .{ count, if (count == 1) "" else "s" });
         }
     }
 
-    fn instances(f: Features, nodes: []const *Node, name: []const u8) usize {
+    /// Instances of `component` in this file, among `nodes` and their children.
+    fn instances(f: Features, nodes: []const *Node, component: *const Node) usize {
         var count: usize = 0;
         for (nodes) |c| {
-            if (c.base) |b| if (std.mem.eql(u8, f.an.slice(b), name)) {
-                count += 1;
-            };
-            count += f.instances(c.children.items, name);
+            if (c.base != null and f.an.baseOf(c) == component) count += 1;
+            count += f.instances(c.children.items, component);
         }
         return count;
     }
@@ -1256,16 +1449,24 @@ pub const Features = struct {
         };
     }
 
-    pub fn definition(f: Features, pos: u32) ?Location {
-        const o = f.an.at(pos) orelse return null;
-        const s = declSpan(o.target) orelse return null;
-        return .{ .uri = f.uri, .range = f.an.range(s) };
+    /// Where `s` is: in this file or one it imports.
+    fn location(f: Features, s: Span) Location {
+        const file = f.an.fileOf(s.start);
+        return .{ .uri = if (file == f.an) f.uri else file.uri, .range = f.an.range(s) };
     }
 
+    pub fn definition(f: Features, pos: u32) ?Location {
+        const o = f.an.at(pos) orelse return null;
+        if (o.target == .file) return .{ .uri = o.target.file.uri, .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 0 } } };
+        return f.location(declSpan(o.target) orelse return null);
+    }
+
+    /// The uses in this file, and the declaration wherever it is.
     pub fn references(f: Features, pos: u32, include_decl: bool) Allocator.Error![]Location {
         var out: std.ArrayList(Location) = .empty;
         const o = f.an.at(pos) orelse return out.items;
-        if (declSpan(o.target) == null) return out.items;
+        const decl = declSpan(o.target) orelse return out.items;
+        if (include_decl and f.an.fileOf(decl.start) != f.an) try out.append(f.a(), f.location(decl));
         for (f.an.occurrences.items) |x| if (x.target.same(o.target) and (include_decl or !x.decl)) {
             try out.append(f.a(), .{ .uri = f.uri, .range = f.an.range(x.span) });
         };
@@ -1402,6 +1603,27 @@ pub const Features = struct {
     }
 };
 
+/// The URI of `path`, relative to the folder `dir_uri`, percent-encoded.
+fn fileUri(a: Allocator, dir_uri: []const u8, path: []const u8) Allocator.Error![]const u8 {
+    var dir = dir_uri;
+    var rest = path;
+    while (std.mem.startsWith(u8, rest, "../")) : (rest = rest[3..]) {
+        const slash = std.mem.findScalarLast(u8, dir, '/') orelse break;
+        if (slash < "file:///".len - 1) break;
+        dir = dir[0..slash];
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, dir);
+    try out.append(a, '/');
+    for (rest) |c| {
+        if (std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "/-._~", c) != null)
+            try out.append(a, c)
+        else
+            try out.print(a, "%{X:0>2}", .{c});
+    }
+    return out.items;
+}
+
 /// The path of a `file://` URI, or null for another scheme.
 fn filePath(a: Allocator, uri: []const u8) Allocator.Error!?[]const u8 {
     const prefix = "file://";
@@ -1501,16 +1723,17 @@ const Completer = struct {
     /// Only tokens of type `t` when it is given; never `skip` itself.
     fn tokens(c: *Completer, t: ?Key.Type, own: ?*Node, skip: []const u8, prefix: []const u8) (Allocator.Error || Io.Writer.Error)!void {
         const an = c.f.an;
-        const dot = std.mem.findScalar(u8, prefix, '.');
-        for (an.items.items) |g| if (g.what == .group) {
-            const group_name = an.slice(g.name);
-            if (dot) |d| if (!std.mem.eql(u8, prefix[0..d], group_name)) continue;
+        const dot = std.mem.findScalarLast(u8, prefix, '.');
+        for (try an.visible()) |vis| if (vis.n.what == .group and (vis.alias == null or !vis.n.mode)) {
+            const g = vis.n;
+            const group_name = if (vis.alias) |al| try an.a.print("{s}.{s}", .{ al, an.slice(g.name) }) else an.slice(g.name);
+            if (dot) |d| if (!std.mem.startsWith(u8, group_name, prefix[0..d]) or (group_name.len > d and group_name[d] != '.')) continue;
             const local = own == g and dot == null;
             for (g.props.items) |e| {
                 const name = an.slice(e.key);
                 if (own == g and std.mem.eql(u8, name, skip)) continue;
                 var chain: std.ArrayList(*Prop) = .empty;
-                const lit = if (e.value) |v| try an.eval(v, g, &chain) else null;
+                const lit = if (e.value) |v| try an.eval(v, an.aliasScope(e), &chain) else null;
                 if (t) |want| if (lit == null or lit.?.valueType() != want) continue;
                 const label = if (local) name else try an.a.print("{s}.{s}", .{ group_name, name });
 
@@ -1538,9 +1761,10 @@ const Completer = struct {
     /// Top-level layers of `kind` that an instance can build on.
     fn components(c: *Completer, kind: Kind, self_name: []const u8) (Allocator.Error || Io.Writer.Error)!void {
         const an = c.f.an;
-        for (an.items.items) |n| if (n.what == .layer and n.kind == kind) {
-            const name = an.slice(n.name);
-            if (std.mem.eql(u8, name, self_name)) continue;
+        for (try an.visible()) |vis| if (vis.n.what == .layer and vis.n.kind == kind) {
+            const n = vis.n;
+            const name = if (vis.alias) |al| try an.a.print("{s}.{s}", .{ al, an.slice(n.name) }) else an.slice(n.name);
+            if (vis.alias == null and std.mem.eql(u8, name, self_name) and an.fileOf(n.name.start) == an) continue;
             var aw: Io.Writer.Allocating = .init(an.a);
             try c.f.hoverLayer(&aw.writer, n);
             try c.add(.{
@@ -1672,8 +1896,8 @@ pub const Server = struct {
             try s.reply(w, req_id, json_null);
             return false;
         };
-        var an: Analysis = try .init(a, text);
-        const f: Features = .{ .an = &an, .uri = uri };
+        const an = try s.analyze(a, uri, text);
+        const f: Features = .{ .an = an, .uri = uri };
         const pos: u32 = if (get(params, "position")) |p| an.offset(.{
             .line = @intCast(@max(0, int(get(p, "line")) orelse 0)),
             .character = @intCast(@max(0, int(get(p, "character")) orelse 0)),
@@ -1713,6 +1937,42 @@ pub const Server = struct {
         return false;
     }
 
+    /// Analyzes the document at `uri` with the files it imports: open
+    /// documents as they are in the editor, others from disk.
+    fn analyze(s: *Server, a: Allocator, uri: []const u8, text: []const u8) Allocator.Error!*Analysis {
+        const plain = struct {
+            fn get(al: Allocator, t: []const u8) Allocator.Error!*Analysis {
+                const an = try al.create(Analysis);
+                an.* = try .init(al, t);
+                return an;
+            }
+        };
+        const io = s.io orelse return plain.get(a, text);
+        const path = try filePath(a, uri) orelse return plain.get(a, text);
+        const reader = try a.create(Reader);
+        reader.* = .{ .server = s, .io = io, .dir = Io.Dir.path.dirname(path) orelse ".", .dir_uri = uri[0..(std.mem.findScalarLast(u8, uri, '/') orelse 0)] };
+        const w = try a.create(World);
+        w.* = .{ .dir_uri = reader.dir_uri, .read = .{ .ctx = reader, .name = Io.Dir.path.basename(path), .readFn = Reader.read } };
+        return Analysis.initWith(a, text, w);
+    }
+
+    const Reader = struct {
+        server: *Server,
+        io: Io,
+        dir: []const u8,
+        dir_uri: []const u8,
+
+        fn read(ctx: *const anyopaque, a: Allocator, rel: []const u8) (error{FileNotFound} || Allocator.Error)![]const u8 {
+            const r: *const Reader = @ptrCast(@alignCast(ctx));
+            if (r.server.docs.get(try fileUri(a, r.dir_uri, rel))) |open| return open;
+            const full = try Io.Dir.path.join(a, &.{ r.dir, rel });
+            return Io.Dir.cwd().readFileAlloc(r.io, full, a, .limited(storage.max_file_bytes)) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.FileNotFound,
+            };
+        }
+    };
+
     fn store(s: *Server, uri: []const u8, text: []const u8) Allocator.Error!void {
         const copy = try s.gpa.dupe(u8, text);
         errdefer s.gpa.free(copy);
@@ -1729,8 +1989,8 @@ pub const Server = struct {
     }
 
     fn publish(s: *Server, a: Allocator, w: *Io.Writer, uri: []const u8) !void {
-        var an: Analysis = try .init(a, s.docs.get(uri).?);
-        const f: Features = .{ .an = &an, .uri = uri, .io = s.io };
+        const an = try s.analyze(a, uri, s.docs.get(uri).?);
+        const f: Features = .{ .an = an, .uri = uri, .io = s.io };
         try s.send(w, .{ .jsonrpc = "2.0", .method = "textDocument/publishDiagnostics", .params = .{ .uri = uri, .diagnostics = try f.diagnostics(s.gpa) } });
     }
 };
@@ -2359,6 +2619,114 @@ test "diagnostics take names from imported files, which the editor's reader then
     try testing.expectEqual(1, d.len);
     try testing.expectEqualStrings("Unknown reference `Button.big`", d[0].message);
     try testing.expectEqual(2, d[0].range.start.line);
+}
+
+/// Files in memory by path, for a `World`.
+const MemFiles = struct {
+    files: []const [2][]const u8,
+
+    fn read(ctx: *const anyopaque, a: Allocator, path: []const u8) (error{FileNotFound} || Allocator.Error)![]const u8 {
+        const m: *const MemFiles = @ptrCast(@alignCast(ctx));
+        for (m.files) |f| if (std.mem.eql(u8, f[0], path)) return a.dupe(u8, f[1]);
+        return error.FileNotFound;
+    }
+};
+
+test "names from imported files resolve: hovers, colors, definitions, completion and errors" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens =
+        \\kannwas 2
+        \\export colors = tokens {paper: #F5F1EA, ink: #1F1B16, accent: ink}
+        \\// A bare name in a mode names a token of the group it changes.
+        \\export dark = mode {colors.paper: ink}
+        \\private = tokens {x: 1}
+    ;
+    const button =
+        \\kannwas 2
+        \\import "../tokens.kannwas"
+        \\export button = frame {
+        \\  fill: colors.accent
+        \\  label = text {contents: "OK"}
+        \\}
+        \\export quiet = frame : button {fill: none}
+        \\helper = frame {}
+    ;
+    // New files are .kw; tokens.kannwas is an older one, and a design may mix them.
+    const mem: MemFiles = .{ .files = &.{ .{ "tokens.kannwas", tokens }, .{ "library/button.kw", button } } };
+    const page =
+        \\kannwas 2
+        \\import "tokens.kannwas"
+        \\import "library/button.kw" as Button
+        \\ok = frame : Button.quiet {
+        \\  label {contents: "Fine"}
+        \\}
+        \\x = frame {fill: colors.accent, stroke: colors.|}
+    ;
+    const i = std.mem.findScalar(u8, page, '|').?;
+    const text = try std.mem.concat(a, u8, &.{ page[0..i], page[i + 1 ..] });
+    var w: World = .{ .read = .{ .ctx = &mem, .name = "page.kw", .readFn = MemFiles.read }, .dir_uri = "file:///d" };
+    const f: Features = .{ .an = try Analysis.initWith(a, text, &w), .uri = "file:///d/page.kw" };
+    const at = struct {
+        fn pos(t: []const u8, needle: []const u8) u32 {
+            return @intCast(std.mem.find(u8, t, needle).?);
+        }
+    };
+
+    // An alias of an imported group resolves in that group, through files.
+    const accent = (try f.hover(at.pos(text, "colors.accent") + 8)).?;
+    try expectHas("`colors.accent` → `colors.ink` → ![#1F1B16]", accent);
+    const colors = try f.colors();
+    try testing.expectEqual(1, colors.len);
+    try testing.expectApproxEqAbs(@as(f32, 0x1F) / 255, colors[0].color.red, 1e-6);
+
+    // Definitions open the file that declares the name; a path from
+    // library/ up to tokens.kannwas is the folder's own file.
+    var loc = f.definition(at.pos(text, "Button.quiet") + 8).?;
+    try testing.expectEqualStrings("file:///d/library/button.kw", loc.uri);
+    try testing.expectEqual(6, loc.range.start.line);
+    loc = f.definition(at.pos(text, "label")).?;
+    try testing.expectEqualStrings("file:///d/library/button.kw", loc.uri);
+    try testing.expectEqual(4, loc.range.start.line);
+    loc = f.definition(at.pos(text, "Button.quiet") + 2).?;
+    try testing.expectEqualStrings("file:///d/library/button.kw", loc.uri);
+    try expectHas("Exports `button`, `quiet`", (try f.hover(at.pos(text, "\"library") + 1)).?);
+    const lib = w.files.items[2];
+    try testing.expectEqualStrings("library/button.kw", lib.path);
+    loc = (Features{ .an = lib, .uri = lib.uri }).definition(@intCast(lib.base + std.mem.find(u8, button, "colors.accent").? + 8)).?;
+    try testing.expectEqualStrings("file:///d/tokens.kannwas", loc.uri);
+
+    // Completion offers what the imports export, and nothing private.
+    var labels: std.ArrayList([]const u8) = .empty;
+    for (try f.complete(@intCast(i), false)) |item| try labels.append(a, item.label);
+    try testing.expect(has(labels.items, "colors.paper"));
+    try testing.expect(!has(labels.items, "private.x"));
+
+    // Finished, the file is clean; names an import doesn't export are errors.
+    var w2: World = .{ .read = w.read, .dir_uri = w.dir_uri };
+    const done = try std.mem.concat(a, u8, &.{ page[0..i], "paper", page[i + 1 ..] });
+    try testing.expectEqual(0, (try (Features{ .an = try Analysis.initWith(a, done, &w2), .uri = "file:///d/page.kw" }).diagnostics(testing.allocator)).len);
+    const bad =
+        \\kannwas 2
+        \\import "tokens.kannwas"
+        \\import "library/button.kw" as Button
+        \\a = frame : Button.helper {}
+        \\b = frame {fill: private.x}
+        \\c = frame : button {}
+    ;
+    w = .{ .read = w.read, .dir_uri = w.dir_uri };
+    const d = try (Features{ .an = try Analysis.initWith(a, bad, &w), .uri = "file:///d/page.kw" }).diagnostics(testing.allocator);
+    try testing.expectEqual(3, d.len);
+    try testing.expectEqualStrings("`Button` exports no component named `helper`", d[0].message);
+    try testing.expectEqualStrings("No token group named `private`", d[1].message);
+    try testing.expectEqualStrings("No component named `button`", d[2].message);
+
+    // The mode's bare `ink` is colors.ink, so the tokens file is clean too.
+    const lib_tokens = w.files.items[1];
+    const tf: Features = .{ .an = lib_tokens, .uri = lib_tokens.uri };
+    try testing.expectEqual(0, (try tf.diagnostics(testing.allocator)).len);
+    try expectHas("→ ![#1F1B16]", (try tf.hover(@intCast(lib_tokens.base + std.mem.find(u8, tokens, "paper: ink").?))).?);
 }
 
 test "diagnostics name unknown references, missing values and kinds" {
