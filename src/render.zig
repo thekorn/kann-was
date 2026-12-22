@@ -68,17 +68,16 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
         at.zoom = cache.step.?;
         by = view.zoom / at.zoom;
         at.pan = view.pan.scale(1 / by);
-    }
+    } else cache.rested = view.*;
     const screen: ui.Rect = .{ .w = c.size.w / by, .h = c.size.h / by };
     // As large as the screen is at that step, so what it holds fills the
     // window once scaled.
     const scaled = ui.div(c).absolute().w(screen.w).h(screen.h);
-    if (by != 1) {
-        // About the canvas's top left, where it was last frame.
-        const o = if (c.rects.get(root.id())) |r| r else ui.Rect{};
-        c.node(scaled.index).style.transform = .{ .a = by, .d = by, .e = o.x * (1 - by), .f = o.y * (1 - by) };
-    }
-    var p: Painter = .{ .c = c, .doc = doc, .view = &at, .cache = cache, .px = 1 / c.scale, .screen = screen, .visible = screen, .rough = by != 1 };
+    // The canvas's top left in the window, where it was last frame.
+    const window = if (c.rects.get(root.id())) |r| r else ui.Rect{};
+    // About the canvas's top left.
+    if (by != 1) c.node(scaled.index).style.transform = .{ .a = by, .d = by, .e = window.x * (1 - by), .f = window.y * (1 - by) };
+    var p: Painter = .{ .c = c, .doc = doc, .view = &at, .cache = cache, .px = 1 / c.scale, .screen = screen, .visible = screen, .rough = by != 1, .window = .{ .x = window.x, .y = window.y } };
 
     p.artboard(doc, th);
     // Out of memory: nothing is clipped this frame.
@@ -212,6 +211,9 @@ pub const Cache = struct {
     zoomed_at: f64 = -std.math.inf(f64),
     /// The zoom step a moving zoom is painted at; null once it rests.
     step: ?f32 = null,
+    /// The view painted last at rest, exactly: a moving zoom asks for
+    /// pictures at the sizes they were drawn at then.
+    rested: ?canvas.Canvas = null,
 
     const Picture = struct {
         /// The length of the URL and the hash of its end, which tell it from
@@ -339,6 +341,8 @@ const Painter = struct {
     /// Painted for a moving zoom: text is placed by its widths at its own
     /// size, not measured again at this one.
     rough: bool = false,
+    /// The canvas's top left in the window, which transforms are about.
+    window: ui.Point = .{},
 
     /// Puts the shapes that follow in a box cut to `clip`, or in none.
     fn clipTo(p: *Painter, clip: ?document.Document.Clip) void {
@@ -612,9 +616,29 @@ const Painter = struct {
             if (s.fades()) p.fadedFill(s, r, if (s.kind == .rect) radius else 0) else quad(p.layer(), r, fill, transparent, 0, radius);
         }
         if (s.gradient.len > 0) p.gradients(s, r);
-        const ia = size.w / @max(size.h, 1);
-        const ba = r.w / @max(r.h, 1e-3);
+        // NanoUI decodes a picture again for every size it is asked at. So
+        // while the zoom moves, the picture is asked for at the size it was
+        // drawn at when the zoom last rested, scaled by `k` onto its box,
+        // while that is between a quarter and twice that zoom; past it, at
+        // octaves from that zoom, sized by the shape alone.
         var b = r;
+        var k: f32 = 1;
+        if (p.rough) if (p.cache.rested) |rest| {
+            const ratio = p.view.zoom / rest.zoom;
+            if (ratio >= 0.25 and ratio <= 2) {
+                const was = p.snapRect(upright(rest.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h })));
+                b.w = was.w;
+                b.h = was.h;
+                k = ratio;
+            } else {
+                const at = rest.zoom * std.math.exp2(@ceil(std.math.log2(ratio) - 1e-3));
+                k = p.view.zoom / at;
+                b.w = @max(p.px, @round(@abs(s.w) * at / p.px) * p.px);
+                b.h = @max(p.px, @round(@abs(s.h) * at / p.px) * p.px);
+            }
+        };
+        const ia = size.w / @max(size.h, 1);
+        const ba = b.w / @max(b.h, 1e-3);
         var part: [4]f32 = .{ 0, 0, 1, 1 };
         switch (s.image_fit) {
             .stretch => {},
@@ -625,21 +649,35 @@ const Painter = struct {
                 const f = ia / ba;
                 part = .{ 0, (1 - f) / 2, 1, (1 + f) / 2 };
             },
-            .contain => if (ia > ba) {
-                b.h = r.w / ia;
-                b.y += (r.h - b.h) / 2;
-            } else {
-                b.w = r.h * ia;
-                b.x += (r.w - b.w) / 2;
+            .contain => {
+                const bw = b.w;
+                const bh = b.h;
+                if (ia > ba) {
+                    b.h = bw / ia;
+                    b.y += (bh - b.h) / 2;
+                } else {
+                    b.w = bh * ia;
+                    b.x += (bw - b.w) / 2;
+                }
             },
         }
-        const holder = p.place(b.x + p.origin.x, b.y + p.origin.y);
+        // `b` is in points at that size from `r`'s top left, scaled by `k`
+        // about its own top left onto the box. A transform, not `scale`,
+        // which would shrink the clip of the frame it is in along with it.
+        const x = r.x + (b.x - r.x) * k + p.origin.x;
+        const y = r.y + (b.y - r.y) * k + p.origin.y;
+        const holder = p.place(x, y);
         defer holder.end();
+        if (k != 1) {
+            const ax = p.window.x + x;
+            const ay = p.window.y + y;
+            p.c.node(holder.index).style.transform = .{ .a = k, .d = k, .e = ax * (1 - k), .f = ay * (1 - k) };
+        }
         return ui.image(p.c, .{
             .key = key,
             .bytes = bytes,
             .box = .{ .w = b.w, .h = b.h },
-            .radius = if (s.image_fit == .contain) 0 else radius,
+            .radius = if (s.image_fit == .contain) 0 else radius / k,
             .opacity = std.math.clamp(s.opacity, 0, 1),
             .part = part,
         });
@@ -1359,4 +1397,40 @@ test "a moving zoom draws the whole window, scaled from its step, and exactly on
     defer rested.deinit(gpa);
     try testing.expect(near(pixel(rested, t.scale, 340 * 1.1, 250 * 1.1), 0xFF0000));
     try testing.expect(near(pixel(rested, t.scale, 320 * 1.1, 250 * 1.1), 0xFFFFFF));
+}
+
+test "a moving zoom draws a picture in a frame that clips, scaled from another size onto exactly its box" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 400;
+    doc.height = 300;
+    doc.background = .hex(0xFFFFFF);
+    _ = try doc.insert(.{ .id = 1, .kind = .rect, .name = "", .x = 90, .y = 70, .w = 140, .h = 80, .clip = true, .corner_radius = 8 });
+    // A blue 64×64 PNG covering a box wider than tall, in that frame.
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .parent = 1, .x = 100, .y = 80, .w = 120, .h = 60, .image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PQQkAAAgAsetfWiP4FgYrsGqeExAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA4LMf88OL0EKXAAAAAAElFTkSuQmCC" });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 400, .height = 300 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    // Rested at 0.5. At 1.1, past twice that, the picture is asked for
+    // at zoom 1; back at 0.6, at the size it had at 0.5.
+    s.cam.zoom = 0.5;
+    t.settle(0.1);
+    t.advance(0.3);
+    for ([_]f32{ 1.1, 0.6 }) |z| {
+        s.cam.zoom = z;
+        t.frame();
+        try testing.expect(s.cache.step != null);
+        const moving = try t.render(gpa);
+        defer moving.deinit(gpa);
+        for ([_][2]f32{ .{ 104, 84 }, .{ 216, 84 }, .{ 104, 136 }, .{ 216, 136 }, .{ 160, 110 } }) |in|
+            try testing.expect(near(pixel(moving, t.scale, in[0] * z, in[1] * z), 0x0000FF));
+        for ([_][2]f32{ .{ 96, 110 }, .{ 224, 110 }, .{ 160, 76 }, .{ 160, 144 } }) |out|
+            try testing.expect(near(pixel(moving, t.scale, out[0] * z, out[1] * z), 0xFFFFFF));
+    }
 }
