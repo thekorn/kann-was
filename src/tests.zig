@@ -294,14 +294,14 @@ test "a .kannwas design with mixed imports opens, edits and saves in place" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Designs from before .kw, such as a modular FOCUS.kannwas, may import
+    // Designs from before .kw, such as a modular DESIGN.kannwas, may import
     // either extension, and a .kw file may import a .kannwas one.
     const tokens = "kannwas 2\n\nexport colors = tokens {\n  ink: #1F1B16\n}\n";
     const button = "kannwas 2\n\nimport \"tokens.kannwas\"\n\nexport pill = frame {width: 80, height: 32, fill: colors.ink}\n";
     try tmp.dir.createDirPath(io, "lib");
     try tmp.dir.writeFile(io, .{ .sub_path = "lib/tokens.kannwas", .data = tokens });
     try tmp.dir.writeFile(io, .{ .sub_path = "lib/button.kw", .data = button });
-    try tmp.dir.writeFile(io, .{ .sub_path = "FOCUS.kannwas", .data =
+    try tmp.dir.writeFile(io, .{ .sub_path = "DESIGN.kannwas", .data =
         \\kannwas 2
         \\
         \\import "lib/tokens.kannwas"
@@ -311,21 +311,21 @@ test "a .kannwas design with mixed imports opens, edits and saves in place" {
         \\
     });
     var buf: [256]u8 = undefined;
-    const design = try std.mem.print(&buf, ".zig-cache/tmp/{s}/FOCUS.kannwas", .{tmp.sub_path});
+    const design = try std.mem.print(&buf, ".zig-cache/tmp/{s}/DESIGN.kannwas", .{tmp.sub_path});
 
     var state = try App.init(gpa, io);
     defer state.deinit();
     state.openPath(design);
-    try std.testing.expectEqualStrings("Opened FOCUS.kannwas", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqualStrings("Opened DESIGN.kannwas", state.status_buf[0..state.status_len]);
     _ = try named(&state, "ok");
     _ = try state.doc.addShape(.ellipse, 10, 20, 30, 40);
     try std.testing.expect(state.dirty());
     // Save, as ⌘S does: to the design's own file, under its own name.
     state.saveTo(state.path.?);
-    try std.testing.expectEqualStrings("Saved FOCUS.kannwas", state.status_buf[0..state.status_len]);
-    try std.testing.expectEqualStrings("FOCUS.kannwas", std.Io.Dir.path.basename(state.path.?));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "FOCUS.kw", .{}));
-    const saved = try tmp.dir.readFileAlloc(io, "FOCUS.kannwas", gpa, .limited(1 << 20));
+    try std.testing.expectEqualStrings("Saved DESIGN.kannwas", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqualStrings("DESIGN.kannwas", std.Io.Dir.path.basename(state.path.?));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "DESIGN.kw", .{}));
+    const saved = try tmp.dir.readFileAlloc(io, "DESIGN.kannwas", gpa, .limited(1 << 20));
     defer gpa.free(saved);
     try std.testing.expect(std.mem.find(u8, saved, "import \"lib/tokens.kannwas\"\nimport \"lib/button.kw\" as Button\n") != null);
     try std.testing.expect(std.mem.find(u8, saved, "ellipse") != null);
@@ -335,7 +335,7 @@ test "a .kannwas design with mixed imports opens, edits and saves in place" {
     try std.testing.expectEqualStrings(button, kept);
 
     state.openPath(design);
-    try std.testing.expectEqualStrings("Opened FOCUS.kannwas", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqualStrings("Opened DESIGN.kannwas", state.status_buf[0..state.status_len]);
     try std.testing.expect(!state.dirty());
 }
 
@@ -1056,7 +1056,7 @@ test "the AI chat applies a described change as one undo step and answers follow
     const coral = state.doc.find(sun).?.fill.?;
     const amber = try a.print("{{\"message\":\"Made the sun amber.\",\"operations\":[{{\"op\":\"update\",\"layer\":\"{d}\",\"fill\":\"#F2A541\",\"width\":400}}]}}", .{sun});
     const entries = try std.mem.concat(a, u8, &.{
-        "[",                                                                                  try mockEntry(a, 50, amber), ",",
+        "[",                                                                         try mockEntry(a, 50, amber), ",",
         try mockEntry(a, 0, "{\"message\":\"It is amber now.\",\"operations\":[]}"), "]",
     });
     var tmp = std.testing.tmpDir(.{});
@@ -1328,7 +1328,7 @@ test "the AI chat pastes images, keeps text paste, and sends images with that me
     defer state.deinit();
     const sun = try named(&state, "Sun");
     const entries = try std.mem.concat(a, u8, &.{
-        "[",                                                                                  try mockEntry(a, 0, try a.print("{{\"message\":\"Built it.\",\"operations\":[{{\"op\":\"update\",\"layer\":\"{d}\",\"fill\":\"#2563EB\"}}]}}", .{sun})), ",",
+        "[",                                                                    try mockEntry(a, 0, try a.print("{{\"message\":\"Built it.\",\"operations\":[{{\"op\":\"update\",\"layer\":\"{d}\",\"fill\":\"#2563EB\"}}]}}", .{sun})), ",",
         try mockEntry(a, 0, "{\"message\":\"Still blue.\",\"operations\":[]}"), "]",
     });
     var tmp = std.testing.tmpDir(.{});
