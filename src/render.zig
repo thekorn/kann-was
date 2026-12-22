@@ -81,6 +81,56 @@ const Instance = @typeInfo(@FieldType(@FieldType(ui.Canvas, "shapes"), "items"))
 /// `gpu.Kind.shadow`, which NanoUI doesn't export.
 const shadow_kind: f32 = 2;
 
+/// A text shape's styles at `zoom`, plain and for its strong runs,
+/// without their color.
+fn textStyles(s: document.Shape, zoom: f32) [2]ui.TextStyle {
+    const size = s.font_size * zoom;
+    const style: ui.TextStyle = .{
+        .size = size,
+        .line_height = size * s.line_height,
+        .family = if (s.font_family.len > 0) s.font_family else null,
+        .css_weight = cssWeight(s.font_weight),
+        .italic = s.italic,
+        .tracking = s.letter_spacing * zoom,
+        // As CSS does once letters are spaced.
+        .ligatures = s.letter_spacing == 0,
+    };
+    var strong = style;
+    strong.css_weight = cssWeight(s.strong_weight);
+    if (s.strong_family.len > 0) strong.family = s.strong_family;
+    if (s.strong_size > 0) strong.size = s.strong_size * zoom;
+    return .{ style, strong };
+}
+
+/// Widths of text in a text shape's styles, for `text_layout.zig`.
+const TextMeasure = struct {
+    c: *ui.Context,
+    styles: *const [2]ui.TextStyle,
+
+    fn measure(m: *const TextMeasure) text_layout.Measure {
+        return .{ .ctx = m, .width = width };
+    }
+
+    /// The exact width: `ui.measureText` rounds a box's width up to the
+    /// pixel, which, word by word, would wrap lines early, and at each
+    /// zoom differently.
+    fn width(ctx: *const anyopaque, text: []const u8, is_strong: bool) f32 {
+        const m: *const TextMeasure = @ptrCast(@alignCast(ctx));
+        const st = m.styles[@intFromBool(is_strong)];
+        if (!m.c.text_warmed) _ = ui.measureText(m.c, " ", st, null);
+        return m.c.text.width(text, st);
+    }
+};
+
+/// How many lines text shape `s` lays out into in its fonts, at its own
+/// size: for auto layout (`reflow.zig`).
+pub fn textLines(c: *ui.Context, s: *const document.Shape) usize {
+    const styles = textStyles(s.*, 1);
+    const m: TextMeasure = .{ .c = c, .styles = &styles };
+    const lines = text_layout.layout(c.alloc(), s.*, s.w, s.text_indent, m.measure()) catch return 0;
+    return lines.len;
+}
+
 const Painter = struct {
     c: *ui.Context,
     view: *const canvas.Canvas,
@@ -457,40 +507,16 @@ const Painter = struct {
         // `line_height` × size apart from the box's top, each anchored at
         // the left, middle or right of the box, the first moved by its
         // indent, and strong runs in their own weight.
-        const style: ui.TextStyle = .{
-            .size = size,
-            .color = if (s.fill) |f| color(f, s.opacity) else th.text.alpha(th.text.a * s.opacity),
-            .line_height = size * s.line_height,
-            .family = if (s.font_family.len > 0) s.font_family else null,
-            .css_weight = cssWeight(s.font_weight),
-            .italic = s.italic,
-            .tracking = s.letter_spacing * p.view.zoom,
-            // As CSS does once letters are spaced.
-            .ligatures = s.letter_spacing == 0,
-        };
-        var strong = style;
-        strong.css_weight = cssWeight(s.strong_weight);
-        if (s.strong_family.len > 0) strong.family = s.strong_family;
-        if (s.strong_size > 0) strong.size = s.strong_size * p.view.zoom;
-        const styles: [2]ui.TextStyle = .{ style, strong };
+        var styles = textStyles(s.*, p.view.zoom);
+        styles[0].color = if (s.fill) |f| color(f, s.opacity) else th.text.alpha(th.text.a * s.opacity);
+        styles[1].color = styles[0].color;
+        const style = styles[0];
+        const strong = styles[1];
         // Strong runs in a font or size of their own sit on the line's
         // baseline, as CSS aligns an inline element.
         const strong_dy = baselineOf(p.c, style) - baselineOf(p.c, strong);
-        const Measure = struct {
-            c: *ui.Context,
-            styles: *const [2]ui.TextStyle,
-            /// The exact width: `ui.measureText` rounds a box's width up
-            /// to the pixel, which, word by word, would wrap lines early,
-            /// and at each zoom differently.
-            fn width(ctx: *const anyopaque, text: []const u8, is_strong: bool) f32 {
-                const m: *const @This() = @ptrCast(@alignCast(ctx));
-                const st = m.styles[@intFromBool(is_strong)];
-                if (!m.c.text_warmed) _ = ui.measureText(m.c, " ", st, null);
-                return m.c.text.width(text, st);
-            }
-        };
-        const m: Measure = .{ .c = p.c, .styles = &styles };
-        const lines = text_layout.layout(p.c.alloc(), s.*, r.w, s.text_indent * p.view.zoom, .{ .ctx = &m, .width = Measure.width }) catch return;
+        const m: TextMeasure = .{ .c = p.c, .styles = &styles };
+        const lines = text_layout.layout(p.c.alloc(), s.*, r.w, s.text_indent * p.view.zoom, m.measure()) catch return;
         const anchor = switch (s.text_align) {
             .left => r.x,
             .center => r.x + r.w / 2,

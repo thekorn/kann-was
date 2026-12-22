@@ -10,6 +10,7 @@ const canvas = @import("canvas.zig");
 const storage = @import("storage.zig");
 const svg = @import("svg.zig");
 const render = @import("render.zig");
+const reflow_mod = @import("reflow.zig");
 const panels_mod = @import("panels.zig");
 const fig_import = @import("fig_import.zig");
 const git = @import("git.zig");
@@ -37,6 +38,9 @@ pub const App = struct {
     /// The authored structure of the design, which saving writes back.
     source: *storage.Source,
     cv: canvas.Canvas = .{},
+    /// How many lines each wrapping text lays out into, by what decides
+    /// it, for auto layout (`reflow.zig`), which runs every frame.
+    lines_cache: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     panels: panels_mod.Panels = .{},
     layers_open: bool = false,
     inspector_open: bool = false,
@@ -96,6 +100,7 @@ pub const App = struct {
         s.text_buf.deinit();
         s.changes.deinit(s.gpa);
         s.chat.deinit(s.gpa);
+        s.lines_cache.deinit(s.gpa);
         if (s.path) |p| s.gpa.free(p);
         if (s.import_name) |n| s.gpa.free(n);
         if (s.next_mode) |m| s.gpa.free(m);
@@ -150,6 +155,37 @@ pub const App = struct {
         return s.import_name orelse "Untitled";
     }
 
+    /// Lays out the frames with auto layout, as the fonts at hand set
+    /// their texts (`reflow.zig`).
+    fn reflow(s: *App, c: *ui.Context) void {
+        const Ctx = struct {
+            app: *App,
+            c: *ui.Context,
+            fn count(ctx: *const anyopaque, sh: *const document.Shape) usize {
+                const x: *const @This() = @ptrCast(@alignCast(ctx));
+                var h: std.hash.Wyhash = .init(0);
+                inline for (.{ "text", "font_family", "strong_family" }) |f| {
+                    h.update(@field(sh, f));
+                    h.update(&.{0});
+                }
+                inline for (.{ "w", "font_size", "font_weight", "letter_spacing", "line_height", "strong_weight", "strong_size", "text_indent" }) |f|
+                    h.update(std.mem.asBytes(&@field(sh, f)));
+                h.update(&.{ @intFromBool(sh.italic), @intFromEnum(sh.wrap_style) });
+                const key = h.final();
+                const cache = &x.app.lines_cache;
+                if (cache.get(key)) |n| return n;
+                const n = render.textLines(x.c, sh);
+                // Fonts only measure once text has been drawn.
+                if (!x.c.text_warmed) return n;
+                if (cache.count() > 1 << 16) cache.clearRetainingCapacity();
+                cache.put(x.app.gpa, key, @intCast(n)) catch {};
+                return n;
+            }
+        };
+        const ctx: Ctx = .{ .app = s, .c = c };
+        _ = reflow_mod.apply(&s.doc, c.alloc(), .{ .ctx = &ctx, .count = Ctx.count }) catch {};
+    }
+
     // ---- view -------------------------------------------------------------
 
     pub fn view(s: *App, c: *ui.Context) void {
@@ -163,6 +199,7 @@ pub const App = struct {
             defer s.gpa.free(m);
             s.switchMode(m);
         }
+        s.reflow(c);
         const root = ui.div(c).sizeFull().clip();
         defer root.end();
         s.keys(c);

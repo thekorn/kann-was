@@ -55,6 +55,7 @@ const WrapStyle = document.WrapStyle;
 const Id = document.Id;
 const path_data = @import("path.zig");
 const gradient = @import("gradient.zig");
+const reflow = @import("reflow.zig");
 
 pub const version: u32 = 2;
 
@@ -138,6 +139,7 @@ pub const Key = enum {
     shadow_y,
     shadow_blur,
     backdrop_blur,
+    reflow,
     fade_top,
     fade_bottom,
     fade_left,
@@ -181,7 +183,7 @@ pub const Key = enum {
             .@"align" => .text_align,
             .image_fit => .image_fit,
             .text_wrap_style => .wrap_style,
-            .visible, .locked, .clip, .italic, .stroke_round, .wrap => .boolean,
+            .visible, .locked, .clip, .italic, .stroke_round, .wrap, .reflow => .boolean,
             else => .number,
         };
     }
@@ -196,7 +198,7 @@ pub const Key = enum {
     /// The fields a layer of `kind` has, in the order they are written.
     pub fn fields(kind: Kind) []const Key {
         return switch (kind) {
-            .rect => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .backdrop_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
+            .rect => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .corner_radius, .clip, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .backdrop_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .reflow, .visible, .locked },
             .ellipse => &.{ .name, .left, .top, .width, .height, .fill, .gradient, .stroke, .stroke_width, .opacity, .image, .image_fit, .shadow, .shadow_x, .shadow_y, .shadow_blur, .fade_top, .fade_bottom, .fade_left, .fade_right, .visible, .locked },
             .text => &.{ .name, .left, .top, .width, .height, .contents, .font_family, .font_size, .font_weight, .italic, .strong_weight, .strong_family, .strong_size, .letter_spacing, .line_height, .text_indent, .wrap, .text_wrap_style, .@"align", .fill, .stroke, .stroke_width, .opacity, .visible, .locked },
             .vector => &.{ .name, .left, .top, .width, .height, .path, .fill, .stroke, .stroke_width, .stroke_dash, .stroke_gap, .stroke_round, .opacity, .shadow, .shadow_x, .shadow_y, .shadow_blur, .visible, .locked },
@@ -1001,6 +1003,7 @@ fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
         .shadow_y => .{ .number = s.shadow_y },
         .shadow_blur => .{ .number = s.shadow_blur },
         .backdrop_blur => .{ .number = s.backdrop_blur },
+        .reflow => .{ .boolean = s.reflow },
         .fade_top => .{ .number = s.fade_top },
         .fade_bottom => .{ .number = s.fade_bottom },
         .fade_left => .{ .number = s.fade_left },
@@ -1051,6 +1054,7 @@ fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
         .shadow_y = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_y).number else 4,
         .shadow_blur = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_blur).number else 12,
         .backdrop_blur = if (e.kind == .rect) resolved(src, c, .backdrop_blur).number else 0,
+        .reflow = if (e.kind == .rect) resolved(src, c, .reflow).boolean else false,
         .fade_top = if (Key.fade_top.allowed(e.kind)) resolved(src, c, .fade_top).number else 0,
         .fade_bottom = if (Key.fade_bottom.allowed(e.kind)) resolved(src, c, .fade_bottom).number else 0,
         .fade_left = if (Key.fade_left.allowed(e.kind)) resolved(src, c, .fade_left).number else 0,
@@ -1505,9 +1509,13 @@ const Merge = struct {
 pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error || Io.Writer.Error)!void {
     var tmp_state: std.heap.ArenaAllocator = .init(src.arena_state.child_allocator);
     defer tmp_state.deinit();
-    var m: Merge = .{ .src = src, .doc = doc, .tmp = tmp_state.allocator() };
+    // As the design places its layers, not where auto layout moved them.
+    var designed = doc.*;
+    const shapes = try reflow.designed(tmp_state.allocator(), doc.shapes.items);
+    designed.shapes = .fromOwnedSlice(shapes);
+    var m: Merge = .{ .src = src, .doc = &designed, .tmp = tmp_state.allocator() };
 
-    for (doc.shapes.items) |s| try m.addLayer(s);
+    for (shapes) |s| try m.addLayer(s);
     try m.syncArtboard();
 
     while (true) {
@@ -2527,6 +2535,62 @@ test "a mode gives tokens its values while the artboard names it, and saves back
     try testing.expectEqual(Color.hex(0xFFFFFF), r.shape("card", 0).fill.?);
     try testing.expectEqual(Color.hex(0x111111), r.shape("label", 0).fill.?);
     try testing.expectEqual(@as(f32, 120), r.shape("card", 0).w);
+}
+
+test "auto layout saves where the design places layers, and a move by hand from there" {
+    const text =
+        \\kannwas 2
+        \\
+        \\card = frame {
+        \\  left: 0,
+        \\  top: 100,
+        \\  width: 200,
+        \\  height: 60,
+        \\  reflow: true
+        \\
+        \\  title = text {
+        \\    left: 10,
+        \\    top: 10,
+        \\    width: 180,
+        \\    height: 20,
+        \\    contents: "A title",
+        \\    font-size: 20,
+        \\    line-height: 1,
+        \\    wrap: true
+        \\  }
+        \\
+        \\  byline = text {
+        \\    left: 10,
+        \\    top: 40,
+        \\    width: 180,
+        \\    height: 10,
+        \\    contents: "By",
+        \\    font-size: 10,
+        \\    line-height: 1
+        \\  }
+        \\}
+        \\
+    ;
+    var l = try Loaded.open(text, null);
+    defer l.deinit();
+    try testing.expect(l.shape("card", 0).reflow);
+    // The title takes a line more than its box holds, as in a wider font.
+    const two: reflow.Lines = .{ .ctx = undefined, .count = struct {
+        fn f(_: *const anyopaque, _: *const Shape) usize {
+            return 2;
+        }
+    }.f };
+    try testing.expect(try reflow.apply(&l.doc, testing.allocator, two));
+    try testing.expectEqual(@as(f32, 160), l.shape("byline", 0).y);
+    try testing.expectEqual(@as(f32, 80), l.shape("card", 0).h);
+    const bytes = try l.save();
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(text, bytes);
+
+    l.shape("byline", 0).y += 5;
+    const moved = try l.save();
+    defer testing.allocator.free(moved);
+    try expectContains(moved, "    top: 45,");
 }
 
 test "invalid references and unsupported constructs name their line" {

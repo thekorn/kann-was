@@ -149,6 +149,16 @@ pub const Shape = struct {
     fade_bottom: f32 = 0,
     fade_left: f32 = 0,
     fade_right: f32 = 0,
+    /// Rect only: when a text in the frame wraps into more or fewer lines
+    /// than its box holds, the layers below it move by as much and the
+    /// frame grows or shrinks with them, as content flows in CSS
+    /// (`reflow.zig`).
+    reflow: bool = false,
+    /// How far `reflow.zig` moved the shape down and made it taller than
+    /// the design places it. `x`, `y`, `w` and `h` are where it shows;
+    /// saving takes these off again, so the file keeps its own geometry.
+    flow_y: f32 = 0,
+    flow_h: f32 = 0,
     /// Hidden shapes are neither drawn nor hit.
     visible: bool = true,
     /// Locked shapes are drawn but not hit, so the canvas cannot grab them.

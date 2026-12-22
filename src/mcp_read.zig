@@ -404,6 +404,7 @@ fn writeField(c: *Ctx, s: Shape, key: Key, px: f32, py: f32) Ctx.Error!void {
         .shadow_y => try writeNumber(c, s.shadow_y),
         .shadow_blur => try writeNumber(c, s.shadow_blur),
         .backdrop_blur => try writeNumber(c, s.backdrop_blur),
+        .reflow => try c.jw.write(s.reflow),
         .fade_top => try writeNumber(c, s.fade_top),
         .fade_bottom => try writeNumber(c, s.fade_bottom),
         .fade_left => try writeNumber(c, s.fade_left),
