@@ -59,6 +59,7 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     // then made once a step, not once a frame. Exact once it rests.
     var at = view.*;
     var by: f32 = 1;
+    var fallback: ?canvas.Canvas = null;
     if (cache.zooming(c, view.zoom)) {
         // The step painted last while it is near enough, so a step is
         // drawn afresh only every few frames: scaled up a little blurred,
@@ -68,7 +69,26 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
         at.zoom = cache.step.?;
         by = view.zoom / at.zoom;
         at.pan = view.pan.scale(1 / by);
-    } else cache.rested = view.*;
+        cache.settling = 0;
+        cache.last_step = at.zoom;
+    } else {
+        // At rest after a zoom, pictures are made at their new sizes, a few
+        // a frame, and NanoUI leaves out those it hasn't made yet: until a
+        // frame draws them all, each is drawn first as the moving zoom drew
+        // it, under its new one, so none blinks out. Decided once a frame,
+        // whichever of its builds this is.
+        if (cache.decided != c.frame) {
+            cache.decided = c.frame;
+            const moved = if (cache.rested) |was| was.zoom != view.zoom else false;
+            const missing = cache.settling == 0 or c.text.images.skipped;
+            cache.settling = if (moved and missing and cache.settling < max_settling) cache.settling + 1 else 0;
+            if (cache.settling == 0) cache.rested = view.*;
+        }
+        if (cache.settling > 0) {
+            fallback = cache.rested;
+            c.frameIn(0);
+        }
+    }
     const screen: ui.Rect = .{ .w = c.size.w / by, .h = c.size.h / by };
     // As large as the screen is at that step, so what it holds fills the
     // window once scaled.
@@ -77,7 +97,7 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     const window = if (c.rects.get(root.id())) |r| r else ui.Rect{};
     // About the canvas's top left.
     if (by != 1) c.node(scaled.index).style.transform = .{ .a = by, .d = by, .e = window.x * (1 - by), .f = window.y * (1 - by) };
-    var p: Painter = .{ .c = c, .doc = doc, .view = &at, .cache = cache, .px = 1 / c.scale, .screen = screen, .visible = screen, .rough = by != 1, .window = .{ .x = window.x, .y = window.y } };
+    var p: Painter = .{ .c = c, .doc = doc, .view = &at, .cache = cache, .px = 1 / c.scale, .screen = screen, .visible = screen, .rough = by != 1, .fallback = fallback, .window = .{ .x = window.x, .y = window.y } };
 
     p.artboard(doc, th);
     // Out of memory: nothing is clipped this frame.
@@ -113,6 +133,10 @@ fn zoomStep(zoom: f32) f32 {
 
 /// How long the zoom rests before it is painted exactly, in seconds.
 const zoom_rest = 0.15;
+
+/// Frames at rest that draw pictures as the moving zoom did under their
+/// new sizes, at most, should some never be made.
+const max_settling = 30;
 
 const transparent: ui.Color = .{ .a = 0 };
 
@@ -214,6 +238,13 @@ pub const Cache = struct {
     /// The view painted last at rest, exactly: a moving zoom asks for
     /// pictures at the sizes they were drawn at then.
     rested: ?canvas.Canvas = null,
+    /// Frames since the zoom came to rest whose pictures are still being
+    /// made at their new sizes; 0 once they are.
+    settling: u8 = 0,
+    /// The frame `settling` was last decided in.
+    decided: u64 = std.math.maxInt(u64),
+    /// The zoom step a moving zoom was painted at last.
+    last_step: f32 = 1,
 
     const Picture = struct {
         /// The length of the URL and the hash of its end, which tell it from
@@ -341,6 +372,9 @@ const Painter = struct {
     /// Painted for a moving zoom: text is placed by its widths at its own
     /// size, not measured again at this one.
     rough: bool = false,
+    /// The view the moving zoom sized pictures by, while they are being
+    /// made at their sizes at rest: drawn so under them meanwhile.
+    fallback: ?canvas.Canvas = null,
     /// The canvas's top left in the window, which transforms are about.
     window: ui.Point = .{},
 
@@ -608,14 +642,20 @@ const Painter = struct {
         const screen: ui.Rect = .{ .x = r.x + p.origin.x, .y = r.y + p.origin.y, .w = r.w, .h = r.h };
         if (intersect(screen, p.visible).w <= 0 or r.w < 1 or r.h < 1) return true;
         const pic = p.cache.picture(s.image) orelse return false;
-        const key = pic.key;
-        const bytes = pic.bytes;
-        const size = ui.imageSize(p.c, key, bytes) orelse return false;
+        const size = ui.imageSize(p.c, pic.key, pic.bytes) orelse return false;
         const fill = color(s.fill, s.opacity);
         if (fill.a > 0) {
             if (s.fades()) p.fadedFill(s, r, if (s.kind == .rect) radius else 0) else quad(p.layer(), r, fill, transparent, 0, radius);
         }
         if (s.gradient.len > 0) p.gradients(s, r);
+        if (p.rough) return p.picture(s, r, radius, pic, size, p.cache.rested);
+        if (p.fallback) |was| _ = p.picture(s, r, radius, pic, size, was);
+        return p.picture(s, r, radius, pic, size, null);
+    }
+
+    /// The picture `pic` of `s` onto its box `r`, at its size there, or
+    /// sized as at the zoom of `rest_view` and scaled onto the box.
+    fn picture(p: *Painter, s: *const document.Shape, r: ui.Rect, radius: f32, pic: Cache.Picture, size: ui.Size, rest_view: ?canvas.Canvas) bool {
         // NanoUI decodes a picture again for every size it is asked at. So
         // while the zoom moves, the picture is asked for at the size it was
         // drawn at when the zoom last rested, scaled by `k` onto its box,
@@ -623,20 +663,22 @@ const Painter = struct {
         // octaves from that zoom, sized by the shape alone.
         var b = r;
         var k: f32 = 1;
-        if (p.rough) if (p.cache.rested) |rest| {
-            const ratio = p.view.zoom / rest.zoom;
+        if (rest_view) |rest| {
+            // Decided by the zoom step the moving zoom was painted at last,
+            // so that under a picture at rest it is the one it drew.
+            const ratio = p.cache.last_step / rest.zoom;
             if (ratio >= 0.25 and ratio <= 2) {
                 const was = p.snapRect(upright(rest.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h })));
                 b.w = was.w;
                 b.h = was.h;
-                k = ratio;
+                k = p.view.zoom / rest.zoom;
             } else {
                 const at = rest.zoom * std.math.exp2(@ceil(std.math.log2(ratio) - 1e-3));
                 k = p.view.zoom / at;
                 b.w = @max(p.px, @round(@abs(s.w) * at / p.px) * p.px);
                 b.h = @max(p.px, @round(@abs(s.h) * at / p.px) * p.px);
             }
-        };
+        }
         const ia = size.w / @max(size.h, 1);
         const ba = b.w / @max(b.h, 1e-3);
         var part: [4]f32 = .{ 0, 0, 1, 1 };
@@ -674,8 +716,8 @@ const Painter = struct {
             p.c.node(holder.index).style.transform = .{ .a = k, .d = k, .e = ax * (1 - k), .f = ay * (1 - k) };
         }
         return ui.image(p.c, .{
-            .key = key,
-            .bytes = bytes,
+            .key = pic.key,
+            .bytes = pic.bytes,
             .box = .{ .w = b.w, .h = b.h },
             .radius = if (s.image_fit == .contain) 0 else radius / k,
             .opacity = std.math.clamp(s.opacity, 0, 1),
@@ -1433,4 +1475,60 @@ test "a moving zoom draws a picture in a frame that clips, scaled from another s
         for ([_][2]f32{ .{ 96, 110 }, .{ 224, 110 }, .{ 160, 76 }, .{ 160, 144 } }) |out|
             try testing.expect(near(pixel(moving, t.scale, out[0] * z, out[1] * z), 0xFFFFFF));
     }
+}
+
+test "pictures stay drawn while the zoom comes to rest and they are made at their exact size" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 400;
+    doc.height = 300;
+    doc.background = .hex(0xFFFFFF);
+    // More pictures than NanoUI decodes in one frame, each of its own.
+    const urls = [_][]const u8{
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PQQkAAAgAsetfWiP4FgYrsGqeExAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA4LMf88OL0EKXAAAAAAElFTkSuQmCC",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PQQkAAAgAsesfWozgWxiswKp5TkBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEDgsMFe4OKZuaxdAAAAAElFTkSuQmCC",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgAsevfWTCCb2GwAqvmOQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQGBwwK6wNDiEb5N8gAAAABJRU5ErkJggg==",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgAseuf2YcRfAuDFVg1zwkICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHBa0IsDiJw7QhAAAAABJRU5ErkJggg==",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgAsetf2Y8RfAuDFVg1zwkICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHBathLDidCjvKwAAAABJRU5ErkJggg==",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgAsesf2ZcRfAuDFVg1zwkICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHBam5qDivH2JCgAAAABJRU5ErkJggg==",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgAsevf2J8RfAuDFVg1zwkICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHBagSJDiSfiFDQAAAABJRU5ErkJggg==",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgAseuf2KcRfAuDFVg1zwkICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHBaZqoDilQmDWQAAAABJRU5ErkJggg==",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgAsetf2K8RfAuDFVg1zwkICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHBaTDHDivwDczAAAAABJRU5ErkJggg==",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgAsesf2LcRfAuDFVg1zwkICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHBaMbmDiqC56JQAAAABJRU5ErkJggg==",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgAsevf178RfAuDFVg1zwkICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHBaF0FDiyTzhrgAAAABJRU5ErkJggg==",
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgAseuf1wBG8C0MVmDVPCcgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgcFh/MkDivykRQQAAAABJRU5ErkJggg==",
+    };
+    for (urls, 0..) |url, i| {
+        const x: f32 = @floatFromInt(20 + (i % 6) * 60);
+        const y: f32 = @floatFromInt(20 + (i / 6) * 60);
+        _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = x, .y = y, .w = 40, .h = 40, .image = url });
+    }
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 400, .height = 300 });
+    defer t.deinit();
+    s.cam.zoom = 0.5;
+    t.settle(0.5);
+    t.advance(0.3);
+
+    // Zoomed in a few frames, then left to rest: every frame shows every
+    // picture, through the frames that make them at the new size.
+    var frames: usize = 0;
+    while (frames < 40) : (frames += 1) {
+        if (frames < 5) s.cam.zoom *= 1.07;
+        t.frame();
+        const shot = try t.render(gpa);
+        defer shot.deinit(gpa);
+        const z = s.cam.zoom;
+        for (0..urls.len) |i| {
+            const x: f32 = @floatFromInt(20 + (i % 6) * 60 + 20);
+            const y: f32 = @floatFromInt(20 + (i / 6) * 60 + 20);
+            try testing.expect(!near(pixel(shot, t.scale, x * z, y * z), 0xFFFFFF));
+        }
+    }
+    // Then each only at its new size, sharp.
+    try testing.expect(s.cache.step == null and s.cache.settling == 0);
 }
