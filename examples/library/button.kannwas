@@ -1,0 +1,35 @@
+kannwas 2
+
+// Buttons, in a file of their own. Paths are relative to this file.
+import "tokens.kannwas"
+
+artboard {width: 400, height: 96, background: colors.paper}
+
+// A pill button. Other files place it as `name = frame : Button.button`.
+export button = frame {
+  left: 24,
+  top: 24,
+  width: 160,
+  height: 48,
+  fill: colors.ink,
+  corner-radius: sizes.pill
+
+  label = text {
+    top: 14,
+    width: 160,
+    height: 20,
+    contents: "Button",
+    font-size: 16,
+    align: .center,
+    fill: colors.paper
+  }
+}
+
+// The quiet variant is an instance of the button in the same file.
+export quiet = frame : button {
+  left: 216,
+  fill: none,
+  stroke: colors.muted,
+  stroke-width: 1
+  label {fill: colors.ink}
+}

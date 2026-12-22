@@ -1,0 +1,44 @@
+kannwas 2
+
+// Shared tokens: every file that imports this one can use what it exports.
+export colors = tokens {
+  paper: #F5F1EA,
+  card: #FFFFFF,
+  ink: #1F1B16,
+  muted: #6B645A,
+  coral: #FF6B4A,
+  accent: coral
+}
+
+export sizes = tokens {
+  pill: 24,
+  radius: 16
+}
+
+// A dark mode for every design that imports these tokens.
+export dark = mode {
+  colors.paper: #14110E,
+  colors.card: #26211C,
+  colors.ink: #F5F1EA,
+  colors.muted: #A39C91
+}
+
+artboard {width: 320, height: 120, background: colors.paper}
+
+swatch-ink = frame {
+  left: 24,
+  top: 24,
+  width: 72,
+  height: 72,
+  fill: colors.ink,
+  corner-radius: sizes.radius
+}
+
+swatch-accent = frame {
+  left: 120,
+  top: 24,
+  width: 72,
+  height: 72,
+  fill: colors.accent,
+  corner-radius: sizes.radius
+}

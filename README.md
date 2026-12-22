@@ -172,7 +172,31 @@ A frame with `reflow: true` has auto layout: its content flows as in CSS. A wrap
 
 The editor still works on a flat list of layers, so saving merges your edits back into that structure. A field you change is written where it belongs: on the instance when you edit an instance, or on the component, which every instance that doesn't override the field follows on reopen. Fields you don't touch keep their token references. A deleted layer that instances still need is kept hidden instead of removed. A deleted frame passes its children up, and a deleted instance turns its remaining parts into plain layers. New layers go inside their frame, or at the top level.
 
-The editor refuses any file it couldn't save without losing something, and names the line and the reason. That includes unknown or circular references, values of the wrong type, and Elyx constructs it can't keep yet, such as `import`, `@variants` or `padding`. It also refuses a file whose first line names another format version, and keeps the open design. New, blank and example designs save in the same format.
+The editor refuses any file it couldn't save without losing something, and names the line and the reason. That includes unknown or circular references, values of the wrong type, and Elyx constructs it can't keep yet, such as `@variants` or `padding`. It also refuses a file whose first line names another format version, and keeps the open design. New, blank and example designs save in the same format.
+
+### Splitting a design into files
+
+A design can import other `.kannwas` files, so tokens and components live in files of their own, as in a component library's source, and one board brings them together. `examples/dialog.kannwas` builds a dialog from `examples/library/tokens.kannwas` and `examples/library/button.kannwas`:
+
+```text
+import "library/tokens.kannwas"
+import "library/button.kannwas" as Button
+
+discard = frame : Button.button {
+  left: 208,
+  label {contents: "Discard"}
+}
+title = text {contents: "Discard changes?", fill: colors.ink}
+```
+
+- **What a file shares:** only what it marks `export`: components, token groups and modes. Its other layers and tokens stay private.
+- **Names:** with `as Button`, a file's exports are `Button.button` and `Button.colors.ink`. Without `as`, they keep their own names, such as `colors.ink`. A file sees only the files it imports itself, not what those import in turn. One name for two things in a file is an error, whether declared, an alias or brought in by an import.
+- **Paths:** relative to the importing file, with `/` between folders, and `..` to go up: `button.kannwas` in `library/` imports `tokens.kannwas` beside it. A file imported along several paths is read once.
+- **Drawing:** importing draws nothing. A file's own layers draw only when that file is open, so each file still opens and edits on its own, with its own artboard. A board places what it imports as instances, and an instance's override blocks reach the children of an imported component by their names.
+- **Modes:** a design's modes are its own plus the exported modes of every file it imports, directly or through other files. Modes of one name are one mode, so a token file can define `dark` for its tokens and the board's Mode switch lists `dark` once. Two modes of one name may not set the same token.
+- **Saving:** saving writes only the open file. Edits to an imported component's parts become override blocks in the open file, and the imported files never change. To change a component everywhere, open its file.
+
+The editor refuses a design whose imports it can't read, and names the file and line: a missing file, a file that imports itself through others, or a name used twice. The web editor can't read other files, so it refuses designs that import any.
 
 ## Importing Figma files
 

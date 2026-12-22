@@ -211,27 +211,53 @@ test "a design saves, reopens and exports as SVG" {
 test "the example designs open and save back unchanged" {
     const storage = @import("storage.zig");
     const io = std.testing.io;
-    var dir = try std.Io.Dir.cwd().openDir(io, "examples", .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
     var count: usize = 0;
-    while (try it.next(io)) |entry| {
-        if (!std.mem.endsWith(u8, entry.name, storage.extension)) continue;
-        count += 1;
-        const bytes = try dir.readFileAlloc(io, entry.name, gpa, .limited(storage.max_file_bytes));
-        defer gpa.free(bytes);
-        var diag: storage.Diagnostics = .{};
-        var o = storage.open(gpa, bytes, &diag) catch |e| {
-            std.debug.print("{s}: line {d} {s}\n", .{ entry.name, diag.line, diag.subject() });
-            return e;
-        };
-        defer o.deinit();
-        var out: std.Io.Writer.Allocating = .init(gpa);
-        defer out.deinit();
-        try storage.save(&o.doc, o.source, &out.writer);
-        try std.testing.expectEqualStrings(bytes, out.written());
+    // library/ holds the files dialog.kannwas imports; each opens on its own.
+    for ([_][]const u8{ "examples", "examples/library" }) |folder| {
+        var dir = try std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, storage.extension)) continue;
+            count += 1;
+            const path = try std.fs.path.join(gpa, &.{ folder, entry.name });
+            defer gpa.free(path);
+            const bytes = try dir.readFileAlloc(io, entry.name, gpa, .limited(storage.max_file_bytes));
+            defer gpa.free(bytes);
+            var diag: storage.Diagnostics = .{};
+            var o = storage.openFile(io, gpa, path, &diag) catch |e| {
+                std.debug.print("{s}: {s} line {d} {s}\n", .{ path, diag.file(), diag.line, diag.subject() });
+                return e;
+            };
+            defer o.deinit();
+            var out: std.Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            try storage.save(&o.doc, o.source, &out.writer);
+            try std.testing.expectEqualStrings(bytes, out.written());
+        }
     }
-    try std.testing.expect(count >= 2);
+    try std.testing.expect(count >= 5);
+}
+
+test "a design that imports files opens and switches modes in the editor" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    state.openPath("examples/dialog.kannwas");
+    try std.testing.expectEqualStrings("Opened dialog.kannwas", state.status_buf[0..state.status_len]);
+    // The library's dark mode, listed and applied through the reopen.
+    const modes = try state.source.modes(gpa);
+    defer gpa.free(modes);
+    try std.testing.expectEqual(@as(usize, 1), modes.len);
+    try std.testing.expectEqualStrings("dark", modes[0]);
+    const Color = document.Color;
+    try std.testing.expectEqual(Color.hex(0xF5F1EA), state.doc.background.?);
+    state.switchMode("dark");
+    try std.testing.expectEqualStrings("Showing dark", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqual(Color.hex(0x14110E), state.doc.background.?);
+    // Inside the imported button too.
+    try std.testing.expectEqual(Color.hex(0xF5F1EA), state.doc.find(try named(&state, "discard")).?.fill.?);
+    state.switchMode("");
+    try std.testing.expectEqual(Color.hex(0x1F1B16), state.doc.find(try named(&state, "discard")).?.fill.?);
 }
 
 test "the example Figma file imports" {

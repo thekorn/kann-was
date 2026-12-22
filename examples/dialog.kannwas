@@ -1,0 +1,50 @@
+kannwas 2
+
+// A dialog built from files in library/. The tokens come in by their own
+// names; the buttons by the alias Button.
+import "library/tokens.kannwas"
+import "library/button.kannwas" as Button
+
+artboard {width: 640, height: 400, background: colors.paper}
+
+dialog = frame {
+  left: 120,
+  top: 80,
+  width: 400,
+  height: 240,
+  fill: colors.card,
+  corner-radius: sizes.radius
+
+  title = text {
+    left: 32,
+    top: 32,
+    width: 336,
+    height: 28,
+    contents: "Discard changes?",
+    font-size: 24,
+    fill: colors.ink
+  }
+
+  body = text {
+    left: 32,
+    top: 76,
+    width: 336,
+    height: 40,
+    contents: "Your edits since the last save will be lost.",
+    font-size: 16,
+    fill: colors.muted
+  }
+
+  // Instances list what differs, here the labels.
+  cancel = frame : Button.quiet {
+    left: 32,
+    top: 160
+    label {contents: "Keep editing"}
+  }
+
+  discard = frame : Button.button {
+    left: 208,
+    top: 160
+    label {contents: "Discard"}
+  }
+}
