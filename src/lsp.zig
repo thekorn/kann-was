@@ -11,7 +11,7 @@
 //! - go to definition and find references for tokens, groups and layers;
 //! - diagnostics: every unknown reference and missing value, or else the
 //!   first error the editor itself reports when it opens the file;
-//! - an outline of groups, tokens and layers.
+//! - an outline of groups, tokens, pages and layers.
 //!
 //! The analysis here is separate from `source.zig` because it must keep going
 //! through half-typed text: it never fails, and it records byte ranges.
@@ -56,13 +56,18 @@ const Lexeme = struct {
     span: Span,
 };
 
-const What = enum { artboard, group, layer, override };
+const What = enum { artboard, group, layer, override, page };
 
-/// A block in the file: the artboard, a token group, a layer or an
-/// override block. Blocks without a closing brace run to the end of the text.
+/// A block in the file: the artboard, a token group, a layer, an override
+/// block or a page. Blocks without a closing brace run to the end of the text.
 const Node = struct {
     what: What,
+    /// The keyword for the artboard and pages.
     name: Span,
+    /// A page's title, with its quotes.
+    title: ?Span = null,
+    /// The page a top-level artboard or layer sits in.
+    page: ?*Node = null,
     /// null for groups, the artboard, overrides and half-typed layers.
     kind: ?Kind = null,
     kind_span: ?Span = null,
@@ -77,11 +82,13 @@ const Node = struct {
     open: u32 = 0,
     close: u32 = 0,
     props: std.ArrayList(*Prop) = .empty,
+    /// Child layers and overrides, or a page's artboard and layers, which
+    /// are top-level items too.
     children: std.ArrayList(*Node) = .empty,
 
     /// From the name to the closing brace.
     fn extent(n: *const Node, len: usize) Span {
-        const end: u32 = if (n.has_body) @intCast(@min(n.close + 1, len)) else n.name.end;
+        const end: u32 = if (n.has_body) @intCast(@min(n.close + 1, len)) else (n.title orelse n.name).end;
         return .{ .start = n.name.start, .end = end };
     }
 };
@@ -192,6 +199,8 @@ pub const Analysis = struct {
     comments: std.ArrayList(Span) = .empty,
     lines: std.ArrayList(u32) = .empty,
     items: std.ArrayList(*Node) = .empty,
+    /// `page "…" { … }` blocks. What they hold is in `items`.
+    pages: std.ArrayList(*Node) = .empty,
     props: std.ArrayList(*Prop) = .empty,
     occurrences: std.ArrayList(Occurrence) = .empty,
     /// The aliases of `import "…" as Alias`.
@@ -530,6 +539,8 @@ pub const Analysis = struct {
     fn link(an: *Analysis, n: *Node) Allocator.Error!void {
         switch (n.what) {
             .artboard => try an.add(n.name, .{ .keyword = "artboard" }, false),
+            // Pages are not items; what they hold is.
+            .page => {},
             .group => try an.add(n.name, .{ .group = n }, true),
             .layer => {
                 try an.add(n.name, .{ .layer = n }, true);
@@ -626,7 +637,14 @@ pub const Analysis = struct {
         return best;
     }
 
-    /// The innermost block whose body holds `pos`.
+    /// The page whose body holds `pos`.
+    fn pageAt(an: *const Analysis, pos: u32) ?*Node {
+        for (an.pages.items) |pg| if (pg.has_body and pg.open <= pos and pos <= pg.close) return pg;
+        return null;
+    }
+
+    /// The innermost block whose body holds `pos`; null at the top level
+    /// and directly in a page.
     fn blockAt(an: *const Analysis, pos: u32) ?*Node {
         var list = an.items.items;
         var found: ?*Node = null;
@@ -744,9 +762,34 @@ const Parser = struct {
     }
 
     fn parseTop(p: *Parser) Allocator.Error!void {
+        const a = p.an.a;
+        // The page whose body the items are in.
+        var page: ?*Node = null;
         while (p.peek(0)) |t| {
+            if (t.tag == .r_brace) if (page) |pg| {
+                pg.close = t.span.start;
+                page = null;
+            };
             if (t.tag != .ident) {
                 p.i += 1;
+                continue;
+            }
+            // `page "Title" { … }`; `page = …` is a layer named page.
+            if (std.mem.eql(u8, p.text(t), "page") and p.isTag(1, .string)) {
+                try p.an.add(t.span, .{ .keyword = "page" }, false);
+                const pg = try p.node(.{ .what = .page, .name = t.span, .title = p.peek(1).?.span });
+                try p.an.pages.append(a, pg);
+                p.i += 2;
+                // Pages don't nest: a page left open ends at the next one.
+                if (page) |open| open.close = t.span.start -| 1;
+                page = null;
+                if (p.isTag(0, .l_brace)) {
+                    pg.has_body = true;
+                    pg.open = p.peek(0).?.span.end;
+                    pg.close = p.an.base + @as(u32, @intCast(p.an.text.len));
+                    page = pg;
+                    p.i += 1;
+                }
                 continue;
             }
             if (std.mem.eql(u8, p.text(t), "import") and p.isTag(1, .string)) {
@@ -763,10 +806,10 @@ const Parser = struct {
                 continue;
             }
             if (std.mem.eql(u8, p.text(t), "artboard") and p.isTag(1, .l_brace)) {
-                const n = try p.node(.{ .what = .artboard, .name = t.span });
+                const n = try p.node(.{ .what = .artboard, .name = t.span, .page = page });
                 p.i += 1;
                 try p.body(n);
-                try p.an.items.append(p.an.a, n);
+                try p.item(n);
                 continue;
             }
             var name = t;
@@ -788,16 +831,23 @@ const Parser = struct {
             } else null else null;
             if (group_word) |word| {
                 try p.an.add(kind.?.span, .{ .keyword = word }, false);
-                const n = try p.node(.{ .what = .group, .name = name.span, .exported = exported, .mode = std.mem.eql(u8, word, "mode") });
+                const n = try p.node(.{ .what = .group, .name = name.span, .exported = exported, .mode = std.mem.eql(u8, word, "mode"), .page = page });
                 p.i += 1;
                 if (p.isTag(0, .l_brace)) try p.body(n);
-                try p.an.items.append(p.an.a, n);
+                try p.item(n);
             } else {
                 const n = try p.layer(name, null);
                 n.exported = exported;
-                try p.an.items.append(p.an.a, n);
+                n.page = page;
+                try p.item(n);
             }
         }
+    }
+
+    /// Adds a top-level item, and to its page.
+    fn item(p: *Parser, n: *Node) Allocator.Error!void {
+        try p.an.items.append(p.an.a, n);
+        if (n.page) |pg| try pg.children.append(p.an.a, n);
     }
 
     /// Parses `kind [: base] { body }` after `name =`.
@@ -1103,7 +1153,8 @@ fn keywordDoc(s: []const u8) ?[]const u8 {
         .{ "text", "A text layer: `contents`, `font-family`, `font-size`, `font-weight` and `align`." },
         .{ "vector", "A shape drawn by a `path`: an icon, a curve or a line." },
         .{ "tokens", "A token group: named colors, numbers and strings that properties refer to as `group.token`. A token may alias another token of the group by its bare name." },
-        .{ "artboard", "The page: `width`, `height`, `background` and the `mode` it is drawn in." },
+        .{ "artboard", "The canvas: `width`, `height`, `background` and the `mode` it is drawn in. In a file with pages, each page's artboard sets its canvas, and a top-level artboard sets only the file-wide `mode`." },
+        .{ "page", "A page with its own canvas: `page \"Title\" { … }` holds an `artboard` and layers. Imports, token groups and modes stay at the top level, shared by every page, and layer names are unique across pages." },
         .{ "mode", "A mode, such as dark: the tokens it names as `group.token` take the values it gives them while `mode` on the artboard names it." },
         .{ "export", "Marks a component, token group or mode as public: files that import this one can use it." },
         .{ "import", "Brings in another `.kw` file, by its path relative to this one. With `as Alias`, use its exported names as `Alias.name`; without, by their own names." },
@@ -1432,12 +1483,17 @@ pub const Features = struct {
             std.mem.findScalar(u8, an.text[prev.?.span.end..c.start], '\n') == null) return c.out.items;
 
         const b = block orelse {
-            try c.snippet("artboard", "artboard {width: ${1:1280}, height: ${2:800}}", "the page size and background");
+            const page = an.pageAt(c.start);
+            if (page == null and an.pages.items.len > 0)
+                try c.snippet("artboard", "artboard {mode: \"${1:dark}\"}", "the file-wide mode")
+            else
+                try c.snippet("artboard", "artboard {width: ${1:1280}, height: ${2:800}}", "the page size and background");
             try c.word("export", item_kind.keyword, "public component or token group", null);
+            if (page == null) try c.snippet("page", "page \"${1:Page}\" {\n  artboard {width: ${2:1280}, height: ${3:800}}\n  $0\n}", "a page with its own canvas");
             return c.out.items;
         };
         switch (b.what) {
-            .group => {},
+            .group, .page => {},
             .artboard => try c.keys(b, null),
             .layer, .override => {
                 const layer = an.layerOf(b);
@@ -1504,7 +1560,15 @@ pub const Features = struct {
     // ---- outline
 
     pub fn symbols(f: Features) Allocator.Error![]DocumentSymbol {
-        return f.symbolList(f.an.items.items);
+        // Pages in place of the items they hold, in file order.
+        var top: std.ArrayList(*Node) = .empty;
+        var pages = f.an.pages.items;
+        for (f.an.items.items) |n| {
+            while (pages.len > 0 and pages[0].name.start < n.name.start) : (pages = pages[1..]) try top.append(f.a(), pages[0]);
+            if (n.page == null) try top.append(f.a(), n);
+        }
+        try top.appendSlice(f.a(), pages);
+        return f.symbolList(top.items);
     }
 
     fn symbolList(f: Features, nodes: []const *Node) Allocator.Error![]DocumentSymbol {
@@ -1515,6 +1579,7 @@ pub const Features = struct {
             var detail: ?[]const u8 = null;
             const kind: u8 = switch (n.what) {
                 .artboard => 19, // object
+                .page => 2, // module
                 .override => 7, // property
                 .group => blk: {
                     var list: std.ArrayList(DocumentSymbol) = .empty;
@@ -1539,12 +1604,14 @@ pub const Features = struct {
                     break :blk if (n.parent == null) 5 else 19; // class or object
                 },
             };
+            const title = if (n.title) |t| an.slice(t) else "";
             try out.append(f.a(), .{
-                .name = an.slice(n.name),
+                // A page by its title, without quotes.
+                .name = if (n.title == null) an.slice(n.name) else std.mem.trim(u8, title, "\""),
                 .detail = detail,
                 .kind = kind,
                 .range = an.range(n.extent(an.text.len)),
-                .selection_range = an.range(n.name),
+                .selection_range = an.range(n.title orelse n.name),
                 .children = children,
             });
         }
@@ -1708,6 +1775,10 @@ const Completer = struct {
         const an = c.f.an;
         for (std.enums.values(Key)) |k| {
             if ((k == .background or k == .mode) and b.what != .artboard) continue;
+            // The mode is file-wide: a page's artboard can't set it, and in
+            // a file with pages the top-level artboard sets only the mode.
+            if (b.what == .artboard and k == .mode and b.page != null) continue;
+            if (b.what == .artboard and k != .mode and b.page == null and an.pages.items.len > 0) continue;
             if (b.what == .artboard and !k.allowed(null)) continue;
             if (b.what != .artboard) if (kind) |kk| if (!k.allowed(kk)) continue;
             for (b.props.items) |p| {
@@ -2173,8 +2244,13 @@ fn has(labels: []const []const u8, want: []const u8) bool {
 }
 
 fn insertAt(a: Allocator, after: []const u8, insert: []const u8) ![]const u8 {
-    const i = std.mem.find(u8, sample, after).? + after.len;
-    return std.mem.concat(a, u8, &.{ sample[0..i], insert, sample[i..] });
+    return insertIn(a, sample, after, insert);
+}
+
+/// `text` with `insert` after the first `after`.
+fn insertIn(a: Allocator, text: []const u8, after: []const u8, insert: []const u8) ![]const u8 {
+    const i = std.mem.find(u8, text, after).? + after.len;
+    return std.mem.concat(a, u8, &.{ text[0..i], insert, text[i..] });
 }
 
 test "completion offers what fits where the cursor is in half-typed text" {
@@ -2412,14 +2488,82 @@ test "the outline nests tokens under groups and children under layers" {
     try testing.expectEqual(Position{ .line = 10, .character = 10 }, s[4].range.end);
 }
 
+test "pages hold their artboard and layers, which share one namespace" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text =
+        \\kannwas 2
+        \\colors = tokens {ink: #111111}
+        \\dark = mode {colors.ink: #EEEEEE}
+        \\artboard {mode: "dark"}
+        \\page "Sign in" {
+        \\  artboard {width: 100, height: 80}
+        \\  export button = frame {fill: colors.ink}
+        \\}
+        \\page "Dialog" {
+        \\  ok = frame : button {}
+        \\}
+        \\page "Empty" {}
+        \\
+    ;
+    const f = try features(a, text);
+    const s = try f.symbols();
+    // Pages stand in place of what they hold, in file order.
+    try testing.expectEqual(6, s.len);
+    try testing.expectEqualStrings("colors", s[0].name);
+    try testing.expectEqualStrings("dark", s[1].name);
+    try testing.expectEqualStrings("artboard", s[2].name);
+    try testing.expectEqualStrings("Sign in", s[3].name);
+    try testing.expectEqual(2, s[3].kind);
+    try testing.expectEqual(Range{ .start = .{ .line = 4, .character = 0 }, .end = .{ .line = 7, .character = 1 } }, s[3].range);
+    try testing.expectEqual(Range{ .start = .{ .line = 4, .character = 5 }, .end = .{ .line = 4, .character = 14 } }, s[3].selection_range);
+    try testing.expectEqual(2, s[3].children.len);
+    try testing.expectEqualStrings("artboard", s[3].children[0].name);
+    try testing.expectEqualStrings("button", s[3].children[1].name);
+    // A page's layers are top-level layers: components, not children.
+    try testing.expectEqual(5, s[3].children[1].kind);
+    try testing.expectEqualStrings("Dialog", s[4].name);
+    try testing.expectEqualStrings("frame : button", s[4].children[0].detail.?);
+    try testing.expectEqualStrings("Empty", s[5].name);
+    try testing.expectEqual(0, s[5].children.len);
+
+    // An instance names a component on another page, and the token it
+    // uses is the file's.
+    try expectLocations(f, "button", &.{6}, &.{f.definition(@intCast(std.mem.find(u8, text, ": button").? + 2)).?});
+    try expectLocations(f, "ink", &.{1}, &.{f.definition(@intCast(std.mem.find(u8, text, "fill: colors.ink").? + 13)).?});
+    try testing.expectEqualStrings(keywordDoc("page").?, (try hoverOn(a, text, "page \"Dialog", 0)).?);
+
+    // In a page: its artboard and layers, but no page inside it.
+    try expectLabels(&.{ "artboard", "export" }, try labelsAt(a, try insertIn(a, text, "page \"Dialog\" {", "\n  |")));
+    try testing.expectEqualStrings(
+        "artboard {width: ${1:1280}, height: ${2:800}}",
+        itemNamed(try itemsAt(a, try insertIn(a, text, "page \"Dialog\" {", "\n  |"), false), "artboard").?.text_edit.new_text,
+    );
+    // Between pages: another page, or the artboard with the file-wide mode.
+    const top = try itemsAt(a, text ++ "|", false);
+    try testing.expectEqual(3, top.len);
+    try testing.expectEqualStrings("artboard {mode: \"${1:dark}\"}", itemNamed(top, "artboard").?.text_edit.new_text);
+    try testing.expectEqualStrings("page \"${1:Page}\" {\n  artboard {width: ${2:1280}, height: ${3:800}}\n  $0\n}", itemNamed(top, "page").?.text_edit.new_text);
+    // A page's artboard sets its canvas, not the mode; the top-level one
+    // sets only the mode.
+    const canvas = try labelsAt(a, try insertIn(a, text, "artboard {width: 100, height: 80", ", |"));
+    try testing.expect(has(canvas, "background") and !has(canvas, "mode"));
+    try expectLabels(&.{"mode"}, try labelsAt(a, "kannwas 2\nartboard {|}\npage \"A\" {}\n"));
+    // Without pages, the artboard sets both, as before.
+    const single = try labelsAt(a, "kannwas 2\nartboard {|}");
+    try testing.expect(has(single, "background") and has(single, "mode"));
+}
+
 test "completion offers snippets for the artboard, new layers and overrides" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // At the top level: the artboard as a snippet, and `export`.
+    // At the top level: the artboard and a page as snippets, and `export`.
     var items = try itemsAt(a, sample ++ "|", false);
-    try testing.expectEqual(2, items.len);
+    try testing.expectEqual(3, items.len);
+    try testing.expectEqual(item_kind.snippet, itemNamed(items, "page").?.kind);
     const artboard = itemNamed(items, "artboard").?;
     try testing.expectEqual(item_kind.snippet, artboard.kind);
     try testing.expectEqual(2, artboard.insert_text_format.?);
@@ -2555,7 +2699,8 @@ test "hovers explain token groups and keywords" {
     try testing.expectEqualStrings(keywordDoc("export").?, (try hoverOn(a, sample, "export", 0)).?);
     try testing.expectEqualStrings(keywordDoc("ellipse").?, (try hoverOn(a, sample, "ellipse", 0)).?);
     const words = "kannwas 2\nartboard {background: none}\nt = text {align: .center, visible: false}\nr = rectangle {}\n";
-    try testing.expectEqualStrings("The page: `width`, `height`, `background` and the `mode` it is drawn in.", (try hoverOn(a, words, "artboard", 0)).?);
+    try testing.expectEqualStrings(keywordDoc("artboard").?, (try hoverOn(a, words, "artboard", 0)).?);
+    try expectStart("The canvas: `width`, `height`, `background` and the `mode`", keywordDoc("artboard").?);
     try testing.expectEqualStrings("No color.", (try hoverOn(a, words, "none", 0)).?);
     try testing.expectEqualStrings("Center text horizontally.", (try hoverOn(a, words, ".center", 3)).?);
     try testing.expectEqualStrings("Boolean false.", (try hoverOn(a, words, "false", 0)).?);
