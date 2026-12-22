@@ -21,10 +21,37 @@ const Shape = document.Shape;
 const Id = document.Id;
 
 /// Every text field the panels own, one buffer each.
-const Field = enum { rename, name, x, y, w, h, radius, opacity, fill, text, font_size, reply, comment };
+const Field = enum {
+    rename,
+    page_name,
+    name,
+    x,
+    y,
+    w,
+    h,
+    radius,
+    opacity,
+    fill,
+    text,
+    font_size,
+    reply,
+    comment,
+
+    /// Whether the field is in the Layers panel, not the inspector.
+    fn inLayers(f: Field) bool {
+        return f == .rename or f == .page_name;
+    }
+};
+
+/// What the Pages list asks the app to do once the frame is built: show a
+/// page, add one, or remove one after asking.
+pub const PageRequest = union(enum) { show: usize, add, remove: usize };
 
 /// What `Panels.apply` writes.
 const Value = union(enum) { num: f32, color: ?document.Color, str: []const u8 };
+
+/// The color of a page name the list refused.
+const refused_fg = ui.Color.hex(0xCF222E);
 
 const fill_presets = [_]u24{ 0x1F1B16, 0xFFFFFF, 0xD9D4CC, 0xFF6B4A, 0xF5B83D, 0x3FB27F, 0x3B82F6, 0x8B5CF6 };
 
@@ -39,6 +66,12 @@ pub const Panels = struct {
     shown: Id = 0,
     /// The layer whose name is being edited in the list; 0 for none.
     renaming: Id = 0,
+    /// The page whose name is being edited in the Pages list; null for none.
+    renaming_page: ?usize = null,
+    /// Why the last page name was refused; "" for none.
+    page_note: []const u8 = "",
+    /// What the Pages list asked for this frame; the app does it.
+    page_request: ?PageRequest = null,
     /// A field label being dragged to change its value.
     scrub: ?Scrub = null,
     /// The mode the user picked this frame, "" for none; the app draws
@@ -83,18 +116,20 @@ pub const Panels = struct {
     }
 
     pub fn closeLayers(p: *Panels, c: *ui.Context) void {
-        if (p.focus == .rename or ui.focusedId(c) == p.search.last_id) {
+        if ((p.focus != null and p.focus.?.inLayers()) or ui.focusedId(c) == p.search.last_id) {
             ui.focusId(c, 0);
             p.focus = null;
         }
         p.renaming = 0;
+        p.renaming_page = null;
+        p.page_note = "";
         p.search.clear();
     }
 
     pub fn closeInspector(p: *Panels, c: *ui.Context, doc: *Document) void {
         p.endSession(doc);
         p.scrub = null;
-        if (p.focus != null and p.focus != .rename) {
+        if (p.focus != null and !p.focus.?.inLayers()) {
             ui.focusId(c, 0);
             p.focus = null;
         }
@@ -120,6 +155,7 @@ pub const Panels = struct {
             if (doc.indexOf(p.reveal) == null) p.reveal = 0 else p.expandAncestors(doc, p.reveal);
         }
 
+        p.pages(c, doc);
         p.layersHeader(c, doc);
         const inset = ui.div(c).wFull().px(theme.inset).pb(8);
         const filter = ui.div(c).row().wFull().h(30).px(8).gap(6).itemsCenter().rounded(8).bg(theme.input_bg);
@@ -180,6 +216,111 @@ pub const Panels = struct {
 
         ui.divider(c);
         arrangeBar(c, doc);
+    }
+
+    /// The design's pages, the shown one highlighted, with + to add one. A
+    /// click shows a page, a double-click names it, and the bin, on the
+    /// row under the pointer, removes it once the app has asked.
+    fn pages(p: *Panels, c: *ui.Context, doc: *Document) void {
+        ui.row(c, .{ .width = .fill, .height = .{ .px = 36 }, .padding = .xy(theme.inset + 6, 0), .gap = 10, .align_items = .center });
+        ui.text(c, "Pages", .{ .size = theme.font_size, .weight = .semibold, .color = theme.text });
+        ui.spacer(c);
+        ui.key(c, "add-page");
+        const b = c.open(.{ .width = .{ .px = 22 }, .height = .{ .px = 22 }, .radius = 5, .align_items = .center, .justify = .center }, null);
+        const hit = c.interact(b, .{});
+        if (hit.hovered) c.node(b).style.background = theme.hover_bg;
+        ui.icon(c, "plus", .{ .size = 13, .color = if (hit.hovered) theme.text else theme.muted });
+        ui.end(c);
+        ui.tooltip(c, b, "Add a page", .{});
+        if (hit.clicked) p.page_request = .add;
+        ui.end(c);
+
+        const n = doc.pageCount();
+        if (p.renaming_page) |i| if (i >= n) {
+            p.renaming_page = null;
+        };
+        // Up to five rows; more pages scroll.
+        const shown: f32 = @floatFromInt(@min(n, 5));
+        ui.column(c, .{ .width = .fill, .height = .{ .px = shown * (theme.row_height + row_gap) } });
+        var list = ui.list(c, .{ .count = n, .row_height = theme.row_height, .gap = row_gap, .padding = .xy(theme.inset - 2, 0) });
+        while (list.next()) |i| p.pageRow(c, doc, i);
+        list.end();
+        ui.end(c);
+        if (p.page_note.len > 0) {
+            ui.column(c, .{ .width = .fill, .padding = .{ .left = theme.inset + 6, .right = theme.inset, .top = 4 } });
+            ui.text(c, p.page_note, .{ .size = theme.title_size, .color = refused_fg, .wrap = true });
+            ui.end(c);
+        }
+        ui.column(c, .{ .width = .fill, .padding = .{ .top = 8 } });
+        ui.divider(c);
+        ui.end(c);
+    }
+
+    fn pageRow(p: *Panels, c: *ui.Context, doc: *Document, i: usize) void {
+        const current = i == doc.page;
+        ui.key(c, c.print("page-{d}", .{doc.pageId(i)}));
+        const row = c.open(.{ .direction = .row, .width = .fill, .height = .{ .px = theme.row_height }, .padding = .{ .left = 8, .right = 8 }, .gap = 8, .align_items = .center, .radius = 5 }, null);
+        const it = c.interact(row, .{});
+        c.node(row).style.background = if (current) theme.accent_soft else if (it.hovered) theme.hover_bg else null;
+        ui.icon(c, "doc", .{ .size = 13, .frame = 16, .color = if (current) theme.text else theme.muted });
+        if (p.renaming_page == i) {
+            p.pageNameField(c, doc, i);
+        } else {
+            ui.column(c, .{ .grow = 1, .clip = true });
+            ui.text(c, doc.pageName(i), .{ .size = theme.font_size, .color = theme.text, .weight = if (current) .medium else .regular, .wrap = false });
+            ui.end(c);
+        }
+        var removing = false;
+        if (it.hovered and doc.pageCount() > 1 and p.renaming_page != i) {
+            if (toggleIcon(c, "trash", false, true, "Delete page")) {
+                p.page_request = .{ .remove = i };
+                removing = true;
+            }
+        }
+        c.end();
+        if (removing) return;
+        if (it.double_clicked) {
+            p.renamePage(doc, i);
+        } else if (it.clicked and !current) {
+            p.page_request = .{ .show = i };
+        }
+        if (it.clicked) c.animationFrame();
+    }
+
+    /// Edits page `i`'s name in its row.
+    pub fn renamePage(p: *Panels, doc: *const Document, i: usize) void {
+        p.renaming_page = i;
+        p.page_note = "";
+        const buf = p.bufs.getPtr(.page_name);
+        buf.set(doc.pageName(i));
+        buf.focus();
+        buf.want_selection = .{ 0, doc.pageName(i).len };
+    }
+
+    fn pageNameField(p: *Panels, c: *ui.Context, doc: *Document, i: usize) void {
+        const buf = p.bufs.getPtr(.page_name);
+        // Read before the field, which gives up the keyboard on Escape.
+        const cancel = p.focus == .page_name and c.input.key == .escape;
+        const r = ui.textField(c, buf, .{ .width = .fill, .size = theme.font_size, .bare = true, .label = "Page name" });
+        if (cancel) {
+            p.renaming_page = null;
+            ui.focusId(c, 0);
+        } else if (r.submitted or (!r.focused and p.focus == .page_name)) {
+            p.page_note = "";
+            doc.renamePage(i, buf.text()) catch |e| {
+                p.page_note = switch (e) {
+                    error.PageNameTaken => "Another page has that name.",
+                    error.InvalidPageName => "A page needs a name on one line.",
+                    else => blk: {
+                        report(e);
+                        break :blk "";
+                    },
+                };
+            };
+            p.renaming_page = null;
+            if (r.focused) ui.focusId(c, 0);
+        }
+        if (r.focused) p.focus = .page_name else if (p.focus == .page_name) p.focus = null;
     }
 
     /// "Layers" with the layer count and, when frames hold layers, Collapse
@@ -392,7 +533,7 @@ pub const Panels = struct {
         if (id != p.shown) {
             // Another shape: its values replace whatever was being typed.
             p.endSession(doc);
-            if (p.focus) |f| if (f != .rename) {
+            if (p.focus) |f| if (!f.inLayers()) {
                 ui.focusId(c, 0);
                 p.focus = null;
             };
@@ -403,7 +544,7 @@ pub const Panels = struct {
             p.bufs.getPtr(.reply).clear();
             p.bufs.getPtr(.comment).clear();
         }
-        var focused: ?Field = if (p.focus == .rename) .rename else null;
+        var focused: ?Field = if (p.focus) |f| (if (f.inLayers()) f else null) else null;
 
         const s = primary orelse {
             header(c, "Inspector", "");
@@ -504,7 +645,7 @@ pub const Panels = struct {
         if (hit.pressed) {
             if (p.scrub == null or p.scrub.?.field != field) {
                 p.scrub = .{ .field = field, .start = value, .from_x = c.input.mouse.x };
-                if (p.focus) |f| if (f != .rename) {
+                if (p.focus) |f| if (!f.inLayers()) {
                     ui.focusId(c, 0);
                     p.focus = null;
                     focused.* = null;
@@ -1719,7 +1860,12 @@ test "a swatch keeps the fill's alpha, and a fill can be removed and added back"
     t.settle(0.2);
     try testing.expectEqual(@as(?document.Color, null), fillOf(&h, "Sun"));
     try testing.expect(t.hasText("No fill"));
-    clickAt(&t, findIcon(&t, "plus") orelse return error.TestNoButton);
+    // The inspector's +, not the one that adds a page.
+    var add: ?ui.Rect = null;
+    for (t.ctx.nodes.items) |n| if (n.content == .icon and std.mem.eql(u8, n.content.icon.name, "plus") and n.rect.x > theme.layers_width) {
+        add = n.rect;
+    };
+    clickAt(&t, add orelse return error.TestNoButton);
     t.settle(0.2);
     try testing.expectEqual(document.Color.hex(0xD9D4CC), fillOf(&h, "Sun").?);
     _ = try h.doc.undo();

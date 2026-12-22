@@ -25,7 +25,7 @@ const Vec2 = canvas.Vec2;
 
 /// A file action that opens a system dialog or runs git, so it runs
 /// between frames.
-pub const Action = enum { new, open, save, save_as, export_svg, commit, start_tracking };
+pub const Action = enum { new, open, save, save_as, export_svg, commit, start_tracking, remove_page };
 
 pub const App = struct {
     gpa: std.mem.Allocator,
@@ -74,6 +74,11 @@ pub const App = struct {
 
     /// Keep the artboard between the panels until the user pans or zooms.
     fitted: bool = true,
+    /// Where each page other than the shown one was last looked at, by
+    /// page id, so switching back finds it as it was left.
+    views: std.AutoHashMapUnmanaged(u32, PageView) = .empty,
+    /// The id of the page Delete Page asks about.
+    page_to_remove: u32 = 0,
     workspace: ui.Rect = .{},
     /// The frame whose pointer input was handed to the canvas: rebuild
     /// passes of one frame see the same input and must not repeat it.
@@ -119,6 +124,7 @@ pub const App = struct {
         if (s.next_mode) |m| s.gpa.free(m);
         for (s.folders.items) |f| s.gpa.free(f);
         s.folders.deinit(s.gpa);
+        s.views.deinit(s.gpa);
     }
 
     /// Whether the user is in the middle of something an MCP call must not
@@ -220,6 +226,18 @@ pub const App = struct {
             const panel = island(c, "layers-panel", theme.margin, top).column().w(theme.layers_width).h(@max(0, c.size.h - 2 * top)).py(5);
             s.panels.layers(c, &s.doc);
             panel.end();
+            if (s.panels.page_request) |r| {
+                s.panels.page_request = null;
+                switch (r) {
+                    .show => |i| s.showPage(i),
+                    .add => s.addPage(),
+                    .remove => |i| {
+                        s.page_to_remove = s.doc.pageId(i);
+                        s.request(.remove_page);
+                    },
+                }
+                c.animationFrame(); // the canvas was drawn before the list
+            }
             if (s.panels.center != 0) {
                 s.centerOn(s.panels.center);
                 s.panels.center = 0;
@@ -302,7 +320,8 @@ pub const App = struct {
         if (iconButton(c, "undo", icons.undo, "Undo", if (s.doc.canUndo()) .normal else .disabled)) s.undo();
         if (iconButton(c, "redo", icons.redo, "Redo", if (s.doc.canRedo()) .normal else .disabled)) s.redo();
         const name = ui.div(c).row().grow().h(32).px(8).center().rounded(10).bg(theme.panel_bg).border(theme.border).shadowSm().clip();
-        ui.text(c, c.print("{s}{s}", .{ if (s.dirty()) "• " else "", s.fileName() }), .{ .size = 13, .weight = .medium, .color = theme.tab_text, .truncate = .ellipsis });
+        const page = if (s.doc.pageCount() > 1) c.print(" · {s}", .{s.doc.pageName(s.doc.page)}) else "";
+        ui.text(c, c.print("{s}{s}{s}", .{ if (s.dirty()) "• " else "", s.fileName(), page }), .{ .size = 13, .weight = .medium, .color = theme.tab_text, .truncate = .ellipsis });
         name.end();
         tab.end();
 
@@ -483,7 +502,7 @@ pub const App = struct {
 
         render.paint(c, &s.doc, &s.cv, fb, .{}, &s.render_cache);
         const label = ui.div(c).absolute().offset(s.cv.pan.x, s.cv.pan.y - 21).w(s.doc.width * s.cv.zoom).clip();
-        ui.text(c, stem(s.fileName()), .{ .size = 13, .color = theme.muted, .truncate = .ellipsis });
+        ui.text(c, if (s.doc.pageCount() > 1) s.doc.pageName(s.doc.page) else stem(s.fileName()), .{ .size = 13, .color = theme.muted, .truncate = .ellipsis });
         label.end();
         if (s.editing) |id| s.textEditor(c, id);
         s.chat.progressBadge(s, c);
@@ -636,6 +655,9 @@ pub const App = struct {
         if (c.shortcut(.{ .key = '1', .cmd = true })) s.fitted = true;
         if (c.shortcut(.{ .key = '=', .cmd = true }) or c.shortcut(.{ .key = '+', .cmd = true })) s.zoomBy(1.25);
         if (c.shortcut(.{ .key = '-', .cmd = true })) s.zoomBy(1.0 / 1.25);
+        // The next and previous page, as tabs switch in browsers.
+        if (c.shortcut(.{ .key = Key.page_down, .cmd = true }) and s.doc.page + 1 < s.doc.pageCount()) s.showPage(s.doc.page + 1);
+        if (c.shortcut(.{ .key = Key.page_up, .cmd = true }) and s.doc.page > 0) s.showPage(s.doc.page - 1);
 
         if (s.editing != null) {
             if (plainKey(c, Key.escape, false)) s.commitEdit();
@@ -707,6 +729,65 @@ pub const App = struct {
         s.cv.zoomAt(.{ .x = s.workspace.x + s.workspace.w / 2, .y = s.workspace.h / 2 }, factor);
     }
 
+    // ---- pages ------------------------------------------------------------
+
+    /// Shows page `i` where it was last left, or with its artboard fitted
+    /// the first time. What is being typed is kept first; a reply the AI
+    /// chat was asked about the page left isn't applied to this one.
+    pub fn showPage(s: *App, i: usize) void {
+        if (i >= s.doc.pageCount() or i == s.doc.page) return;
+        s.commitEdit();
+        s.panels.endSession(&s.doc);
+        if (s.pressing) {
+            s.pressing = false;
+            s.cv.cancel(&s.doc);
+        }
+        s.views.put(s.gpa, s.doc.pageId(s.doc.page), .{ .pan = s.cv.pan, .zoom = s.cv.zoom, .fitted = s.fitted }) catch {};
+        s.doc.showPage(i);
+        s.design += 1;
+        s.cv = .{ .tool = s.cv.tool };
+        s.fitted = true;
+        if (s.views.get(s.doc.pageId(i))) |v| {
+            s.cv.pan = v.pan;
+            s.cv.zoom = v.zoom;
+            s.fitted = v.fitted;
+        }
+        s.panels.renaming = 0;
+    }
+
+    /// Adds a page after the last, shows it and names it in Layers.
+    pub fn addPage(s: *App) void {
+        s.commitEdit();
+        var buf: [32]u8 = undefined;
+        const i = s.doc.addPage(s.doc.newPageName(&buf)) catch |e| return s.failed(null, "Couldn't add a page: {t}", .{e});
+        s.showPage(i);
+        s.layers_open = true;
+        s.panels.renamePage(&s.doc, i);
+    }
+
+    /// Deletes page `id` with everything on it, after asking: there is no
+    /// undo for it. The page before it shows when it was shown.
+    fn removePage(s: *App, id: u32) void {
+        const i = s.doc.pageIndex(id) orelse return;
+        if (s.doc.pageCount() < 2) return;
+        var title_buf: [160]u8 = undefined;
+        const r = nanoui.dialog.message(.{
+            .title = std.mem.print(&title_buf, "Delete the page “{s}”?", .{s.doc.pageName(i)}) catch "Delete this page?",
+            .detail = "Its layers and comments go with it, and this can't be undone. The file keeps it until you save.",
+            .kind = .warning,
+            .buttons = &.{ "Delete Page", "Cancel" },
+        });
+        if (r.button != 0) return;
+        const i_now = s.doc.pageIndex(id) orelse return;
+        if (i_now == s.doc.page) s.showPage(if (i_now > 0) i_now - 1 else 1);
+        var name_buf: [64]u8 = undefined;
+        const name = std.mem.print(&name_buf, "{s}", .{s.doc.pageName(i_now)}) catch "the page";
+        s.doc.removePage(i_now) catch |e| return s.failed(null, "Couldn't delete the page: {t}", .{e});
+        _ = s.views.remove(id);
+        s.panels.renaming_page = null;
+        s.setStatus("Deleted {s}", .{name});
+    }
+
     // ---- files ------------------------------------------------------------
 
     /// Runs `a` after this frame: system dialogs must not open while a
@@ -742,9 +823,11 @@ pub const App = struct {
             return s.failed(null, "Couldn't switch modes: {t}", .{e});
         const keep_view = s.cv;
         const keep_fitted = s.fitted;
+        const keep_page = s.doc.page;
         const path = if (s.path) |p| s.gpa.dupe(u8, p) catch null else null;
         defer if (path) |p| s.gpa.free(p);
         s.replaceDocument(opened, path);
+        if (keep_page < s.doc.pageCount()) s.doc.showPage(keep_page);
         s.cv = keep_view;
         s.fitted = keep_fitted;
         // The file on disk is still in the mode it was saved in.
@@ -805,6 +888,7 @@ pub const App = struct {
                 s.exportSvg(path);
             },
             .commit => s.commitDesign(),
+            .remove_page => s.removePage(s.page_to_remove),
             .start_tracking => {
                 const path = s.path orelse return;
                 const folder = std.Io.Dir.path.dirname(path) orelse ".";
@@ -864,6 +948,7 @@ pub const App = struct {
         s.source.destroy();
         s.source = opened.source;
         s.cv = .{};
+        s.views.clearRetainingCapacity();
         s.saved_revision = s.doc.revision;
         s.setPath(path);
         if (s.import_name) |n| s.gpa.free(n);
@@ -1038,6 +1123,9 @@ fn stem(name: []const u8) []const u8 {
 const Color = ui.Color;
 
 const ai_button_width: f32 = 96;
+
+/// How a page was last looked at.
+const PageView = struct { pan: Vec2, zoom: f32, fitted: bool };
 
 fn island(c: *ui.Context, key: []const u8, x: f32, y: f32) ui.Div {
     ui.key(c, key);

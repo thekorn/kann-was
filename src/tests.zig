@@ -269,6 +269,78 @@ test "the example designs open and save back unchanged" {
     try std.testing.expect(count >= 5);
 }
 
+test "pages switch from Layers, keep their own edits and undo, and save and reopen whole" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const design = try std.mem.print(&buf, ".zig-cache/tmp/{s}/pages.kw", .{tmp.sub_path});
+
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    state.openPath("examples/pages.kw");
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    _ = t.shortcut(.{ .key = 's', .shift = true });
+    t.settle(0.3);
+    for ([_][]const u8{ "Pages", "Sign in", "Welcome", "Components", "password" }) |text| try std.testing.expect(t.hasText(text));
+    try std.testing.expectEqual(@as(usize, 0), state.doc.page);
+
+    // An edit on Sign in, then Welcome from the list: its own layers, no undo.
+    const title = try named(&state, "title");
+    try state.doc.moveBy(title, 0, 10);
+    try t.clickText("Welcome");
+    t.settle(0.3);
+    try std.testing.expectEqual(@as(usize, 1), state.doc.page);
+    try std.testing.expect(t.hasText("greeting") and !t.hasText("password"));
+    try std.testing.expect(t.hasText("• pages.kw · Welcome"));
+    try std.testing.expect(!state.doc.canUndo());
+    const dot = try state.doc.addShape(.ellipse, 10, 10, 20, 20);
+
+    // ⌘PageUp goes back, and ⌘Z there undoes Sign in's move, not the dot.
+    _ = t.shortcut(.{ .key = ui.Shortcut.page_up, .cmd = true });
+    t.settle(0.2);
+    try std.testing.expectEqual(@as(usize, 0), state.doc.page);
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    try std.testing.expectEqual(@as(f32, 120), state.doc.find(title).?.y);
+    try std.testing.expect(!state.doc.canUndo());
+    try std.testing.expectEqual(@as(?usize, 1), state.doc.pageOf(dot));
+
+    // A new page is named in its row as it is added.
+    state.addPage();
+    t.settle(0.2);
+    try std.testing.expectEqual(@as(usize, 3), state.doc.page);
+    t.typeText("Notes");
+    t.key(.enter);
+    t.settle(0.2);
+    try std.testing.expectEqualStrings("Notes", state.doc.pageName(3));
+    // A name another page has is refused, and the list says why.
+    state.panels.renamePage(&state.doc, 3);
+    t.settle(0.1);
+    t.typeText("Welcome");
+    t.key(.enter);
+    t.settle(0.2);
+    try std.testing.expectEqualStrings("Notes", state.doc.pageName(3));
+    try std.testing.expect(t.hasText("Another page has that name."));
+
+    // Another mode keeps the page shown.
+    state.showPage(1);
+    state.switchMode("dark");
+    try std.testing.expectEqual(@as(usize, 1), state.doc.page);
+    try std.testing.expectEqual(document.Color.hex(0x1F1B16), state.doc.background.?);
+
+    state.saveTo(design);
+    try std.testing.expect(!state.dirty());
+    state.openPath(design);
+    try std.testing.expectEqual(@as(usize, 4), state.doc.pageCount());
+    try std.testing.expectEqualStrings("Notes", state.doc.pageName(3));
+    try std.testing.expectEqual(@as(f32, 120), state.doc.find(try named(&state, "title")).?.y);
+    state.showPage(1);
+    // avatar, greeting, start and its label, and the dot.
+    try std.testing.expectEqual(@as(usize, 5), state.doc.shapes.items.len);
+    try std.testing.expectEqualStrings("dark", state.source.activeMode());
+}
+
 test "a design that imports files opens and switches modes in the editor" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();

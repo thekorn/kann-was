@@ -35,7 +35,8 @@ pub const tools: []const Tool = &.{
         .name = "get_design",
         .title = "Get design overview",
         .description =
-        \\Start here. Describes the design open in kann-was right now, including unsaved work: the file and whether it has unsaved changes, the artboard (the canvas size and background), the selection, a text layer being typed into, undo and redo, counts of layers, tokens and components, and the top-level layers.
+        \\Start here. Describes the design open in kann-was right now, including unsaved work: the file and whether it has unsaved changes, its pages and the one shown, the artboard (the canvas size and background), the selection, a text layer being typed into, undo and redo, counts of layers, tokens and components, and the top-level layers.
+        \\A design can have several pages, each a canvas of its own with its own artboard, layers and undo. Every tool reads and edits the shown page (`page`); the user switches pages in Layers. `get_source` returns every page.
         \\Layers are named by `id`, which every tool that reads or edits a layer accepts. Ids stay the same while the design is open and change when another design is opened, so check `file.path` again after the file changes.
         ,
         .input_schema =
@@ -619,6 +620,13 @@ fn getDesign(c: *Ctx) Ctx.Error!void {
     try jw.write(doc.revision);
     try jw.endObject();
 
+    try jw.objectField("pages");
+    try jw.beginArray();
+    for (0..doc.pageCount()) |i| try jw.write(doc.pageName(i));
+    try jw.endArray();
+    try jw.objectField("page");
+    try jw.write(doc.page);
+
     try jw.objectField("artboard");
     try jw.beginObject();
     try jw.objectField("width");
@@ -1122,6 +1130,8 @@ test "the overview shows the file, artboard, unsaved work and the text being typ
     try testing.expect(!get(d, &.{ "file", "unsaved" }).bool);
     try expectInt(800, get(d, &.{ "artboard", "width" }));
     try expectStr("#F5F1EA", get(d, &.{ "artboard", "background" }));
+    try expectStr("Page 1", get(d, &.{ "pages", "0" }));
+    try expectInt(0, get(d, &.{"page"}));
     try expectInt(2, get(d, &.{ "counts", "token_groups" }));
     try expectInt(4, get(d, &.{ "counts", "tokens" }));
     try expectInt(2, get(d, &.{ "counts", "components" }));

@@ -338,8 +338,8 @@ pub const Chat = struct {
             },
             .output => |output| {
                 if (app.design != ch.base_design) {
-                    log.info("AI reply dropped: another design is open", .{});
-                    return ch.finish(gpa, .stale, "Not applied: another design is open now.", .{});
+                    log.info("AI reply dropped: another design or page is open", .{});
+                    return ch.finish(gpa, .stale, "Not applied: another design or page is open now.", .{});
                 }
                 app.settleForAgent();
                 var arena_state: std.heap.ArenaAllocator = .init(gpa);
