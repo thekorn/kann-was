@@ -146,6 +146,8 @@ pub fn printReason(w: *Io.Writer, err: anyerror, diag: *const Diagnostics) Io.Wr
         error.MissingFile => try w.print("imports {s}, which is missing", .{what}),
         error.ImportCycle => try w.print("imports {s}, which imports it back", .{what}),
         error.Conflict => try w.print("uses {s} for two things", .{what}),
+        error.OutsidePage => try w.print("has {s} outside its pages", .{what}),
+        error.InsidePage => try w.print("sets {s} inside a page, though it belongs to the whole design", .{what}),
         error.OutOfMemory => try w.writeAll("out of memory"),
         error.FileNotFound => try w.writeAll("not found"),
         else => try w.writeAll(@errorName(err)),

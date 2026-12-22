@@ -86,6 +86,12 @@ pub const Error = error{
     /// One name for two things in a file's scope, a file imported twice, or
     /// a token two modes of the same name both set.
     Conflict,
+    /// A layer, or an artboard property other than `mode`, at the top level
+    /// of a design that has pages: the subject names it.
+    OutsidePage,
+    /// What belongs to the whole design written inside a page: `mode` on
+    /// the page's artboard, a token group, a mode or an import.
+    InsidePage,
 };
 
 /// Where and why reading failed.
@@ -767,10 +773,10 @@ const Parser = struct {
         };
         if (first_page == null) return;
         for (f.items.items, 0..) |it, i| switch (it) {
-            .layer => |n| if (n.page == null) return p.fail(error.Malformed, n.line, page_word),
+            .layer => |n| if (n.page == null) return p.fail(error.OutsidePage, n.line, n.name),
             .artboard => |n| {
-                for (n.props.items) |pr| if (pr.key != .mode) return p.fail(error.Malformed, pr.line, page_word);
-                if (n.threads.len > 0) return p.fail(error.Malformed, n.threads[0].line, page_word);
+                for (n.props.items) |pr| if (pr.key != .mode) return p.fail(error.OutsidePage, pr.line, pr.key.text());
+                if (n.threads.len > 0) return p.fail(error.OutsidePage, n.threads[0].line, thread_word);
             },
             .page => |pg| for (f.items.items[0..i]) |before| {
                 if (before == .page and std.mem.eql(u8, before.page.title, pg.title)) return p.fail(error.Conflict, pg.line, pg.title);
@@ -808,7 +814,7 @@ const Parser = struct {
                 continue;
             }
             if (std.mem.eql(u8, t.text, "import") and (try p.peek()).tag == .string) {
-                if (page != null) return p.fail(error.Malformed, t.line, "import");
+                if (page != null) return p.fail(error.InsidePage, t.line, "import");
                 const path = try p.unescape(try p.next());
                 var alias: []const u8 = "";
                 if ((try p.peek()).tag == .ident and std.mem.eql(u8, (try p.peek()).text, "as")) {
@@ -830,7 +836,7 @@ const Parser = struct {
                 try p.parseBody(n, .artboard, 0);
                 if (page) |pg| {
                     // The mode is the file's, not a page's.
-                    if (n.prop(.mode)) |pr| return p.fail(error.Unsupported, pr.line, "mode");
+                    if (n.prop(.mode)) |pr| return p.fail(error.InsidePage, pr.line, "mode");
                     pg.artboard = n;
                 } else try f.items.append(p.a, .{ .artboard = n });
                 continue;
@@ -847,7 +853,7 @@ const Parser = struct {
             const is_mode = std.mem.eql(u8, kind_token.text, "mode");
             if (std.mem.eql(u8, kind_token.text, "tokens") or is_mode) {
                 // Tokens and modes are the whole file's.
-                if (page != null) return p.fail(error.Malformed, t.line, name);
+                if (page != null) return p.fail(error.InsidePage, t.line, name);
                 _ = try p.expect(.l_brace);
                 const g = try p.a.create(Group);
                 g.* = .{ .name = name, .exported = exported, .mode = is_mode, .comments = comments, .line = t.line, .file = f };
@@ -4043,12 +4049,13 @@ test "pages are renamed, moved and removed, and a removed page's components stay
 
 test "malformed pages name their line" {
     const cases = [_]struct { []const u8, anyerror, usize, []const u8 }{
-        .{ "kannwas 2\npage \"A\" {}\nloose = frame {}\n", error.Malformed, 3, "page" },
-        .{ "kannwas 2\nartboard {width: 10}\npage \"A\" {}\n", error.Malformed, 2, "page" },
+        .{ "kannwas 2\npage \"A\" {}\nloose = frame {}\n", error.OutsidePage, 3, "loose" },
+        .{ "kannwas 2\nartboard {width: 10}\npage \"A\" {}\n", error.OutsidePage, 2, "width" },
         .{ "kannwas 2\npage \"A\" {}\npage \"A\" {}\n", error.Conflict, 3, "A" },
-        .{ "kannwas 2\npage \"A\" {\n  artboard {mode: \"x\"}\n}\n", error.Unsupported, 3, "mode" },
+        .{ "kannwas 2\npage \"A\" {\n  artboard {mode: \"x\"}\n}\n", error.InsidePage, 3, "mode" },
         .{ "kannwas 2\npage \"A\" {\n  page \"B\" {}\n}\n", error.Malformed, 3, "page" },
-        .{ "kannwas 2\npage \"A\" {\n  c = tokens {}\n}\n", error.Malformed, 3, "c" },
+        .{ "kannwas 2\npage \"A\" {\n  c = tokens {}\n}\n", error.InsidePage, 3, "c" },
+        .{ "kannwas 2\npage \"A\" {\n  import \"x.kw\"\n}\n", error.InsidePage, 3, "import" },
         .{ "kannwas 2\npage \" \" {}\n", error.Malformed, 2, "page" },
         .{ "kannwas 2\npage \"A\" {\n  x = frame {}\n", error.Malformed, 2, "page" },
         .{ "kannwas 2\npage \"A\" {\n  artboard {}\n  artboard {}\n}\n", error.Malformed, 4, "artboard" },

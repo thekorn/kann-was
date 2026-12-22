@@ -2988,10 +2988,10 @@ test "diagnostics fall back to the first error the editor's reader reports" {
         .{ .src = "kannwas 2\nartboard {width: 10}\nartboard {width: 20}\n", .msg = "kann-was can't read `artboard` here", .line = 2, .start = 0, .end = 8 },
         // Pages: a layer outside them, a title or layer name used twice, a
         // page's own mode and a second artboard in one page.
-        .{ .src = "kannwas 2\nx = frame {}\npage \"A\" {}\n", .msg = "kann-was can't read `page` here", .line = 1, .start = 0, .end = 12 },
+        .{ .src = "kannwas 2\nx = frame {}\npage \"A\" {}\n", .msg = "has x outside its pages", .line = 1, .start = 0, .end = 1 },
         .{ .src = "kannwas 2\npage \"A\" {}\npage \"A\" {}\n", .msg = "uses A for two things", .line = 2, .start = 6, .end = 7 },
         .{ .src = "kannwas 2\npage \"A\" {\n  x = frame {}\n}\npage \"B\" {\n  x = frame {}\n}\n", .msg = "kann-was can't read `x` here", .line = 5, .start = 2, .end = 3 },
-        .{ .src = "kannwas 2\npage \"A\" {\n  artboard {mode: \"dark\"}\n}\n", .msg = "kann-was can't keep `mode` yet", .line = 2, .start = 12, .end = 16 },
+        .{ .src = "kannwas 2\npage \"A\" {\n  artboard {mode: \"dark\"}\n}\n", .msg = "sets mode inside a page, though it belongs to the whole design", .line = 2, .start = 12, .end = 16 },
         .{ .src = "kannwas 2\npage \"A\" {\n  artboard {width: 1}\n  artboard {width: 2}\n}\n", .msg = "kann-was can't read `artboard` here", .line = 3, .start = 2, .end = 10 },
         // Without a subject, the line from its first character.
         .{ .src = "kannwas 2\nx = text {\n  contents: \"\xff\"\n}\n", .msg = "kann-was can't read this line", .line = 2, .start = 2, .end = 15 },
