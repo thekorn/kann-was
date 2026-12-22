@@ -414,7 +414,7 @@ pub const Editor = struct {
         const opened = storage.open(e.gpa, bytes, &diag) catch |err| {
             try message.print("Couldn't open {s}: ", .{name});
             try storage.printReason(message, err, &diag);
-            if (diag.line > 0) try message.print(" (line {d})", .{diag.line});
+            try storage.printWhere(message, &diag);
             return error.Failed;
         };
         e.replaceDocument(opened.doc, opened.source);
@@ -988,8 +988,8 @@ test "a version 2 design reopens with its references and saves them back" {
     try e.load(v2, "y.kannwas", &msg.writer);
     const kept = e.source;
     msg.clearRetainingCapacity();
-    try testing.expectError(error.Failed, e.load("kannwas 2\nimport \"a.elyx\" as A\n", "z.kannwas", &msg.writer));
-    try testing.expectEqualStrings("Couldn't open z.kannwas: uses import, which this version can't keep (line 2)", msg.written());
+    try testing.expectError(error.Failed, e.load("kannwas 2\nimport \"a.kannwas\" as A\n", "z.kannwas", &msg.writer));
+    try testing.expectEqualStrings("Couldn't open z.kannwas: imports other files, which only the desktop editor can read (line 2)", msg.written());
     // A failed open keeps the open design and its source.
     try testing.expectEqual(kept, e.source);
 

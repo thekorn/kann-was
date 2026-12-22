@@ -444,7 +444,7 @@ fn resolve(c: *Ctx, v: json.Value) Failure!Id {
 fn findPath(src: *storage.Source, path: []const u8) ?Id {
     var it = std.mem.splitScalar(u8, path, '/');
     const first = it.first();
-    var e = for (src.items.items) |item| {
+    var e = for (src.root.items.items) |item| {
         if (item == .layer and std.mem.eql(u8, item.layer.name, first)) break item.layer.entry orelse return null;
     } else return null;
     while (it.next()) |name| {

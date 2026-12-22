@@ -259,7 +259,7 @@ pub fn resolveLayer(live: *const Live, ref: std.json.Value) ?Id {
 fn findPath(src: *storage.Source, p: []const u8) ?Id {
     var it = std.mem.splitScalar(u8, p, '/');
     const first = it.first();
-    var e = for (src.items.items) |item| {
+    var e = for (src.root.items.items) |item| {
         if (item == .layer and std.mem.eql(u8, item.layer.name, first)) break item.layer.entry orelse return null;
     } else return null;
     while (it.next()) |name| {
@@ -274,7 +274,7 @@ fn findPath(src: *storage.Source, p: []const u8) ?Id {
 fn paths(c: *Ctx) Ctx.Error!*const std.AutoHashMapUnmanaged(Id, []const u8) {
     if (c.path_map == null) {
         var map: std.AutoHashMapUnmanaged(Id, []const u8) = .empty;
-        for (c.live.source.items.items) |item| if (item == .layer) {
+        for (c.live.source.root.items.items) |item| if (item == .layer) {
             if (item.layer.entry) |e| try addPaths(c, &map, e, "");
         };
         c.path_map = map;

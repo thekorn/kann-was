@@ -37,6 +37,13 @@
 //! values in a mode, such as dark, and `mode: "name"` on the artboard draws
 //! the design in it. `//` comments are kept with the item they precede.
 //!
+//! `import "library/button.kannwas" as Button` reads another file, by its
+//! path relative to this one, and makes what it exports available as
+//! `Button.button` and `Button.colors.ink`; without `as`, under their own
+//! names. Importing draws nothing; instances place imported components.
+//! The design's modes include those its imported files export. Imported
+//! files are read only: `write` writes the design's own file.
+//!
 //! `Source` keeps this structure beside the flat `Document` the editor edits.
 //! `write` merges the document back into it, so a save keeps the references
 //! the user did not change: tokens, nesting and instances.
@@ -62,8 +69,9 @@ pub const version: u32 = 2;
 pub const Error = error{
     /// The text does not follow the grammar, or names a layer twice.
     Malformed,
-    /// Valid Elyx-style syntax this version cannot keep, such as `import`,
-    /// `@variants` or a property it does not know.
+    /// Valid Elyx-style syntax this version cannot keep, such as
+    /// `@variants` or a property it does not know, or an `import` read
+    /// without access to files.
     Unsupported,
     /// A token, base component or overridden child that does not exist.
     UnknownReference,
@@ -71,6 +79,13 @@ pub const Error = error{
     CircularReference,
     /// A value of the wrong type, such as a number token used as a color.
     TypeMismatch,
+    /// An imported file that does not exist or cannot be read.
+    MissingFile,
+    /// A file that imports itself, directly or through other files.
+    ImportCycle,
+    /// One name for two things in a file's scope, a file imported twice, or
+    /// a token two modes of the same name both set.
+    Conflict,
 };
 
 /// Where and why reading failed.
@@ -80,16 +95,29 @@ pub const Diagnostics = struct {
     line: usize = 0,
     subject_buf: [64]u8 = undefined,
     subject_len: usize = 0,
+    file_buf: [256]u8 = undefined,
+    file_len: usize = 0,
 
     /// The name the error is about, such as "colors.ivory", or "".
     pub fn subject(d: *const Diagnostics) []const u8 {
         return d.subject_buf[0..d.subject_len];
     }
 
+    /// The imported file `line` is in, relative to the design's folder,
+    /// such as "tokens/colors.kannwas"; "" for the design itself.
+    pub fn file(d: *const Diagnostics) []const u8 {
+        return d.file_buf[0..d.file_len];
+    }
+
     pub fn set(d: *Diagnostics, line: usize, what: []const u8) void {
         d.line = line;
         d.subject_len = @min(what.len, d.subject_buf.len);
         @memcpy(d.subject_buf[0..d.subject_len], what[0..d.subject_len]);
+    }
+
+    fn setFile(d: *Diagnostics, path: []const u8) void {
+        d.file_len = @min(path.len, d.file_buf.len);
+        @memcpy(d.file_buf[0..d.file_len], path[0..d.file_len]);
     }
 };
 
@@ -212,8 +240,12 @@ pub const Key = enum {
 
 const Ref = struct {
     /// Empty inside a token group: an alias to a token of the same group.
+    /// A group of an imported file is qualified by the import's alias, as
+    /// written: "Colors.colors".
     group: []const u8,
     name: []const u8,
+    /// The token it names, set when the design is read.
+    target: ?*TokenEntry = null,
 };
 
 const Value = union(enum) {
@@ -273,8 +305,13 @@ const Node = struct {
     name: []const u8,
     /// null for an override block (`label { ... }`) and the artboard.
     kind: ?Kind = null,
-    /// The top-level layer this one is an instance of.
+    /// The top-level layer this one is an instance of, as written: "button",
+    /// or "Button.button" for one an import exports.
     base: ?[]const u8 = null,
+    /// The layer `base` names, set when the design is read.
+    base_node: ?*Node = null,
+    /// The file it is written in.
+    file: *File = undefined,
     exported: bool = false,
     top_level: bool = false,
     props: std.ArrayList(Prop) = .empty,
@@ -305,6 +342,11 @@ const TokenEntry = struct {
     line: usize = 0,
     state: enum { unresolved, resolving, resolved } = .unresolved,
     resolved: Value = undefined,
+    group: *Group = undefined,
+    /// The entry of the active mode that replaces this token's value, and
+    /// the file that mode is written in.
+    mode: ?*TokenEntry = null,
+    mode_file: *File = undefined,
 };
 
 const Group = struct {
@@ -317,6 +359,7 @@ const Group = struct {
     comments: []const []const u8 = &.{},
     trailing: []const []const u8 = &.{},
     line: usize = 0,
+    file: *File = undefined,
 
     fn find(g: *Group, name: []const u8) ?*TokenEntry {
         for (g.entries.items) |*e| if (std.mem.eql(u8, e.name, name)) return e;
@@ -328,6 +371,115 @@ const Item = union(enum) {
     artboard: *Node,
     group: *Group,
     layer: *Node,
+    import: *Import,
+};
+
+/// `import "path" as Alias`, or `import "path"`, which brings the file's
+/// exported names in unqualified.
+const Import = struct {
+    /// As written: relative to the importing file, with `/` between folders.
+    path: []const u8,
+    /// "" for an unqualified import.
+    alias: []const u8,
+    file: *File = undefined,
+    comments: []const []const u8 = &.{},
+    line: usize = 0,
+};
+
+/// One `.kannwas` file of a design: the design itself, or a file it
+/// imports, directly or through other files.
+const File = struct {
+    /// Relative to the design's folder, such as "tokens/colors.kannwas";
+    /// "" for the design itself.
+    path: []const u8 = "",
+    items: std.ArrayList(Item) = .empty,
+    /// Comments at the end of the file.
+    trailing: []const []const u8 = &.{},
+
+    /// The top-level layer, token group or mode the file itself declares.
+    fn findTop(f: *const File, name: []const u8) ?Item {
+        for (f.items.items) |it| switch (it) {
+            .artboard, .import => {},
+            .group => |g| if (std.mem.eql(u8, g.name, name)) return it,
+            .layer => |n| if (std.mem.eql(u8, n.name, name)) return it,
+        };
+        return null;
+    }
+
+    /// Where an artboard the file lacks goes: after its leading imports.
+    fn afterImports(f: *const File) usize {
+        for (f.items.items, 0..) |it, i| if (it != .import) return i;
+        return f.items.items.len;
+    }
+
+    fn findImport(f: *const File, alias: []const u8) ?*Import {
+        for (f.items.items) |it| if (it == .import and std.mem.eql(u8, it.import.alias, alias)) return it.import;
+        return null;
+    }
+
+    /// The component `name` names in this file: its own top-level layer,
+    /// `Alias.name` exported by an import, or `name` exported by an
+    /// unqualified import.
+    fn layer(f: *const File, name: []const u8) ?*Node {
+        if (std.mem.findScalar(u8, name, '.')) |dot| {
+            const imp = f.findImport(name[0..dot]) orelse return null;
+            return exportedLayer(imp.file, name[dot + 1 ..]);
+        }
+        if (f.findTop(name)) |it| return if (it == .layer) it.layer else null;
+        for (f.items.items) |it| if (it == .import and it.import.alias.len == 0) {
+            if (exportedLayer(it.import.file, name)) |n| return n;
+        };
+        return null;
+    }
+
+    fn exportedLayer(f: *const File, name: []const u8) ?*Node {
+        const it = f.findTop(name) orelse return null;
+        return if (it == .layer and it.layer.exported) it.layer else null;
+    }
+
+    /// The token group `name` names in this file, as `layer` finds layers.
+    fn group(f: *const File, name: []const u8) ?*Group {
+        if (std.mem.findScalar(u8, name, '.')) |dot| {
+            const imp = f.findImport(name[0..dot]) orelse return null;
+            return exportedGroup(imp.file, name[dot + 1 ..]);
+        }
+        if (f.findTop(name)) |it| return if (it == .group and !it.group.mode) it.group else null;
+        for (f.items.items) |it| if (it == .import and it.import.alias.len == 0) {
+            if (exportedGroup(it.import.file, name)) |g| return g;
+        };
+        return null;
+    }
+
+    fn exportedGroup(f: *const File, name: []const u8) ?*Group {
+        const it = f.findTop(name) orelse return null;
+        return if (it == .group and !it.group.mode and it.group.exported) it.group else null;
+    }
+
+    /// Whether a new top-level layer called `name` would clash with a name
+    /// the file already uses.
+    fn taken(f: *const File, name: []const u8) bool {
+        if (std.mem.eql(u8, name, "artboard") or f.findTop(name) != null) return true;
+        for (f.items.items) |it| if (it == .import) {
+            const imp = it.import;
+            if (imp.alias.len > 0) {
+                if (std.mem.eql(u8, imp.alias, name)) return true;
+            } else if (exportedLayer(imp.file, name) != null or exportedGroup(imp.file, name) != null) return true;
+        };
+        return false;
+    }
+
+    /// How this file names token group `g`: "group" for its own,
+    /// "Alias.group" or "group" through an import; null when it cannot.
+    fn groupName(f: *File, a: Allocator, g: *const Group) Allocator.Error!?[]const u8 {
+        if (g.file == f) return g.name;
+        if (!g.exported) return null;
+        for (f.items.items) |it| if (it == .import and it.import.file == g.file) {
+            const imp = it.import;
+            if (imp.alias.len == 0) return g.name;
+            return try std.mem.concat(a, u8, &.{ imp.alias, ".", g.name });
+        };
+        return null;
+    }
 };
 
 /// One drawn layer: a document shape and the nodes that describe it.
@@ -350,12 +502,16 @@ const Entry = struct {
 /// `Document` it was loaded into and passed back to `write`.
 pub const Source = struct {
     arena_state: std.heap.ArenaAllocator,
-    items: std.ArrayList(Item) = .empty,
-    /// Comments at the end of the file.
-    trailing: []const []const u8 = &.{},
+    /// The design's own file, the one `write` writes.
+    root: File = .{},
+    /// The files the design imports, directly or through other files, each
+    /// once, every file after the files it imports. Read only: a save
+    /// never writes them.
+    imported: std.ArrayList(*File) = .empty,
     entries: std.AutoHashMapUnmanaged(Id, *Entry) = .empty,
-    /// The mode the design was read in, from `mode` on the artboard.
-    active: ?*Group = null,
+    /// The mode the design was read in, from `mode` on the artboard; "" for
+    /// none.
+    active: []const u8 = "",
 
     /// An empty source, to save a document for the first time.
     pub fn create(gpa: Allocator) Allocator.Error!*Source {
@@ -374,30 +530,56 @@ pub const Source = struct {
         return s.arena_state.allocator();
     }
 
-    fn findTop(s: *Source, name: []const u8) ?Item {
-        for (s.items.items) |it| switch (it) {
-            .artboard => {},
-            .group => |g| if (std.mem.eql(u8, g.name, name)) return it,
-            .layer => |n| if (std.mem.eql(u8, n.name, name)) return it,
-        };
-        return null;
-    }
-
     fn artboard(s: *Source) ?*Node {
-        for (s.items.items) |it| if (it == .artboard) return it.artboard;
+        for (s.root.items.items) |it| if (it == .artboard) return it.artboard;
         return null;
     }
 
-    /// The names of the design's modes, in the order written.
+    /// The names of the design's modes: its own, then those its imported
+    /// files export, each name once. Modes of one name from several files
+    /// are one mode.
     pub fn modes(s: *Source, a: Allocator) Allocator.Error![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
-        for (s.items.items) |it| if (it == .group and it.group.mode) try out.append(a, it.group.name);
+        errdefer out.deinit(a);
+        var it = s.modeGroups();
+        while (it.next()) |g| {
+            for (out.items) |name| {
+                if (std.mem.eql(u8, name, g.name)) break;
+            } else try out.append(a, g.name);
+        }
         return out.toOwnedSlice(a);
     }
 
+    /// Every mode that can apply to the design: the design's own, then the
+    /// exported modes of each imported file.
+    fn modeGroups(s: *Source) ModeIterator {
+        return .{ .src = s };
+    }
+
+    const ModeIterator = struct {
+        src: *Source,
+        /// 0 is the design's own file, then each imported file.
+        file: usize = 0,
+        item: usize = 0,
+
+        fn next(m: *ModeIterator) ?*Group {
+            while (true) {
+                const f = if (m.file == 0) &m.src.root else if (m.file <= m.src.imported.items.len) m.src.imported.items[m.file - 1] else return null;
+                if (m.item >= f.items.items.len) {
+                    m.file += 1;
+                    m.item = 0;
+                    continue;
+                }
+                const it = f.items.items[m.item];
+                m.item += 1;
+                if (it == .group and it.group.mode and (m.file == 0 or it.group.exported)) return it.group;
+            }
+        }
+    };
+
     /// The mode the design is drawn in, "" for none.
     pub fn activeMode(s: *const Source) []const u8 {
-        return if (s.active) |g| g.name else "";
+        return s.active;
     }
 
     /// Sets `mode` on the artboard to `name`, or removes it for "", so the
@@ -407,8 +589,8 @@ pub const Source = struct {
         const n = s.artboard() orelse blk: {
             if (name.len == 0) return;
             const n = try a.create(Node);
-            n.* = .{ .name = "artboard" };
-            try s.items.insert(a, 0, .{ .artboard = n });
+            n.* = .{ .name = "artboard", .file = &s.root };
+            try s.root.items.insert(a, s.root.afterImports(), .{ .artboard = n });
             break :blk n;
         };
         for (n.props.items, 0..) |*p, i| if (p.key == .mode) {
@@ -418,16 +600,6 @@ pub const Source = struct {
             return;
         };
         if (name.len > 0) try n.props.append(a, .{ .key = .mode, .value = .{ .string = try a.dupe(u8, name) } });
-    }
-
-    /// The entry of the active mode that replaces `group.name`, if any.
-    fn override(s: *const Source, group: []const u8, name: []const u8) ?*TokenEntry {
-        const m = s.active orelse return null;
-        for (m.entries.items) |*e| {
-            const dot = std.mem.findScalar(u8, e.name, '.') orelse continue;
-            if (std.mem.eql(u8, e.name[0..dot], group) and std.mem.eql(u8, e.name[dot + 1 ..], name)) return e;
-        }
-        return null;
     }
 };
 
@@ -443,6 +615,7 @@ const Token = struct {
 
 const Parser = struct {
     a: Allocator,
+    file: *File,
     src: []const u8,
     pos: usize = 0,
     line: usize,
@@ -543,21 +716,36 @@ const Parser = struct {
         return .{ .tag = tag, .text = s[start..p.pos], .line = line };
     }
 
-    fn parseFile(p: *Parser, src: *Source) (Error || Allocator.Error)!void {
+    fn parseFile(p: *Parser) (Error || Allocator.Error)!void {
+        const f = p.file;
+        var has_artboard = false;
         while (true) {
             var t = try p.next();
             if (t.tag == .eof) break;
             if (t.tag == .at) return p.fail(error.Unsupported, t.line, (try p.peek()).text);
             if (t.tag != .ident) return p.fail(error.Malformed, t.line, t.text);
             const comments = try p.takeComments();
-            if (std.mem.eql(u8, t.text, "import")) return p.fail(error.Unsupported, t.line, "import");
+            if (std.mem.eql(u8, t.text, "import") and (try p.peek()).tag == .string) {
+                const path = try p.unescape(try p.next());
+                var alias: []const u8 = "";
+                if ((try p.peek()).tag == .ident and std.mem.eql(u8, (try p.peek()).text, "as")) {
+                    _ = try p.next();
+                    alias = try p.identifier(try p.next());
+                }
+                if (!validImportPath(path)) return p.fail(error.Malformed, t.line, path);
+                const imp = try p.a.create(Import);
+                imp.* = .{ .path = path, .alias = alias, .comments = comments, .line = t.line };
+                try f.items.append(p.a, .{ .import = imp });
+                continue;
+            }
             if (std.mem.eql(u8, t.text, "artboard") and (try p.peek()).tag == .l_brace) {
-                if (src.artboard() != null) return p.fail(error.Malformed, t.line, "artboard");
+                if (has_artboard) return p.fail(error.Malformed, t.line, "artboard");
+                has_artboard = true;
                 _ = try p.next();
                 const n = try p.a.create(Node);
-                n.* = .{ .name = "artboard", .comments = comments, .line = t.line };
+                n.* = .{ .name = "artboard", .comments = comments, .line = t.line, .file = f };
                 try p.parseBody(n, .artboard, 0);
-                try src.items.append(p.a, .{ .artboard = n });
+                try f.items.append(p.a, .{ .artboard = n });
                 continue;
             }
             var exported = false;
@@ -566,30 +754,35 @@ const Parser = struct {
                 t = try p.expect(.ident);
             }
             const name = try p.identifier(t);
-            if (src.findTop(name) != null) return p.fail(error.Malformed, t.line, name);
+            if (f.findTop(name) != null) return p.fail(error.Malformed, t.line, name);
             _ = try p.expect(.equals);
             const kind_token = try p.expect(.ident);
             const is_mode = std.mem.eql(u8, kind_token.text, "mode");
             if (std.mem.eql(u8, kind_token.text, "tokens") or is_mode) {
                 _ = try p.expect(.l_brace);
                 const g = try p.a.create(Group);
-                g.* = .{ .name = name, .exported = exported, .mode = is_mode, .comments = comments, .line = t.line };
+                g.* = .{ .name = name, .exported = exported, .mode = is_mode, .comments = comments, .line = t.line, .file = f };
                 try p.parseTokens(g);
-                try src.items.append(p.a, .{ .group = g });
+                try f.items.append(p.a, .{ .group = g });
             } else {
                 const n = try p.parseLayer(name, kind_token, comments, t.line, 0);
                 n.exported = exported;
                 n.top_level = true;
-                try src.items.append(p.a, .{ .layer = n });
+                try f.items.append(p.a, .{ .layer = n });
             }
         }
-        src.trailing = try p.takeComments();
+        f.trailing = try p.takeComments();
     }
 
+    /// `group.token` or, for a group an import exports, `Alias.group.token`.
     fn qualified(p: *Parser, t: Token) Error![]const u8 {
-        const dot = std.mem.findScalar(u8, t.text, '.') orelse return p.fail(error.Malformed, t.line, t.text);
-        if (dot == 0 or dot + 1 == t.text.len or std.mem.findScalarPos(u8, t.text, dot + 1, '.') != null)
-            return p.fail(error.Malformed, t.line, t.text);
+        if (!dotted(t.text, 1) and !dotted(t.text, 2)) return p.fail(error.Malformed, t.line, t.text);
+        return t.text;
+    }
+
+    /// A component: `name`, or `Alias.name` for one an import exports.
+    fn base(p: *Parser, t: Token) Error![]const u8 {
+        if (t.tag != .ident or !(dotted(t.text, 0) or dotted(t.text, 1))) return p.fail(error.Malformed, t.line, t.text);
         return t.text;
     }
 
@@ -602,10 +795,10 @@ const Parser = struct {
     fn parseLayer(p: *Parser, name: []const u8, kind_token: Token, comments: []const []const u8, line: usize, depth: usize) (Error || Allocator.Error)!*Node {
         const kind = parseKind(kind_token.text) orelse return p.fail(error.Unsupported, kind_token.line, kind_token.text);
         const n = try p.a.create(Node);
-        n.* = .{ .name = name, .kind = kind, .comments = comments, .line = line };
+        n.* = .{ .name = name, .kind = kind, .comments = comments, .line = line, .file = p.file };
         var t = try p.next();
         if (t.tag == .colon) {
-            n.base = try p.identifier(try p.next());
+            n.base = try p.base(try p.next());
             t = try p.next();
         }
         if (t.tag != .l_brace) return p.fail(error.Malformed, t.line, t.text);
@@ -652,7 +845,7 @@ const Parser = struct {
                     if (body == .artboard or body == .layer) return p.fail(error.UnknownReference, t.line, name);
                     if (n.child(name) != null) return p.fail(error.Malformed, t.line, name);
                     const o = try p.a.create(Node);
-                    o.* = .{ .name = name, .comments = comments, .line = t.line };
+                    o.* = .{ .name = name, .comments = comments, .line = t.line, .file = p.file };
                     try p.parseBody(o, .override, depth + 1);
                     try n.children.append(p.a, o);
                 },
@@ -707,16 +900,15 @@ const Parser = struct {
                 if (std.mem.eql(u8, t.text, "none")) return .{ .color = null };
                 if (std.mem.eql(u8, t.text, "true")) return .{ .boolean = true };
                 if (std.mem.eql(u8, t.text, "false")) return .{ .boolean = false };
-                var it = std.mem.splitScalar(u8, t.text, '.');
-                const first = it.first();
-                const second = it.next();
-                if (it.next() != null) return p.fail(error.Unsupported, t.line, t.text);
-                if (second) |s| {
-                    if (first.len == 0 or s.len == 0) return p.fail(error.Malformed, t.line, t.text);
-                    return .{ .ref = .{ .group = first, .name = s } };
+                // `token` in a group, `group.token`, or `Alias.group.token`.
+                if (std.mem.findScalarLast(u8, t.text, '.')) |dot| {
+                    if (!dotted(t.text, 1) and !dotted(t.text, 2)) {
+                        return p.fail(if (dotted(t.text, 3)) error.Unsupported else error.Malformed, t.line, t.text);
+                    }
+                    return .{ .ref = .{ .group = t.text[0..dot], .name = t.text[dot + 1 ..] } };
                 }
                 if (!in_tokens) return p.fail(error.UnknownReference, t.line, t.text);
-                return .{ .ref = .{ .group = "", .name = first } };
+                return .{ .ref = .{ .group = "", .name = t.text } };
             },
             // Structured values such as `border: {...}` or `point(0, 4)`.
             .l_brace, .l_bracket => return p.fail(error.Unsupported, t.line, t.text),
@@ -750,6 +942,22 @@ const Parser = struct {
 
 fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+/// Whether `s` is `dots` + 1 nonempty names joined by dots.
+fn dotted(s: []const u8, dots: usize) bool {
+    var it = std.mem.splitScalar(u8, s, '.');
+    var n: usize = 0;
+    while (it.next()) |part| : (n += 1) if (part.len == 0) return false;
+    return n == dots + 1;
+}
+
+/// An import path: relative, with `/` between folders, to a `.kannwas` file.
+fn validImportPath(path: []const u8) bool {
+    if (!std.mem.endsWith(u8, path, ".kannwas") or path.len == ".kannwas".len) return false;
+    if (path[0] == '/' or std.mem.findScalar(u8, path, '\\') != null or std.mem.findScalar(u8, path, 0) != null) return false;
+    // No drive letters or URLs.
+    return std.mem.findScalar(u8, path, ':') == null;
 }
 
 pub fn parseKind(s: []const u8) ?Kind {
@@ -788,44 +996,78 @@ const Resolver = struct {
     src: *Source,
     a: Allocator,
     diag: ?*Diagnostics,
+    /// The file being resolved: names in it are looked up in its scope.
+    file: *File,
     layers: usize = 0,
 
     fn fail(r: *Resolver, err: Error, line: usize, what: []const u8) Error {
-        if (r.diag) |d| d.set(line, what);
+        return r.failIn(r.file, err, line, what);
+    }
+
+    fn failIn(r: *Resolver, f: *File, err: Error, line: usize, what: []const u8) Error {
+        if (r.diag) |d| {
+            d.set(line, what);
+            if (f != &r.src.root) d.setFile(f.path);
+        }
         return err;
     }
 
-    fn token(r: *Resolver, group_name: []const u8, ref: Ref, line: usize) Error!Value {
-        const g_name = if (ref.group.len == 0) group_name else ref.group;
-        const g = if (r.src.findTop(g_name)) |it| switch (it) {
-            .group => |g| if (g.mode) null else g,
-            else => null,
-        } else null;
-        const e = (if (g) |gg| gg.find(ref.name) else null) orelse {
-            var buf: [64]u8 = undefined;
-            const full = std.mem.print(&buf, "{s}.{s}", .{ g_name, ref.name }) catch ref.name;
-            return r.fail(error.UnknownReference, line, full);
-        };
+    /// The token `ref` names in `scope`; a reference without a group, an
+    /// alias in a token group, names a token of `home`.
+    fn find(r: *Resolver, scope: *File, home: ?*Group, ref: Ref, line: usize) Error!*TokenEntry {
+        const g = if (ref.group.len == 0) home else scope.group(ref.group);
+        if (g) |gg| if (gg.find(ref.name)) |e| return e;
+        var buf: [64]u8 = undefined;
+        const group_name = if (ref.group.len == 0) (if (home) |h| h.name else "") else ref.group;
+        const full = std.mem.print(&buf, "{s}.{s}", .{ group_name, ref.name }) catch ref.name;
+        return r.failIn(scope, error.UnknownReference, line, full);
+    }
+
+    /// What `e` gives in the active mode, through any aliases.
+    fn resolve(r: *Resolver, e: *TokenEntry) Error!Value {
         switch (e.state) {
             .resolved => return e.resolved,
-            .resolving => return r.fail(error.CircularReference, e.line, e.name),
+            .resolving => return r.failIn(e.group.file, error.CircularReference, e.line, e.name),
             .unresolved => {},
         }
         e.state = .resolving;
+        if (e.value == .ref) e.value.ref.target = try r.find(e.group.file, e.group, e.value.ref, e.line);
         // In a mode that changes it, the mode's value; aliases there name
         // tokens of the same group, as in the group.
-        const own = r.src.override(g.?.name, e.name) orelse e;
-        e.resolved = switch (own.value) {
-            .ref => |inner| try r.token(g.?.name, inner, own.line),
-            else => own.value,
+        e.resolved = if (e.mode) |m| switch (m.value) {
+            .ref => |*inner| blk: {
+                inner.target = try r.find(e.mode_file, e.group, inner.*, m.line);
+                break :blk try r.resolve(inner.target.?);
+            },
+            else => m.value,
+        } else switch (e.value) {
+            .ref => |inner| try r.resolve(inner.target.?),
+            else => e.value,
         };
         e.state = .resolved;
         return e.resolved;
     }
 
-    fn layer(r: *Resolver, name: []const u8, line: usize) Error!*Node {
-        if (r.src.findTop(name)) |it| if (it == .layer) return it.layer;
-        return r.fail(error.UnknownReference, line, name);
+    /// Binds the token `v` refers to, if any, and checks it gives `key`
+    /// a value of its type.
+    fn bind(r: *Resolver, v: *Value, key: Key, line: usize) Error!void {
+        if (v.* != .ref) return;
+        const t = try r.find(r.file, null, v.ref, line);
+        v.ref.target = t;
+        if ((try r.resolve(t)).valueType().? != key.valueType()) return r.fail(error.TypeMismatch, line, key.text());
+    }
+
+    /// The token a mode's entry, such as `colors.ink` or
+    /// `Colors.colors.ink`, gives a value.
+    fn modeTarget(r: *Resolver, mode: *Group, e: *const TokenEntry) Error!*TokenEntry {
+        const dot = std.mem.findScalarLast(u8, e.name, '.').?;
+        return r.find(mode.file, null, .{ .group = e.name[0..dot], .name = e.name[dot + 1 ..] }, e.line);
+    }
+
+    /// Sets `base_node` on `n` and everything inside it.
+    fn bindBases(r: *Resolver, n: *Node) Error!void {
+        if (n.base) |b| n.base_node = r.file.layer(b) orelse return r.fail(error.UnknownReference, n.line, b);
+        for (n.children.items) |c| try r.bindBases(c);
     }
 
     /// The node and its bases, most specific first.
@@ -834,17 +1076,17 @@ const Resolver = struct {
         while (true) {
             for (out.items) |seen| if (seen == cur) return r.fail(error.CircularReference, n.line, cur.name);
             try out.append(r.a, cur);
-            const base_name = cur.base orelse break;
-            const base = try r.layer(base_name, cur.line);
-            if (base.kind != cur.kind) return r.fail(error.TypeMismatch, cur.line, base_name);
+            const base = cur.base_node orelse break;
+            if (base.kind != cur.kind) return r.failIn(cur.file, error.TypeMismatch, cur.line, cur.base.?);
             cur = base;
         }
     }
 
-    /// Orders top-level layers so every base comes before its instances.
+    /// Orders the file's top-level layers so every base comes before its
+    /// instances. Bases in imported files are ready already.
     fn order(r: *Resolver, out: *std.ArrayList(*Node)) (Error || Allocator.Error)!void {
         var state: std.AutoHashMapUnmanaged(*Node, bool) = .empty;
-        for (r.src.items.items) |it| if (it == .layer) try r.visit(it.layer, &state, out);
+        for (r.file.items.items) |it| if (it == .layer) try r.visit(it.layer, &state, out);
     }
 
     fn visit(r: *Resolver, top: *Node, state: *std.AutoHashMapUnmanaged(*Node, bool), out: *std.ArrayList(*Node)) (Error || Allocator.Error)!void {
@@ -859,7 +1101,7 @@ const Resolver = struct {
     }
 
     fn visitBases(r: *Resolver, n: *Node, state: *std.AutoHashMapUnmanaged(*Node, bool), out: *std.ArrayList(*Node)) (Error || Allocator.Error)!void {
-        if (n.base) |b| try r.visit(try r.layer(b, n.line), state, out);
+        if (n.base_node) |b| if (b.file == r.file) try r.visit(b, state, out);
         for (n.children.items) |c| try r.visitBases(c, state, out);
     }
 
@@ -874,12 +1116,9 @@ const Resolver = struct {
             kind = k;
             break;
         };
-        for (head.props.items) |p| {
+        for (head.props.items) |*p| {
             if (!p.key.allowed(kind.?)) return r.fail(error.Unsupported, p.line, p.key.text());
-            if (p.value == .ref) {
-                const v = try r.token("", p.value.ref, p.line);
-                if (v.valueType().? != p.key.valueType()) return r.fail(error.TypeMismatch, p.line, p.key.text());
-            }
+            try r.bind(&p.value, p.key, p.line);
         }
 
         // Children: the deepest base's declarations first, then each more
@@ -906,7 +1145,7 @@ const Resolver = struct {
         }
         for (kids.items) |*k| if (head.child(k.name) != k.chain.items[0]) {
             const o = try r.a.create(Node);
-            o.* = .{ .name = k.name };
+            o.* = .{ .name = k.name, .file = head.file };
             try head.children.append(r.a, o);
             try k.chain.insert(r.a, 0, o);
         };
@@ -921,18 +1160,16 @@ const Resolver = struct {
     }
 };
 
-fn evalValue(src: *Source, v: Value) Value {
-    if (v != .ref) return v;
-    const g = src.findTop(v.ref.group).?.group;
-    return g.find(v.ref.name).?.resolved;
+fn evalValue(v: Value) Value {
+    return if (v == .ref) v.ref.target.?.resolved else v;
 }
 
 /// The value `chain` gives `key`, or null when no node sets it. A layer's
 /// name and position belong to it and do not pass from a component to its
 /// instances.
-fn lookup(src: *Source, chain: []const *Node, key: Key) ?Value {
+fn lookup(chain: []const *Node, key: Key) ?Value {
     for (chain) |n| {
-        if (n.prop(key)) |p| return evalValue(src, p.value);
+        if (n.prop(key)) |p| return evalValue(p.value);
         if (n.kind != null and isLocal(key)) return if (key == .name) .{ .string = n.name } else null;
     }
     return null;
@@ -961,8 +1198,8 @@ fn defaultValue(key: Key) Value {
     };
 }
 
-fn resolved(src: *Source, chain: []const *Node, key: Key) Value {
-    return lookup(src, chain, key) orelse defaultValue(key);
+fn resolved(chain: []const *Node, key: Key) Value {
+    return lookup(chain, key) orelse defaultValue(key);
 }
 
 /// A shape's value for `key`, with positions relative to `px`, `py`.
@@ -1020,59 +1257,59 @@ fn shapeValue(s: Shape, key: Key, px: f32, py: f32) Value {
     };
 }
 
-fn shapeOf(src: *Source, e: *Entry, px: f32, py: f32) Shape {
+fn shapeOf(e: *Entry, px: f32, py: f32) Shape {
     const c = e.chain;
     return .{
         .id = 0,
         .kind = e.kind,
-        .name = resolved(src, c, .name).string,
-        .x = px + resolved(src, c, .left).number,
-        .y = py + resolved(src, c, .top).number,
-        .w = resolved(src, c, .width).number,
-        .h = resolved(src, c, .height).number,
-        .fill = resolved(src, c, .fill).color,
-        .stroke = resolved(src, c, .stroke).color,
-        .stroke_width = resolved(src, c, .stroke_width).number,
-        .opacity = resolved(src, c, .opacity).number,
-        .corner_radius = if (e.kind == .rect) resolved(src, c, .corner_radius).number else 0,
-        .text = if (e.kind == .text) resolved(src, c, .contents).string else "",
-        .font_size = if (e.kind == .text) resolved(src, c, .font_size).number else 16,
-        .text_align = if (e.kind == .text) resolved(src, c, .@"align").text_align else .left,
-        .font_family = if (e.kind == .text) resolved(src, c, .font_family).string else "",
-        .font_weight = if (e.kind == .text) resolved(src, c, .font_weight).number else 400,
-        .letter_spacing = if (e.kind == .text) resolved(src, c, .letter_spacing).number else 0,
-        .line_height = if (e.kind == .text) resolved(src, c, .line_height).number else 1.2,
-        .italic = if (e.kind == .text) resolved(src, c, .italic).boolean else false,
-        .wrap = if (e.kind == .text) resolved(src, c, .wrap).boolean else false,
-        .wrap_style = if (e.kind == .text) resolved(src, c, .text_wrap_style).wrap_style else .auto,
-        .strong_weight = if (e.kind == .text) resolved(src, c, .strong_weight).number else 0,
-        .strong_family = if (e.kind == .text) resolved(src, c, .strong_family).string else "",
-        .strong_size = if (e.kind == .text) resolved(src, c, .strong_size).number else 0,
-        .text_indent = if (e.kind == .text) resolved(src, c, .text_indent).number else 0,
-        .path = if (e.kind == .vector) resolved(src, c, .path).string else "",
-        .gradient = if (Key.gradient.allowed(e.kind)) resolved(src, c, .gradient).string else "",
-        .stroke_dash = if (e.kind == .vector) resolved(src, c, .stroke_dash).number else 0,
-        .stroke_gap = if (e.kind == .vector) resolved(src, c, .stroke_gap).number else 0,
-        .stroke_round = if (e.kind == .vector) resolved(src, c, .stroke_round).boolean else false,
-        .image = if (Key.image.allowed(e.kind)) resolved(src, c, .image).string else "",
-        .image_fit = if (Key.image_fit.allowed(e.kind)) resolved(src, c, .image_fit).image_fit else .cover,
-        .clip = if (e.kind == .rect) resolved(src, c, .clip).boolean else false,
-        .shadow = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow).color else null,
-        .shadow_x = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_x).number else 0,
-        .shadow_y = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_y).number else 4,
-        .shadow_blur = if (Key.shadow.allowed(e.kind)) resolved(src, c, .shadow_blur).number else 12,
-        .backdrop_blur = if (e.kind == .rect) resolved(src, c, .backdrop_blur).number else 0,
-        .reflow = if (e.kind == .rect) resolved(src, c, .reflow).boolean else false,
-        .underline_thickness = if (e.kind == .text) resolved(src, c, .underline_thickness).number else 0,
-        .underline_offset = if (e.kind == .text) resolved(src, c, .underline_offset).number else 0,
-        .underline_color = if (e.kind == .text) resolved(src, c, .underline_color).color else null,
-        .@"inline" = e.kind != .text and resolved(src, c, .@"inline").boolean,
-        .fade_top = if (Key.fade_top.allowed(e.kind)) resolved(src, c, .fade_top).number else 0,
-        .fade_bottom = if (Key.fade_bottom.allowed(e.kind)) resolved(src, c, .fade_bottom).number else 0,
-        .fade_left = if (Key.fade_left.allowed(e.kind)) resolved(src, c, .fade_left).number else 0,
-        .fade_right = if (Key.fade_right.allowed(e.kind)) resolved(src, c, .fade_right).number else 0,
-        .visible = resolved(src, c, .visible).boolean,
-        .locked = resolved(src, c, .locked).boolean,
+        .name = resolved(c, .name).string,
+        .x = px + resolved(c, .left).number,
+        .y = py + resolved(c, .top).number,
+        .w = resolved(c, .width).number,
+        .h = resolved(c, .height).number,
+        .fill = resolved(c, .fill).color,
+        .stroke = resolved(c, .stroke).color,
+        .stroke_width = resolved(c, .stroke_width).number,
+        .opacity = resolved(c, .opacity).number,
+        .corner_radius = if (e.kind == .rect) resolved(c, .corner_radius).number else 0,
+        .text = if (e.kind == .text) resolved(c, .contents).string else "",
+        .font_size = if (e.kind == .text) resolved(c, .font_size).number else 16,
+        .text_align = if (e.kind == .text) resolved(c, .@"align").text_align else .left,
+        .font_family = if (e.kind == .text) resolved(c, .font_family).string else "",
+        .font_weight = if (e.kind == .text) resolved(c, .font_weight).number else 400,
+        .letter_spacing = if (e.kind == .text) resolved(c, .letter_spacing).number else 0,
+        .line_height = if (e.kind == .text) resolved(c, .line_height).number else 1.2,
+        .italic = if (e.kind == .text) resolved(c, .italic).boolean else false,
+        .wrap = if (e.kind == .text) resolved(c, .wrap).boolean else false,
+        .wrap_style = if (e.kind == .text) resolved(c, .text_wrap_style).wrap_style else .auto,
+        .strong_weight = if (e.kind == .text) resolved(c, .strong_weight).number else 0,
+        .strong_family = if (e.kind == .text) resolved(c, .strong_family).string else "",
+        .strong_size = if (e.kind == .text) resolved(c, .strong_size).number else 0,
+        .text_indent = if (e.kind == .text) resolved(c, .text_indent).number else 0,
+        .path = if (e.kind == .vector) resolved(c, .path).string else "",
+        .gradient = if (Key.gradient.allowed(e.kind)) resolved(c, .gradient).string else "",
+        .stroke_dash = if (e.kind == .vector) resolved(c, .stroke_dash).number else 0,
+        .stroke_gap = if (e.kind == .vector) resolved(c, .stroke_gap).number else 0,
+        .stroke_round = if (e.kind == .vector) resolved(c, .stroke_round).boolean else false,
+        .image = if (Key.image.allowed(e.kind)) resolved(c, .image).string else "",
+        .image_fit = if (Key.image_fit.allowed(e.kind)) resolved(c, .image_fit).image_fit else .cover,
+        .clip = if (e.kind == .rect) resolved(c, .clip).boolean else false,
+        .shadow = if (Key.shadow.allowed(e.kind)) resolved(c, .shadow).color else null,
+        .shadow_x = if (Key.shadow.allowed(e.kind)) resolved(c, .shadow_x).number else 0,
+        .shadow_y = if (Key.shadow.allowed(e.kind)) resolved(c, .shadow_y).number else 4,
+        .shadow_blur = if (Key.shadow.allowed(e.kind)) resolved(c, .shadow_blur).number else 12,
+        .backdrop_blur = if (e.kind == .rect) resolved(c, .backdrop_blur).number else 0,
+        .reflow = if (e.kind == .rect) resolved(c, .reflow).boolean else false,
+        .underline_thickness = if (e.kind == .text) resolved(c, .underline_thickness).number else 0,
+        .underline_offset = if (e.kind == .text) resolved(c, .underline_offset).number else 0,
+        .underline_color = if (e.kind == .text) resolved(c, .underline_color).color else null,
+        .@"inline" = e.kind != .text and resolved(c, .@"inline").boolean,
+        .fade_top = if (Key.fade_top.allowed(e.kind)) resolved(c, .fade_top).number else 0,
+        .fade_bottom = if (Key.fade_bottom.allowed(e.kind)) resolved(c, .fade_bottom).number else 0,
+        .fade_left = if (Key.fade_left.allowed(e.kind)) resolved(c, .fade_left).number else 0,
+        .fade_right = if (Key.fade_right.allowed(e.kind)) resolved(c, .fade_right).number else 0,
+        .visible = resolved(c, .visible).boolean,
+        .locked = resolved(c, .locked).boolean,
     };
 }
 
@@ -1100,7 +1337,7 @@ pub fn isImageUrl(s: []const u8) bool {
 }
 
 fn addShapes(r: *Resolver, doc: *Document, e: *Entry, parent: ?Id, px: f32, py: f32) (Error || Allocator.Error)!void {
-    var s = shapeOf(r.src, e, px, py);
+    var s = shapeOf(e, px, py);
     // Frames carry their children and instances their parts when moved.
     s.parent = parent;
     try checkShape(r, e, s);
@@ -1128,73 +1365,216 @@ fn keepStrings(a: Allocator, old: ?Shape, s: Shape) Allocator.Error!Shape {
     return c;
 }
 
+/// How the reader gets the files a design imports.
+pub const Files = struct {
+    ctx: *const anyopaque,
+    /// The design's own file name, such as "FOCUS.kannwas", so a file that
+    /// imports it back is a cycle.
+    name: []const u8,
+    /// Reads the whole file at `path`, relative to the design's folder,
+    /// allocating from `a`: FileNotFound when it is missing or unreadable.
+    readFn: *const fn (ctx: *const anyopaque, a: Allocator, path: []const u8) (error{FileNotFound} || Allocator.Error)![]const u8,
+};
+
 /// Reads the version 2 text after the header line into a new document and
-/// the source it came from. `text` may be freed on return. `first_line` is the line number of `text[0]`.
+/// the source it came from. `text` may be freed on return. `first_line` is
+/// the line number of `text[0]`. A design that imports files needs `files`.
 pub fn read(gpa: Allocator, text: []const u8, first_line: usize, diag: ?*Diagnostics) (Error || Allocator.Error)!struct { Document, *Source } {
+    return readFiles(gpa, text, first_line, null, diag);
+}
+
+/// `read`, for a design whose imports `files` reads.
+pub fn readFiles(gpa: Allocator, text: []const u8, first_line: usize, files: ?Files, diag: ?*Diagnostics) (Error || Allocator.Error)!struct { Document, *Source } {
     const src = try Source.create(gpa);
     errdefer src.destroy();
     const a = src.arena();
+    if (files) |f| src.root.path = f.name;
     // Names, keys and references point into the text, so the source keeps
     // its own copy and callers may free theirs on return.
-    const own = try a.dupe(u8, text);
+    var loader: Loader = .{ .src = src, .files = files, .diag = diag };
+    try loader.load(&src.root, try a.dupe(u8, text), first_line);
 
-    var p: Parser = .{ .a = a, .src = own, .line = first_line, .diag = diag };
-    try p.parseFile(src);
+    // Each imported file is checked as a design of its own, in the mode
+    // of the design that imports it, before the files that import it.
+    const all = try a.alloc(*File, src.imported.items.len + 1);
+    @memcpy(all[0..src.imported.items.len], src.imported.items);
+    all[all.len - 1] = &src.root;
+    var r: Resolver = .{ .src = src, .a = a, .diag = diag, .file = &src.root };
+    for (all) |f| {
+        r.file = f;
+        try checkScope(&r, f);
+        for (f.items.items) |it| switch (it) {
+            .group => |g| for (g.entries.items) |*e| {
+                e.group = g;
+            },
+            .layer => |n| try r.bindBases(n),
+            .artboard, .import => {},
+        };
+    }
 
-    var r: Resolver = .{ .src = src, .a = a, .diag = diag };
+    r.file = &src.root;
     if (src.artboard()) |n| if (n.prop(.mode)) |pr| if (pr.value == .string and pr.value.string.len > 0) {
-        const it = src.findTop(pr.value.string);
-        if (it == null or it.? != .group or !it.?.group.mode) return r.fail(error.UnknownReference, pr.line, pr.value.string);
-        src.active = it.?.group;
-    };
-    for (src.items.items) |it| switch (it) {
-        .group => |g| for (g.entries.items) |e| {
-            if (!g.mode) {
-                _ = try r.token(g.name, .{ .group = g.name, .name = e.name }, e.line);
-                continue;
+        src.active = pr.value.string;
+        var found = false;
+        var modes = src.modeGroups();
+        while (modes.next()) |g| if (std.mem.eql(u8, g.name, src.active)) {
+            found = true;
+            for (g.entries.items) |*e| {
+                const t = try r.modeTarget(g, e);
+                if (t.mode != null) return r.failIn(g.file, error.Conflict, e.line, e.name);
+                t.mode = e;
+                t.mode_file = g.file;
             }
-            // Each token a mode changes exists, and so does what it
-            // refers to.
-            const dot = std.mem.findScalar(u8, e.name, '.').?;
-            const target: Ref = .{ .group = e.name[0..dot], .name = e.name[dot + 1 ..] };
-            const was = try r.token("", target, e.line);
-            if (e.value == .ref) {
-                const v = try r.token(target.group, e.value.ref, e.line);
-                if (v.valueType() != was.valueType()) return r.fail(error.TypeMismatch, e.line, e.name);
-            } else if (e.value.valueType() != was.valueType()) return r.fail(error.TypeMismatch, e.line, e.name);
-        },
-        .artboard => |n| for (n.props.items) |pr| {
-            if (!pr.key.allowed(null)) return r.fail(error.Unsupported, pr.line, pr.key.text());
-            if (pr.value == .ref) {
-                const v = try r.token("", pr.value.ref, pr.line);
-                if (v.valueType().? != pr.key.valueType()) return r.fail(error.TypeMismatch, pr.line, pr.key.text());
-            }
-        },
-        .layer => {},
+        };
+        if (!found) return r.fail(error.UnknownReference, pr.line, src.active);
     };
 
-    var order: std.ArrayList(*Node) = .empty;
-    try r.order(&order);
-    for (order.items) |top| {
-        var chain: std.ArrayList(*Node) = .empty;
-        try r.chainOf(top, &chain);
-        _ = try r.expand(chain.items, top);
+    for (all) |f| {
+        r.file = f;
+        r.layers = 0;
+        for (f.items.items) |it| switch (it) {
+            .group => |g| for (g.entries.items) |*e| {
+                if (!g.mode) {
+                    _ = try r.resolve(e);
+                    continue;
+                }
+                // Each token a mode changes exists, and so does what it
+                // refers to.
+                const t = try r.modeTarget(g, e);
+                const was = try r.resolve(t);
+                if (e.value == .ref) {
+                    e.value.ref.target = try r.find(f, t.group, e.value.ref, e.line);
+                    const v = try r.resolve(e.value.ref.target.?);
+                    if (v.valueType() != was.valueType()) return r.fail(error.TypeMismatch, e.line, e.name);
+                } else if (e.value.valueType() != was.valueType()) return r.fail(error.TypeMismatch, e.line, e.name);
+            },
+            .artboard => |n| for (n.props.items) |*pr| {
+                if (!pr.key.allowed(null)) return r.fail(error.Unsupported, pr.line, pr.key.text());
+                try r.bind(&pr.value, pr.key, pr.line);
+            },
+            .layer, .import => {},
+        };
+
+        var order: std.ArrayList(*Node) = .empty;
+        try r.order(&order);
+        for (order.items) |top| {
+            var chain: std.ArrayList(*Node) = .empty;
+            try r.chainOf(top, &chain);
+            _ = try r.expand(chain.items, top);
+        }
+        // The design's own layers are checked as they are drawn below.
+        if (f != &src.root) for (f.items.items) |it| if (it == .layer) try checkTree(&r, it.layer.entry.?, 0, 0);
     }
 
     var doc: Document = .init(gpa);
     errdefer doc.deinit();
     try doc.beginEdit();
     if (src.artboard()) |n| {
-        if (n.prop(.width)) |pr| doc.width = evalValue(src, pr.value).number;
-        if (n.prop(.height)) |pr| doc.height = evalValue(src, pr.value).number;
-        if (n.prop(.background)) |pr| doc.background = evalValue(src, pr.value).color;
+        if (n.prop(.width)) |pr| doc.width = evalValue(pr.value).number;
+        if (n.prop(.height)) |pr| doc.height = evalValue(pr.value).number;
+        if (n.prop(.background)) |pr| doc.background = evalValue(pr.value).color;
         if (doc.width <= 0 or doc.height <= 0) return r.fail(error.Malformed, n.line, "artboard");
     }
-    for (src.items.items) |it| if (it == .layer) try addShapes(&r, &doc, it.layer.entry.?, null, 0, 0);
+    for (src.root.items.items) |it| if (it == .layer) try addShapes(&r, &doc, it.layer.entry.?, null, 0, 0);
     doc.clearHistory();
     doc.revision = 0;
     return .{ doc, src };
 }
+
+/// Checks the layers an imported file draws on its own canvas.
+fn checkTree(r: *Resolver, e: *Entry, px: f32, py: f32) Error!void {
+    const s = shapeOf(e, px, py);
+    try checkShape(r, e, s);
+    for (e.children) |c| try checkTree(r, c, s.x, s.y);
+}
+
+/// Refuses two things of one name in `f`'s scope: its own top-level
+/// names, its imports' aliases, and the names unqualified imports bring in.
+/// Modes are not in it: modes of one name are one mode.
+fn checkScope(r: *Resolver, f: *File) (Error || Allocator.Error)!void {
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    defer names.deinit(r.a);
+    for (f.items.items) |it| switch (it) {
+        .group => |g| try names.put(r.a, g.name, {}),
+        .layer => |n| try names.put(r.a, n.name, {}),
+        .artboard, .import => {},
+    };
+    for (f.items.items) |it| if (it == .import) {
+        const imp = it.import;
+        if (imp.alias.len > 0) {
+            if ((try names.getOrPut(r.a, imp.alias)).found_existing) return r.fail(error.Conflict, imp.line, imp.alias);
+            continue;
+        }
+        for (imp.file.items.items) |x| {
+            const name = switch (x) {
+                .group => |g| if (g.exported and !g.mode) g.name else continue,
+                .layer => |n| if (n.exported) n.name else continue,
+                .artboard, .import => continue,
+            };
+            if ((try names.getOrPut(r.a, name)).found_existing) return r.fail(error.Conflict, imp.line, name);
+        }
+    };
+}
+
+/// Reads a file and, depth first, the files it imports, each once.
+const Loader = struct {
+    src: *Source,
+    files: ?Files,
+    diag: ?*Diagnostics,
+    /// The files being read, the design first, to find import cycles.
+    stack: std.ArrayList(*File) = .empty,
+
+    fn fail(l: *Loader, f: *File, err: Error, line: usize, what: []const u8) Error {
+        if (l.diag) |d| {
+            d.set(line, what);
+            if (f != &l.src.root) d.setFile(f.path);
+        }
+        return err;
+    }
+
+    /// Parses `text`, which the source owns, into `f`, then reads its
+    /// imports.
+    fn load(l: *Loader, f: *File, text: []const u8, first_line: usize) (Error || Allocator.Error)!void {
+        const a = l.src.arena();
+        var p: Parser = .{ .a = a, .file = f, .src = text, .line = first_line, .diag = l.diag };
+        p.parseFile() catch |err| {
+            if (l.diag) |d| if (f != &l.src.root) d.setFile(f.path);
+            return err;
+        };
+        try l.stack.append(a, f);
+        defer _ = l.stack.pop();
+        for (f.items.items, 0..) |it, i| if (it == .import) {
+            const imp = it.import;
+            const dir = std.fs.path.dirnamePosix(f.path) orelse ".";
+            const path = try std.fs.path.resolvePosix(a, &.{ dir, imp.path });
+            for (f.items.items[0..i]) |before| if (before == .import and std.mem.eql(u8, before.import.file.path, path)) {
+                return l.fail(f, error.Conflict, imp.line, imp.path);
+            };
+            for (l.stack.items) |open| if (std.mem.eql(u8, open.path, path)) return l.fail(f, error.ImportCycle, imp.line, imp.path);
+            imp.file = for (l.src.imported.items) |done| {
+                if (std.mem.eql(u8, done.path, path)) break done;
+            } else try l.read(f, imp, path);
+        };
+    }
+
+    fn read(l: *Loader, from: *File, imp: *Import, path: []const u8) (Error || Allocator.Error)!*File {
+        const a = l.src.arena();
+        const files = l.files orelse return l.fail(from, error.Unsupported, imp.line, "import");
+        const bytes = files.readFn(files.ctx, a, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound => return l.fail(from, error.MissingFile, imp.line, imp.path),
+        };
+        const f = try a.create(File);
+        f.* = .{ .path = path };
+        const nl = std.mem.findScalar(u8, bytes, '\n') orelse bytes.len;
+        var header_buf: [16]u8 = undefined;
+        const header = std.mem.print(&header_buf, "kannwas {d}", .{version}) catch unreachable;
+        if (!std.mem.eql(u8, std.mem.trimEnd(u8, bytes[0..nl], "\r"), header)) return l.fail(f, error.Malformed, 1, header);
+        try l.load(f, bytes[@min(nl + 1, bytes.len)..], 2);
+        try l.src.imported.append(a, f);
+        return f;
+    }
+};
 
 // ---- writing -----------------------------------------------------------
 
@@ -1234,24 +1614,24 @@ const Merge = struct {
     }
 
     /// The value `e` would have for `key` if its head did not set it.
-    fn inherited(m: *Merge, e: *Entry, key: Key) Value {
+    fn inherited(e: *Entry, key: Key) Value {
         if (e.head.kind != null and isLocal(key)) return if (key == .name) .{ .string = e.head.name } else defaultValue(key);
-        return resolved(m.src, e.chain[1..], key);
+        return resolved(e.chain[1..], key);
     }
 
     /// Makes `e` resolve `key` to `want`, keeping a token reference or an
     /// inherited value that already gives it.
     fn apply(m: *Merge, e: *Entry, key: Key, want: Value) Allocator.Error!void {
         if (e.head.prop(key)) |p| {
-            if (evalValue(m.src, p.value).equals(want, key)) return;
-            if (p.detached) |ref| if (evalValue(m.src, ref).equals(want, key)) {
+            if (evalValue(p.value).equals(want, key)) return;
+            if (p.detached) |ref| if (evalValue(ref).equals(want, key)) {
                 p.value = ref;
                 p.detached = null;
                 return;
             };
             if (p.value == .ref) p.detached = p.value;
             p.value = try m.persist(want);
-        } else if (!m.inherited(e, key).equals(want, key)) {
+        } else if (!inherited(e, key).equals(want, key)) {
             try e.head.props.append(m.src.arena(), .{ .key = key, .value = try m.persist(want) });
         }
     }
@@ -1274,8 +1654,7 @@ const Merge = struct {
 
     fn markNeeded(m: *Merge, e: *Entry, keep: bool) Allocator.Error!bool {
         var changed = false;
-        if (e.head.kind != null and (keep or m.shape(e) != null)) if (e.head.base) |b| {
-            const base = m.src.findTop(b).?.layer;
+        if (e.head.kind != null and (keep or m.shape(e) != null)) if (e.head.base_node) |base| {
             if (!m.needed.contains(base)) {
                 try m.needed.put(m.tmp, base, {});
                 changed = true;
@@ -1297,8 +1676,8 @@ const Merge = struct {
             x = s.x;
             y = s.y;
         } else if (keep or e.head.kind == null) {
-            x = px + resolved(m.src, e.chain, .left).number;
-            y = py + resolved(m.src, e.chain, .top).number;
+            x = px + resolved(e.chain, .left).number;
+            y = py + resolved(e.chain, .top).number;
         } else {
             // Children are now placed relative to a new parent.
             e.base.x = std.math.nan(f32);
@@ -1338,7 +1717,7 @@ const Merge = struct {
             var value = want;
             for (e.chain) |c| {
                 if (c.prop(key)) |p| {
-                    if (p.value == .ref and evalValue(m.src, p.value).equals(want, key)) value = p.value;
+                    if (p.value == .ref and evalValue(p.value).equals(want, key)) value = try m.refHere(p.value.ref) orelse want;
                     break;
                 }
                 if (c.kind != null and isLocal(key)) break;
@@ -1354,6 +1733,15 @@ const Merge = struct {
         o.* = .{ .node = n, .key = m.index(e), .moved = true };
         for (e.children) |c| try m.materialize(c, s.x, s.y, &o.children);
         try out.append(m.tmp, o);
+    }
+
+    /// `ref`, written in any file, as the design itself would write it;
+    /// null when the design cannot name the token.
+    fn refHere(m: *Merge, ref: Ref) Allocator.Error!?Value {
+        const t = ref.target.?;
+        // An alias inside a token group never reaches a layer.
+        const group = try m.src.root.groupName(m.tmp, t.group) orelse return null;
+        return .{ .ref = .{ .group = group, .name = t.name, .target = t } };
     }
 
     /// Adds a layer for a shape the source does not know yet: inside its
@@ -1381,6 +1769,7 @@ const Merge = struct {
             .name = try m.newName(s.name, if (parent) |pe| pe.head else null),
             .kind = s.kind,
             .top_level = parent == null,
+            .file = &m.src.root,
         };
         const chain = try a.alloc(*Node, 1);
         chain[0] = n;
@@ -1404,7 +1793,7 @@ const Merge = struct {
             kids[pe.children.len] = e;
             pe.children = kids;
         } else {
-            try m.src.items.append(a, .{ .layer = n });
+            try m.src.root.items.append(a, .{ .layer = n });
         }
         try m.src.entries.put(a, s.id, e);
     }
@@ -1440,8 +1829,7 @@ const Merge = struct {
             for (list) |o| if (std.mem.eql(u8, o.node.name, name)) return true;
             return false;
         }
-        if (std.mem.eql(u8, name, "artboard")) return true;
-        return m.src.findTop(name) != null;
+        return m.src.root.taken(name);
     }
 
     fn uniqueName(m: *Merge, stem: []const u8, siblings: ?[]const *Out) Allocator.Error![]const u8 {
@@ -1495,8 +1883,8 @@ const Merge = struct {
             if (m.doc.width == defaults.width and m.doc.height == defaults.height and std.meta.eql(m.doc.background, defaults.background)) return;
             const a = m.src.arena();
             const n = try a.create(Node);
-            n.* = .{ .name = "artboard" };
-            try m.src.items.insert(a, 0, .{ .artboard = n });
+            n.* = .{ .name = "artboard", .file = &m.src.root };
+            try m.src.root.items.insert(a, m.src.root.afterImports(), .{ .artboard = n });
             break :blk n;
         };
         const fields = [_]struct { Key, Value, Value }{
@@ -1506,7 +1894,7 @@ const Merge = struct {
         };
         for (fields) |f| {
             if (n.prop(f[0])) |p| {
-                if (!evalValue(m.src, p.value).equals(f[1], f[0])) p.value = f[1];
+                if (!evalValue(p.value).equals(f[1], f[0])) p.value = f[1];
             } else if (!f[1].equals(f[2], f[0])) {
                 try n.props.append(m.src.arena(), .{ .key = f[0], .value = f[1] });
             }
@@ -1532,7 +1920,7 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
 
     while (true) {
         var changed = false;
-        for (src.items.items) |it| if (it == .layer) {
+        for (src.root.items.items) |it| if (it == .layer) {
             const e = it.layer.entry.?;
             changed = try m.markNeeded(e, m.needed.contains(it.layer)) or changed;
         };
@@ -1540,7 +1928,7 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
     }
 
     var order: std.ArrayList(*Node) = .empty;
-    var r: Resolver = .{ .src = src, .a = m.tmp, .diag = null };
+    var r: Resolver = .{ .src = src, .a = m.tmp, .diag = null, .file = &src.root };
     r.order(&order) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => unreachable, // checked when read
@@ -1554,7 +1942,7 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
 
     var layers: std.ArrayList(*Out) = .empty;
     var slots: usize = 0;
-    for (src.items.items) |it| if (it == .layer) {
+    for (src.root.items.items) |it| if (it == .layer) {
         slots += 1;
         try layers.appendSlice(m.tmp, outs.get(it.layer).?.items);
     };
@@ -1563,8 +1951,17 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
     try w.print("kannwas {d}\n", .{version});
     var next: usize = 0;
     var slot: usize = 0;
-    for (src.items.items) |it| {
+    for (src.root.items.items, 0..) |it, i| {
         switch (it) {
+            .import => |imp| {
+                // Imports in a row stay together.
+                if (i == 0 or src.root.items.items[i - 1] != .import or imp.comments.len > 0) try w.writeByte('\n');
+                try printComments(w, imp.comments, 0);
+                try w.writeAll("import ");
+                try printValue(w, .{ .string = imp.path });
+                if (imp.alias.len > 0) try w.print(" as {s}", .{imp.alias});
+                try w.writeByte('\n');
+            },
             .artboard => |n| {
                 try w.writeByte('\n');
                 try printNode(w, n, null, 0);
@@ -1585,8 +1982,8 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
             },
         }
     }
-    if (src.trailing.len > 0) try w.writeByte('\n');
-    try printComments(w, src.trailing, 0);
+    if (src.root.trailing.len > 0) try w.writeByte('\n');
+    try printComments(w, src.root.trailing, 0);
 }
 
 fn isEmpty(o: *Out) bool {
@@ -1811,7 +2208,7 @@ pub fn artboardToken(src: *Source, doc: *const Document, key: Key) ?PropInfo {
         .background => .{ .color = doc.background },
         else => return null,
     };
-    if (!evalValue(src, p.value).equals(now, key)) return null;
+    if (!evalValue(p.value).equals(now, key)) return null;
     return .{ .origin = .own, .token_group = p.value.ref.group, .token_name = p.value.ref.name };
 }
 
@@ -1825,33 +2222,41 @@ pub const TokenRef = struct { group: []const u8, name: []const u8 };
 /// the reference does not give; undo back to its value brings it back,
 /// even past a save. Allocates from `a`.
 pub fn tokenChain(src: *Source, a: Allocator, s: Shape, key: Key) Allocator.Error![]TokenRef {
-    const info = propInfo(src, s.id, key) orelse return &.{};
-    const e = src.entries.get(s.id).?;
+    const e = src.entries.get(s.id) orelse return &.{};
     const now = shapeValue(s, key, 0, 0);
-    var ref: Ref = .{ .group = info.token_group, .name = info.token_name };
+    // The reference `propInfo` finds.
+    var ref: Ref = .{ .group = "", .name = "" };
+    for (e.chain) |n| {
+        if (n.prop(key)) |p| {
+            if (p.value == .ref) ref = p.value.ref;
+            break;
+        }
+        if (n.kind != null and isLocal(key)) break;
+    }
     // As `Merge.sync` and `apply` decide. A position is relative to a
     // parent that may have moved too, so it keeps its token only while
     // unchanged.
     const kept = switch (key) {
         .left => s.x == e.base.x,
         .top => s.y == e.base.y,
-        else => ref.name.len > 0 and evalValue(src, .{ .ref = ref }).equals(now, key),
+        else => ref.name.len > 0 and evalValue(.{ .ref = ref }).equals(now, key),
     };
     if (ref.name.len == 0 or !kept) {
         if (isLocal(key)) return &.{};
         const p = e.head.prop(key) orelse return &.{};
         const d = p.detached orelse return &.{};
-        if (!evalValue(src, d).equals(now, key)) return &.{};
+        if (!evalValue(d).equals(now, key)) return &.{};
         ref = d.ref;
     }
     var out: std.ArrayList(TokenRef) = .empty;
     while (true) {
         try out.append(a, .{ .group = ref.group, .name = ref.name });
-        const t = src.findTop(ref.group).?.group.find(ref.name).?;
+        const t = ref.target.?;
         if (t.value != .ref) break;
         // Cycles fail when the source is read.
         if (t.value.ref.group.len > 0) ref.group = t.value.ref.group;
         ref.name = t.value.ref.name;
+        ref.target = t.value.ref.target;
     }
     return out.toOwnedSlice(a);
 }
@@ -1892,7 +2297,7 @@ pub const GroupInfo = struct {
 /// Every token group in file order. Allocates the slices from `a`.
 pub fn tokenGroups(src: *Source, a: Allocator) Allocator.Error![]GroupInfo {
     var out: std.ArrayList(GroupInfo) = .empty;
-    for (src.items.items) |it| if (it == .group) {
+    for (src.root.items.items) |it| if (it == .group) {
         const g = it.group;
         const list = try a.alloc(TokenInfo, g.entries.items.len);
         for (g.entries.items, list) |e, *t| {
@@ -1933,7 +2338,7 @@ pub const ComponentInfo = struct {
 /// Every top-level layer in file order. Allocates the slice from `a`.
 pub fn components(src: *Source, a: Allocator) Allocator.Error![]ComponentInfo {
     var out: std.ArrayList(ComponentInfo) = .empty;
-    for (src.items.items) |it| if (it == .layer) {
+    for (src.root.items.items) |it| if (it == .layer) {
         const n = it.layer;
         try out.append(a, .{
             .name = n.name,
@@ -1953,13 +2358,17 @@ pub fn components(src: *Source, a: Allocator) Allocator.Error![]ComponentInfo {
 pub fn preview(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error || Io.Writer.Error)!void {
     const copy = try Source.create(src.arena_state.child_allocator);
     defer copy.destroy();
-    // Strings and token groups stay shared: `write` replaces values and
-    // adds nodes but never changes a string or a group in place, and the
-    // copy is gone before `src` changes.
-    var c: Cloner = .{ .a = copy.arena() };
-    copy.trailing = src.trailing;
-    for (src.items.items) |it| try copy.items.append(c.a, switch (it) {
-        .group => it,
+    // Strings, token groups, imports and imported files stay shared:
+    // `write` replaces values and adds nodes but never changes a string, a
+    // group or another file in place, and the copy is gone before `src`
+    // changes.
+    var c: Cloner = .{ .a = copy.arena(), .from = &src.root, .to = &copy.root };
+    copy.root.path = src.root.path;
+    copy.root.trailing = src.root.trailing;
+    copy.active = src.active;
+    try copy.imported.appendSlice(c.a, src.imported.items);
+    for (src.root.items.items) |it| try copy.root.items.append(c.a, switch (it) {
+        .group, .import => it,
         .artboard => |n| .{ .artboard = try c.node(n) },
         .layer => |n| .{ .layer = try c.node(n) },
     });
@@ -1971,14 +2380,21 @@ pub fn preview(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Err
 /// Deep copies of the nodes and entries `write` changes, each made once.
 const Cloner = struct {
     a: Allocator,
+    /// The design's file in the source and in the copy; nodes of other
+    /// files stay shared.
+    from: *File,
+    to: *File,
     nodes: std.AutoHashMapUnmanaged(*Node, *Node) = .empty,
     entries: std.AutoHashMapUnmanaged(*Entry, *Entry) = .empty,
 
     fn node(c: *Cloner, n: *Node) Allocator.Error!*Node {
+        if (n.file != c.from) return n;
         if (c.nodes.get(n)) |x| return x;
         const x = try c.a.create(Node);
         try c.nodes.put(c.a, n, x);
         x.* = n.*;
+        x.file = c.to;
+        if (n.base_node) |b| x.base_node = try c.node(b);
         x.props = .empty;
         try x.props.appendSlice(c.a, n.props.items);
         x.children = .empty;
@@ -2642,7 +3058,7 @@ test "invalid references and unsupported constructs name their line" {
         .{ .src = head ++ "x = frame {name: \"open}\n", .err = error.Malformed, .line = 4, .subject = "unterminated string" },
         .{ .src = head ++ "x = asset {}\n", .err = error.Unsupported, .line = 4, .subject = "asset" },
         .{ .src = head ++ "b = frame {}\n", .err = error.Malformed, .line = 4, .subject = "b" },
-        .{ .src = head ++ "import \"tokens/colors.elyx\" as Colors\n", .err = error.Unsupported, .line = 4, .subject = "import" },
+        .{ .src = head ++ "import \"tokens/colors.kannwas\" as Colors\n", .err = error.Unsupported, .line = 4, .subject = "import" },
         .{ .src = head ++ "@variants(x)\nx = frame {}\n", .err = error.Unsupported, .line = 4, .subject = "variants" },
         .{ .src = head ++ "x = frame {\n  border: {color: #FFF}\n}\n", .err = error.Unsupported, .line = 5, .subject = "border" },
         .{ .src = head ++ "x = frame {\n", .err = error.Malformed, .line = 5, .subject = "" },
@@ -2664,6 +3080,19 @@ test "invalid references and unsupported constructs name their line" {
     }
 }
 
+test "running out of memory while reading imports leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: Allocator) !void {
+            const text = "import \"components/button.kannwas\" as B\nok = frame : B.quiet {label {contents: \"OK\"}}\n";
+            const files: Files = .{ .ctx = &library, .name = "card.kannwas", .readFn = TestFiles.get };
+            const doc, const src = try readFiles(gpa, text, 2, files, null);
+            var d = doc;
+            d.deinit();
+            src.destroy();
+        }
+    }.run, .{});
+}
+
 test "running out of memory while reading or saving leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: Allocator) !void {
@@ -2681,4 +3110,221 @@ test "running out of memory while reading or saving leaks nothing" {
             };
         }
     }.run, .{});
+}
+
+/// Files for `readFiles`, by path relative to the design's folder.
+const TestFiles = struct {
+    files: []const [2][]const u8,
+
+    fn get(ctx: *const anyopaque, a: Allocator, path: []const u8) (error{FileNotFound} || Allocator.Error)![]const u8 {
+        const t: *const TestFiles = @ptrCast(@alignCast(ctx));
+        for (t.files) |f| if (std.mem.eql(u8, f[0], path)) return a.dupe(u8, f[1]);
+        return error.FileNotFound;
+    }
+
+    fn open(t: *const TestFiles, text: []const u8, diag: ?*Diagnostics) !Loaded {
+        const nl = std.mem.findScalar(u8, text, '\n').?;
+        const files: Files = .{ .ctx = t, .name = "card.kannwas", .readFn = get };
+        const doc, const src = try readFiles(testing.allocator, text[nl + 1 ..], 2, files, diag);
+        return .{ .doc = doc, .src = src };
+    }
+};
+
+const library: TestFiles = .{ .files = &.{
+    .{ "tokens/colors.kannwas",
+    \\kannwas 2
+    \\
+    \\export colors = tokens {
+    \\  ink: #111111,
+    \\  paper: #FFFFFF
+    \\}
+    \\
+    \\palette = tokens {
+    \\  red: #FF0000
+    \\}
+    \\
+    \\export dark = mode {
+    \\  colors.ink: #EEEEEE
+    \\}
+    \\
+    },
+    .{ "components/button.kannwas",
+    \\kannwas 2
+    \\
+    \\import "../tokens/colors.kannwas"
+    \\
+    \\export button = frame {
+    \\  width: 100,
+    \\  height: 40,
+    \\  fill: colors.ink
+    \\
+    \\  label = text {top: 10, width: 100, height: 20, contents: "Button", fill: colors.paper}
+    \\}
+    \\
+    \\export quiet = frame : button {fill: none}
+    \\
+    \\secret = frame {width: 1, height: 1}
+    \\
+    },
+    .{ "other.kannwas", "kannwas 2\nexport colors = tokens {ink: #000000}\nexport dark = mode {colors.ink: #222222}\n" },
+    .{ "a.kannwas", "kannwas 2\nimport \"b.kannwas\"\n" },
+    .{ "b.kannwas", "kannwas 2\nimport \"a.kannwas\"\n" },
+    .{ "broken.kannwas", "kannwas 2\nx = frame {fill: colors.nope}\n" },
+    .{ "headless.kannwas", "x = frame {}\n" },
+} };
+
+test "a design draws what other files export, and a save writes only the design" {
+    const text =
+        \\kannwas 2
+        \\
+        \\// Components and tokens from files beside this one.
+        \\import "components/button.kannwas" as Button
+        \\import "tokens/colors.kannwas" as Colors
+        \\
+        \\artboard {width: 400, height: 300, background: Colors.colors.paper}
+        \\
+        \\ok = frame : Button.quiet {
+        \\  left: 20,
+        \\  top: 200
+        \\  label {contents: "OK"}
+        \\}
+        \\
+        \\title = text {left: 20, top: 20, width: 200, height: 30, fill: Colors.colors.ink}
+        \\
+    ;
+    var l = try library.open(text, null);
+    defer l.deinit();
+    // Imported layers draw only through instances.
+    try testing.expectEqual(@as(usize, 3), l.doc.shapes.items.len);
+    try testing.expectEqual(Color.hex(0xFFFFFF), l.doc.background.?);
+    // An instance of a variant, itself an instance, in another file.
+    const ok = l.shape("ok", 0);
+    try testing.expectEqual(@as(?Color, null), ok.fill);
+    try testing.expectEqual(@as(f32, 100), ok.w);
+    try testing.expectEqualStrings("OK", l.shape("label", 0).text);
+    try testing.expectEqual(Color.hex(0xFFFFFF), l.shape("label", 0).fill.?);
+    try testing.expectEqual(@as(f32, 210), l.shape("label", 0).y);
+    try testing.expectEqual(Color.hex(0x111111), l.shape("title", 0).fill.?);
+    const info = propInfo(l.src, l.id("title", 0), .fill).?;
+    try testing.expectEqualStrings("Colors.colors", info.token_group);
+    try testing.expectEqualStrings("Button.quiet", layerInfo(l.src, l.id("ok", 0)).?.component.?);
+
+    const same = try l.save();
+    defer testing.allocator.free(same);
+    try testing.expectEqualStrings(text, same);
+
+    // Edits to an imported component's parts land in this file.
+    try l.doc.setText(l.id("label", 0), "Yes");
+    (try l.doc.edit(l.id("title", 0))).fill = Color.hex(0xFF0000);
+    var r: Loaded = undefined;
+    const bytes = blk: {
+        const b = try l.save();
+        errdefer testing.allocator.free(b);
+        r = try library.open(b, null);
+        break :blk b;
+    };
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes, "import \"components/button.kannwas\" as Button\nimport \"tokens/colors.kannwas\" as Colors\n");
+    try expectContains(bytes, "  label {contents: \"Yes\"}");
+    try expectContains(bytes, "fill: #FF0000");
+    try testing.expect(std.mem.find(u8, bytes, "export") == null);
+    try testing.expectEqualStrings("Yes", r.shape("label", 0).text);
+
+    // A part left behind by a deleted instance keeps its token, named
+    // as this file can.
+    try r.doc.remove(r.id("ok", 0));
+    var r2: Loaded = undefined;
+    const kept = blk: {
+        const b = try r.save();
+        errdefer testing.allocator.free(b);
+        r2 = try library.open(b, null);
+        break :blk b;
+    };
+    defer testing.allocator.free(kept);
+    defer r2.deinit();
+    try expectContains(kept, "fill: Colors.colors.paper");
+    try testing.expectEqual(Color.hex(0xFFFFFF), r2.shape("label", 0).fill.?);
+}
+
+test "modes of one name from several files are one mode, and a file loads once" {
+    const text =
+        \\kannwas 2
+        \\
+        \\import "components/button.kannwas"
+        \\import "tokens/colors.kannwas"
+        \\
+        \\dark = mode {
+        \\  colors.paper: #000000
+        \\}
+        \\
+        \\artboard {width: 400, height: 300, background: colors.paper, mode: "dark"}
+        \\
+        \\ok = frame : button {left: 20, top: 200}
+        \\
+    ;
+    var l = try library.open(text, null);
+    defer l.deinit();
+    try testing.expectEqual(@as(usize, 2), l.src.imported.items.len);
+    const modes = try l.src.modes(testing.allocator);
+    defer testing.allocator.free(modes);
+    try testing.expectEqual(@as(usize, 1), modes.len);
+    try testing.expectEqualStrings("dark", modes[0]);
+    // This file's dark and the token file's dark both apply, also inside
+    // the imported component.
+    try testing.expectEqual(Color.hex(0x000000), l.doc.background.?);
+    try testing.expectEqual(Color.hex(0xEEEEEE), l.shape("ok", 0).fill.?);
+    try testing.expectEqual(Color.hex(0x000000), l.shape("label", 0).fill.?);
+
+    // A new layer doesn't take a name the imports bring in.
+    _ = try l.doc.addShape(.rect, 0, 0, 10, 10);
+    try l.doc.setName(l.doc.shapes.items[l.doc.shapes.items.len - 1].id, "Button");
+    var r: Loaded = undefined;
+    const bytes = blk: {
+        const b = try l.save();
+        errdefer testing.allocator.free(b);
+        r = try library.open(b, null);
+        break :blk b;
+    };
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes, "button-2 = frame {");
+}
+
+test "missing files, cycles and clashes between files name the file and line" {
+    const cases = [_]struct { src: []const u8, err: anyerror, file: []const u8 = "", line: usize, subject: []const u8 }{
+        .{ .src = "import \"nope.kannwas\"\n", .err = error.MissingFile, .line = 2, .subject = "nope.kannwas" },
+        .{ .src = "import \"a.kannwas\"\n", .err = error.ImportCycle, .file = "b.kannwas", .line = 2, .subject = "a.kannwas" },
+        .{ .src = "import \"./card.kannwas\"\n", .err = error.ImportCycle, .line = 2, .subject = "./card.kannwas" },
+        .{ .src = "import \"broken.kannwas\"\n", .err = error.UnknownReference, .file = "broken.kannwas", .line = 2, .subject = "colors.nope" },
+        .{ .src = "import \"headless.kannwas\"\n", .err = error.Malformed, .file = "headless.kannwas", .line = 1, .subject = "kannwas 2" },
+        .{ .src = "import \"/tmp/x.kannwas\"\n", .err = error.Malformed, .line = 2, .subject = "/tmp/x.kannwas" },
+        .{ .src = "import \"x.elyx\"\n", .err = error.Malformed, .line = 2, .subject = "x.elyx" },
+        .{ .src = "import \"c:/x.kannwas\"\n", .err = error.Malformed, .line = 2, .subject = "c:/x.kannwas" },
+        // Only what a file exports, and only from the files it imports.
+        .{ .src = "import \"components/button.kannwas\" as B\nx = frame : B.secret {}\n", .err = error.UnknownReference, .line = 3, .subject = "B.secret" },
+        .{ .src = "import \"tokens/colors.kannwas\" as C\nx = frame {fill: C.palette.red}\n", .err = error.UnknownReference, .line = 3, .subject = "C.palette.red" },
+        .{ .src = "import \"components/button.kannwas\" as B\nx = frame {fill: B.colors.ink}\n", .err = error.UnknownReference, .line = 3, .subject = "B.colors.ink" },
+        .{ .src = "import \"components/button.kannwas\"\nx = frame {fill: colors.ink}\n", .err = error.UnknownReference, .line = 3, .subject = "colors.ink" },
+        .{ .src = "import \"tokens/colors.kannwas\" as C\nx = frame : C {}\n", .err = error.UnknownReference, .line = 3, .subject = "C" },
+        // One name, two things.
+        .{ .src = "import \"tokens/colors.kannwas\" as card\ncard = frame {}\n", .err = error.Conflict, .line = 2, .subject = "card" },
+        .{ .src = "import \"tokens/colors.kannwas\"\ncolors = tokens {x: 1}\n", .err = error.Conflict, .line = 2, .subject = "colors" },
+        .{ .src = "import \"tokens/colors.kannwas\"\nimport \"other.kannwas\"\n", .err = error.Conflict, .line = 3, .subject = "colors" },
+        .{ .src = "import \"tokens/colors.kannwas\" as A\nimport \"tokens/colors.kannwas\" as A\n", .err = error.Conflict, .line = 3, .subject = "tokens/colors.kannwas" },
+        .{ .src = "import \"tokens/colors.kannwas\" as A\nimport \"x/../tokens/colors.kannwas\" as B\n", .err = error.Conflict, .line = 3, .subject = "x/../tokens/colors.kannwas" },
+        .{ .src = "import \"tokens/colors.kannwas\" as A\nimport \"other.kannwas\" as A\n", .err = error.Conflict, .line = 3, .subject = "A" },
+        // Two dark modes that both set the same token.
+        .{ .src = "import \"tokens/colors.kannwas\" as A\nimport \"other.kannwas\" as B\nartboard {width: 9, height: 9, mode: \"dark\"}\ndark = mode {A.colors.ink: #333333}\n", .err = error.Conflict, .file = "tokens/colors.kannwas", .line = 13, .subject = "colors.ink" },
+    };
+    for (cases) |c| {
+        const text = try std.mem.concat(testing.allocator, u8, &.{ "kannwas 2\n", c.src });
+        defer testing.allocator.free(text);
+        var diag: Diagnostics = .{};
+        errdefer std.debug.print("source:\n{s}\ngot {s} line {d}: {s}\n", .{ text, diag.file(), diag.line, diag.subject() });
+        try testing.expectError(c.err, library.open(text, &diag));
+        try testing.expectEqualStrings(c.file, diag.file());
+        try testing.expectEqual(c.line, diag.line);
+        try testing.expectEqualStrings(c.subject, diag.subject());
+    }
 }

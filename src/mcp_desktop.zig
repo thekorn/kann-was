@@ -213,7 +213,9 @@ fn exportSvg(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Resu
 fn replaceDesign(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Result {
     const text = string(args, "source") orelse return .{ .fail = "Pass the design as source, kannwas 2 text" };
     var diag: storage.Diagnostics = .{};
-    var design = storage.open(app.gpa, text, &diag) catch |e| return .{ .fail = try reason(arena, "Couldn't read", "the source", e, &diag) };
+    // Imports are read from beside the design's file.
+    const read = if (app.path) |p| storage.openAt(app.io, app.gpa, text, p, &diag) else storage.open(app.gpa, text, &diag);
+    var design = read catch |e| return .{ .fail = try reason(arena, "Couldn't read", "the source", e, &diag) };
     if (try mayDiscard(app, arena, args, "replace this design")) |no| {
         design.deinit();
         return no;
@@ -296,7 +298,7 @@ fn samePath(app: *App, arena: Allocator, a: []const u8, resolved: []const u8) bo
 fn reason(arena: Allocator, verb: []const u8, what: []const u8, e: anyerror, diag: *const storage.Diagnostics) Allocator.Error![]const u8 {
     var why: Io.Writer.Allocating = .init(arena);
     storage.printReason(&why.writer, e, diag) catch return error.OutOfMemory;
-    if (diag.line > 0) return arena.print("{s} {s}: {s} (line {d})", .{ verb, what, why.written(), diag.line });
+    storage.printWhere(&why.writer, diag) catch return error.OutOfMemory;
     return arena.print("{s} {s}: {s}", .{ verb, what, why.written() });
 }
 

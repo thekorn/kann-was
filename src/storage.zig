@@ -67,14 +67,43 @@ fn header(bytes: []const u8) HeaderError![]const u8 {
 }
 
 /// Reads a design. `bytes` may be freed on return. On failure `diag` names
-/// the line and, for references, the name, such as "colors.ivory".
+/// the line and, for references, the name, such as "colors.ivory". A
+/// design that imports other files needs `openAt` or `openFile`.
 pub fn open(gpa: Allocator, bytes: []const u8, diag: ?*Diagnostics) OpenError!Opened {
+    return read(gpa, bytes, null, diag);
+}
+
+/// Reads a design whose file is at `path`, relative to the current
+/// directory unless absolute, from `bytes` rather than the file, reading
+/// the files it imports from beside it. See `open`.
+pub fn openAt(io: Io, gpa: Allocator, bytes: []const u8, path: []const u8, diag: ?*Diagnostics) OpenError!Opened {
+    const dir: Folder = .{ .io = io, .path = Io.Dir.path.dirname(path) orelse "." };
+    return read(gpa, bytes, .{ .ctx = &dir, .name = Io.Dir.path.basename(path), .readFn = Folder.read }, diag);
+}
+
+/// The folder a design is in, where its imports are read from.
+const Folder = struct {
+    io: Io,
+    path: []const u8,
+
+    fn read(ctx: *const anyopaque, a: Allocator, rel: []const u8) (error{FileNotFound} || Allocator.Error)![]const u8 {
+        const f: *const Folder = @ptrCast(@alignCast(ctx));
+        const full = try Io.Dir.path.join(a, &.{ f.path, rel });
+        defer a.free(full);
+        return Io.Dir.cwd().readFileAlloc(f.io, full, a, .limited(max_file_bytes)) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.FileNotFound,
+        };
+    }
+};
+
+fn read(gpa: Allocator, bytes: []const u8, files: ?source.Files, diag: ?*Diagnostics) OpenError!Opened {
     if (diag) |d| d.* = .{};
     const rest = header(bytes) catch |err| {
         if (diag) |d| d.line = 1;
         return err;
     };
-    const doc, const src = source.read(gpa, rest, 2, diag) catch |err| {
+    const doc, const src = source.readFiles(gpa, rest, 2, files, diag) catch |err| {
         if (diag) |d| if (err == error.OutOfMemory) {
             d.* = .{};
         };
@@ -98,28 +127,42 @@ pub fn printReason(w: *Io.Writer, err: anyerror, diag: *const Diagnostics) Io.Wr
         error.BadMagic => try w.writeAll("not a kann-was design"),
         error.UnsupportedVersion => try w.writeAll("uses a format version this kann-was can't read"),
         error.Malformed => try w.writeAll("damaged"),
-        error.Unsupported => if (what.len > 0)
+        error.Unsupported => if (std.mem.eql(u8, what, "import"))
+            try w.writeAll("imports other files, which only the desktop editor can read")
+        else if (what.len > 0)
             try w.print("uses {s}, which this version can't keep", .{what})
         else
             try w.writeAll("uses something this version can't keep"),
         error.UnknownReference => try w.print("refers to unknown {s}", .{what}),
         error.CircularReference => try w.print("{s} refers to itself", .{what}),
         error.TypeMismatch => try w.print("{s} has the wrong kind of value", .{what}),
+        error.MissingFile => try w.print("imports {s}, which is missing", .{what}),
+        error.ImportCycle => try w.print("imports {s}, which imports it back", .{what}),
+        error.Conflict => try w.print("uses {s} for two things", .{what}),
         error.OutOfMemory => try w.writeAll("out of memory"),
         error.FileNotFound => try w.writeAll("not found"),
         else => try w.writeAll(@errorName(err)),
     }
 }
 
+/// Says where `open` or `openFile` failed: " (line 3)", or
+/// " (tokens/colors.kannwas, line 3)" in an imported file; nothing when the
+/// failure is not tied to a line.
+pub fn printWhere(w: *Io.Writer, diag: *const Diagnostics) Io.Writer.Error!void {
+    if (diag.line == 0) return;
+    if (diag.file().len > 0) return w.print(" ({s}, line {d})", .{ diag.file(), diag.line });
+    try w.print(" (line {d})", .{diag.line});
+}
+
 pub const OpenFileError = OpenError || Io.Dir.ReadFileAllocError;
 
 /// Reads the design at `path`, relative to the current directory unless
-/// absolute. See `open`.
+/// absolute, and the files it imports. See `open`.
 pub fn openFile(io: Io, gpa: Allocator, path: []const u8, diag: ?*Diagnostics) OpenFileError!Opened {
     if (diag) |d| d.* = .{};
     const bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_file_bytes));
     defer gpa.free(bytes);
-    return open(gpa, bytes, diag);
+    return openAt(io, gpa, bytes, path, diag);
 }
 
 pub const SaveError = Allocator.Error || Io.Dir.CreateFileAtomicError || Io.File.Writer.Error || Io.File.Atomic.ReplaceError;
@@ -491,13 +534,14 @@ test "v2 syntax errors name their line and what is wrong" {
         .{ .src = head ++ "x = frame {left 5}\n", .err = error.Malformed, .line = 3, .subject = "5" },
         .{ .src = head ++ "x = frame {left: $}\n", .err = error.Malformed, .line = 3, .subject = "$" },
         .{ .src = head ++ "x = frame {left: 1e999}\n", .err = error.Malformed, .line = 3, .subject = "1e999" },
-        .{ .src = head ++ "x = frame : b.c {}\n", .err = error.Malformed, .line = 3, .subject = "b.c" },
+        .{ .src = head ++ "x = frame : b.c {}\n", .err = error.UnknownReference, .line = 3, .subject = "b.c" },
         .{ .src = head ++ "export = frame {}\n", .err = error.Malformed, .line = 3, .subject = "=" },
         .{ .src = head ++ "x = frame {a = text {}, a = text {}}\n", .err = error.Malformed, .line = 3, .subject = "a" },
         .{ .src = head ++ "x = frame : b {label {}, label {}}\n", .err = error.Malformed, .line = 3, .subject = "label" },
         .{ .src = head ++ "x = frame : b {label {y = text {}}}\n", .err = error.Unsupported, .line = 3, .subject = "y" },
         .{ .src = head ++ "x = frame : b {\n  label {\n    inner {}\n  }\n}\n", .err = error.UnknownReference, .line = 5, .subject = "inner" },
-        .{ .src = head ++ "x = frame {fill: a.b.c}\n", .err = error.Unsupported, .line = 3, .subject = "a.b.c" },
+        .{ .src = head ++ "x = frame {fill: a.b.c}\n", .err = error.UnknownReference, .line = 3, .subject = "a.b.c" },
+        .{ .src = head ++ "x = frame {fill: a.b.c.d}\n", .err = error.Unsupported, .line = 3, .subject = "a.b.c.d" },
         .{ .src = head ++ "x = frame {fill: a.}\n", .err = error.Malformed, .line = 3, .subject = "a." },
         .{ .src = head ++ "x = text {contents: \"\\q\"}\n", .err = error.Malformed, .line = 3, .subject = "\"\\q\"" },
         .{ .src = head ++ "x = text {contents: \"\xff\"}\n", .err = error.Malformed, .line = 3, .subject = "" },

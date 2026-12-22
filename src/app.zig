@@ -729,7 +729,8 @@ pub const App = struct {
         defer out.deinit();
         s.source.setMode(name) catch |e| return s.failed(null, "Couldn't switch modes: {t}", .{e});
         storage.save(&s.doc, s.source, &out.writer) catch |e| return s.failed(null, "Couldn't switch modes: {t}", .{e});
-        const opened = storage.open(s.gpa, out.written(), null) catch |e| return s.failed(null, "Couldn't switch modes: {t}", .{e});
+        const opened = (if (s.path) |p| storage.openAt(s.io, s.gpa, out.written(), p, null) else storage.open(s.gpa, out.written(), null)) catch |e|
+            return s.failed(null, "Couldn't switch modes: {t}", .{e});
         const keep_view = s.cv;
         const keep_fitted = s.fitted;
         const path = if (s.path) |p| s.gpa.dupe(u8, p) catch null else null;
@@ -875,7 +876,7 @@ pub const App = struct {
             var buf: [160]u8 = undefined;
             var why: std.Io.Writer = .fixed(&buf);
             storage.printReason(&why, e, &diag) catch {};
-            if (diag.line > 0) return s.failed(path, "Couldn't open {s}: {s} (line {d})", .{ name, why.buffered(), diag.line });
+            storage.printWhere(&why, &diag) catch {};
             return s.failed(path, "Couldn't open {s}: {s}", .{ name, why.buffered() });
         };
         s.replaceDocument(opened, path);
