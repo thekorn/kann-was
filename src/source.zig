@@ -323,6 +323,8 @@ const Node = struct {
     file: *File = undefined,
     exported: bool = false,
     top_level: bool = false,
+    /// The page a top-level layer is on, in a file with pages.
+    page: ?*Page = null,
     props: std.ArrayList(Prop) = .empty,
     /// Child layers of a frame, or override blocks of an instance.
     children: std.ArrayList(*Node) = .empty,
@@ -381,8 +383,26 @@ const Group = struct {
 const Item = union(enum) {
     artboard: *Node,
     group: *Group,
+    /// A top-level layer. In a file with pages it follows the `page` item
+    /// of the page it is on, with that page's other layers.
     layer: *Node,
     import: *Import,
+    page: *Page,
+};
+
+/// `page "Title" { … }`: one canvas of a design, with its own artboard and
+/// layers. Its layers are top-level layers of the file: the `layer` items
+/// after it, each with `page` set. Tokens, modes and imports stay at the
+/// top level, shared by every page.
+const Page = struct {
+    title: []const u8,
+    artboard: ?*Node = null,
+    comments: []const []const u8 = &.{},
+    /// Comments before the closing brace.
+    trailing: []const []const u8 = &.{},
+    line: usize = 0,
+    /// The document page it was read into (`Document.pageId`).
+    doc_id: u32 = 0,
 };
 
 /// `import "path" as Alias`, or `import "path"`, which brings the file's
@@ -410,7 +430,7 @@ const File = struct {
     /// The top-level layer, token group or mode the file itself declares.
     fn findTop(f: *const File, name: []const u8) ?Item {
         for (f.items.items) |it| switch (it) {
-            .artboard, .import => {},
+            .artboard, .import, .page => {},
             .group => |g| if (std.mem.eql(u8, g.name, name)) return it,
             .layer => |n| if (std.mem.eql(u8, n.name, name)) return it,
         };
@@ -539,6 +559,12 @@ pub const Source = struct {
 
     fn arena(s: *Source) Allocator {
         return s.arena_state.allocator();
+    }
+
+    /// Whether the design's own file is written in pages.
+    pub fn paged(s: *const Source) bool {
+        for (s.root.items.items) |it| if (it == .page) return true;
+        return false;
     }
 
     fn artboard(s: *Source) ?*Node {
@@ -729,14 +755,60 @@ const Parser = struct {
 
     fn parseFile(p: *Parser) (Error || Allocator.Error)!void {
         const f = p.file;
+        try p.parseItems(null);
+        f.trailing = try p.takeComments();
+
+        // A file with pages keeps its layers in them; at the top level, an
+        // artboard only sets the mode every page is drawn in.
+        var first_page: ?*Page = null;
+        for (f.items.items) |it| if (it == .page) {
+            first_page = it.page;
+            break;
+        };
+        if (first_page == null) return;
+        for (f.items.items, 0..) |it, i| switch (it) {
+            .layer => |n| if (n.page == null) return p.fail(error.Malformed, n.line, page_word),
+            .artboard => |n| {
+                for (n.props.items) |pr| if (pr.key != .mode) return p.fail(error.Malformed, pr.line, page_word);
+                if (n.threads.len > 0) return p.fail(error.Malformed, n.threads[0].line, page_word);
+            },
+            .page => |pg| for (f.items.items[0..i]) |before| {
+                if (before == .page and std.mem.eql(u8, before.page.title, pg.title)) return p.fail(error.Conflict, pg.line, pg.title);
+            },
+            .group, .import => {},
+        };
+    }
+
+    /// Reads top-level items up to the end of the file, or a page's up to
+    /// its closing brace.
+    fn parseItems(p: *Parser, page: ?*Page) (Error || Allocator.Error)!void {
+        const f = p.file;
         var has_artboard = false;
         while (true) {
             var t = try p.next();
-            if (t.tag == .eof) break;
+            if (t.tag == .eof) {
+                if (page) |pg| return p.fail(error.Malformed, pg.line, page_word);
+                break;
+            }
+            if (t.tag == .r_brace and page != null) break;
             if (t.tag == .at) return p.fail(error.Unsupported, t.line, (try p.peek()).text);
             if (t.tag != .ident) return p.fail(error.Malformed, t.line, t.text);
             const comments = try p.takeComments();
+            if (std.mem.eql(u8, t.text, page_word) and (try p.peek()).tag == .string) {
+                if (page != null) return p.fail(error.Malformed, t.line, page_word);
+                const title = std.mem.trim(u8, try p.unescape(try p.next()), " ");
+                if (title.len == 0) return p.fail(error.Malformed, t.line, page_word);
+                for (title) |c| if (std.ascii.isControl(c)) return p.fail(error.Malformed, t.line, page_word);
+                _ = try p.expect(.l_brace);
+                const pg = try p.a.create(Page);
+                pg.* = .{ .title = title, .comments = comments, .line = t.line };
+                try f.items.append(p.a, .{ .page = pg });
+                try p.parseItems(pg);
+                pg.trailing = try p.takeComments();
+                continue;
+            }
             if (std.mem.eql(u8, t.text, "import") and (try p.peek()).tag == .string) {
+                if (page != null) return p.fail(error.Malformed, t.line, "import");
                 const path = try p.unescape(try p.next());
                 var alias: []const u8 = "";
                 if ((try p.peek()).tag == .ident and std.mem.eql(u8, (try p.peek()).text, "as")) {
@@ -756,7 +828,11 @@ const Parser = struct {
                 const n = try p.a.create(Node);
                 n.* = .{ .name = "artboard", .comments = comments, .line = t.line, .file = f };
                 try p.parseBody(n, .artboard, 0);
-                try f.items.append(p.a, .{ .artboard = n });
+                if (page) |pg| {
+                    // The mode is the file's, not a page's.
+                    if (n.prop(.mode)) |pr| return p.fail(error.Unsupported, pr.line, "mode");
+                    pg.artboard = n;
+                } else try f.items.append(p.a, .{ .artboard = n });
                 continue;
             }
             var exported = false;
@@ -770,6 +846,8 @@ const Parser = struct {
             const kind_token = try p.expect(.ident);
             const is_mode = std.mem.eql(u8, kind_token.text, "mode");
             if (std.mem.eql(u8, kind_token.text, "tokens") or is_mode) {
+                // Tokens and modes are the whole file's.
+                if (page != null) return p.fail(error.Malformed, t.line, name);
                 _ = try p.expect(.l_brace);
                 const g = try p.a.create(Group);
                 g.* = .{ .name = name, .exported = exported, .mode = is_mode, .comments = comments, .line = t.line, .file = f };
@@ -779,10 +857,10 @@ const Parser = struct {
                 const n = try p.parseLayer(name, kind_token, comments, t.line, 0);
                 n.exported = exported;
                 n.top_level = true;
+                n.page = page;
                 try f.items.append(p.a, .{ .layer = n });
             }
         }
-        f.trailing = try p.takeComments();
     }
 
     /// `group.token` or, for a group an import exports, `Alias.group.token`.
@@ -1035,6 +1113,8 @@ const Parser = struct {
 
 /// Opens a comment thread in a body, so no child layer may have it as name.
 const thread_word = "thread";
+/// Opens a page at the top level when a title follows: `page "Home" {`.
+const page_word = "page";
 
 fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
@@ -1169,6 +1249,14 @@ const Resolver = struct {
 
     /// The token a mode's entry, such as `colors.ink` or
     /// `Colors.colors.ink`, gives a value.
+    fn checkArtboard(r: *Resolver, n: *Node) Error!void {
+        for (n.props.items) |*pr| {
+            if (!pr.key.allowed(null)) return r.fail(error.Unsupported, pr.line, pr.key.text());
+            try r.bind(&pr.value, pr.key, pr.line);
+        }
+        try r.checkThreads(n, null);
+    }
+
     /// Each thread is about the layer or a property `kind` has; null is the
     /// artboard.
     fn checkThreads(r: *Resolver, n: *const Node, kind: ?Kind) Error!void {
@@ -1540,7 +1628,7 @@ pub fn readFiles(gpa: Allocator, text: []const u8, first_line: usize, files: ?Fi
                 e.group = g;
             },
             .layer => |n| try r.bindBases(n),
-            .artboard, .import => {},
+            .artboard, .import, .page => {},
         };
     }
 
@@ -1580,13 +1668,8 @@ pub fn readFiles(gpa: Allocator, text: []const u8, first_line: usize, files: ?Fi
                     if (v.valueType() != was.valueType()) return r.fail(error.TypeMismatch, e.line, e.name);
                 } else if (e.value.valueType() != was.valueType()) return r.fail(error.TypeMismatch, e.line, e.name);
             },
-            .artboard => |n| {
-                for (n.props.items) |*pr| {
-                    if (!pr.key.allowed(null)) return r.fail(error.Unsupported, pr.line, pr.key.text());
-                    try r.bind(&pr.value, pr.key, pr.line);
-                }
-                try r.checkThreads(n, null);
-            },
+            .artboard => |n| try r.checkArtboard(n),
+            .page => |pg| if (pg.artboard) |n| try r.checkArtboard(n),
             .layer, .import => {},
         };
 
@@ -1604,17 +1687,50 @@ pub fn readFiles(gpa: Allocator, text: []const u8, first_line: usize, files: ?Fi
     var doc: Document = .init(gpa);
     errdefer doc.deinit();
     try doc.beginEdit();
-    if (src.artboard()) |n| {
-        if (n.prop(.width)) |pr| doc.width = evalValue(pr.value).number;
-        if (n.prop(.height)) |pr| doc.height = evalValue(pr.value).number;
-        if (n.prop(.background)) |pr| doc.background = evalValue(pr.value).color;
-        if (doc.width <= 0 or doc.height <= 0) return r.fail(error.Malformed, n.line, "artboard");
-        try loadThreads(&r, &doc, n, Document.artboard);
+    if (!src.paged()) {
+        if (src.artboard()) |n| try loadArtboard(&r, &doc, n);
     }
-    for (src.root.items.items) |it| if (it == .layer) try addShapes(&r, &doc, it.layer.entry.?, null, 0, 0);
+    var pages: usize = 0;
+    for (src.root.items.items) |it| switch (it) {
+        .layer => |n| try addShapes(&r, &doc, n.entry.?, null, 0, 0),
+        .page => |pg| {
+            // Each page fills its own canvas, with history of its own.
+            doc.clearHistory();
+            if (pages == 0) {
+                doc.renamePage(0, pg.title) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => unreachable, // checked when parsed
+                };
+            } else {
+                const i = doc.addPage(pg.title) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => unreachable,
+                };
+                doc.showPage(i);
+                const defaults: Document = .{ .gpa = gpa };
+                doc.width = defaults.width;
+                doc.height = defaults.height;
+                doc.background = defaults.background;
+            }
+            pg.doc_id = doc.pageId(pages);
+            pages += 1;
+            try doc.beginEdit();
+            if (pg.artboard) |n| try loadArtboard(&r, &doc, n);
+        },
+        .artboard, .group, .import => {},
+    };
     doc.clearHistory();
+    doc.showPage(0);
     doc.revision = 0;
     return .{ doc, src };
+}
+
+fn loadArtboard(r: *Resolver, doc: *Document, n: *Node) (Error || Allocator.Error)!void {
+    if (n.prop(.width)) |pr| doc.width = evalValue(pr.value).number;
+    if (n.prop(.height)) |pr| doc.height = evalValue(pr.value).number;
+    if (n.prop(.background)) |pr| doc.background = evalValue(pr.value).color;
+    if (doc.width <= 0 or doc.height <= 0) return r.fail(error.Malformed, n.line, "artboard");
+    try loadThreads(r, doc, n, Document.artboard);
 }
 
 /// Checks the layers an imported file draws on its own canvas.
@@ -1633,7 +1749,7 @@ fn checkScope(r: *Resolver, f: *File) (Error || Allocator.Error)!void {
     for (f.items.items) |it| switch (it) {
         .group => |g| try names.put(r.a, g.name, {}),
         .layer => |n| try names.put(r.a, n.name, {}),
-        .artboard, .import => {},
+        .artboard, .import, .page => {},
     };
     for (f.items.items) |it| if (it == .import) {
         const imp = it.import;
@@ -1645,7 +1761,7 @@ fn checkScope(r: *Resolver, f: *File) (Error || Allocator.Error)!void {
             const name = switch (x) {
                 .group => |g| if (g.exported and !g.mode) g.name else continue,
                 .layer => |n| if (n.exported) n.name else continue,
-                .artboard, .import => continue,
+                .artboard, .import, .page => continue,
             };
             if ((try names.getOrPut(r.a, name)).found_existing) return r.fail(error.Conflict, imp.line, name);
         }
@@ -1723,23 +1839,38 @@ const Out = struct {
     key: ?usize,
     /// Moved here from elsewhere, so it yields its name on a clash.
     moved: bool = false,
+    /// The page a top-level layer is written on, in a file with pages.
+    page: ?*Page = null,
 };
 
 const Merge = struct {
     src: *Source,
     doc: *const Document,
+    /// Every page's layers as the design places them, page after page,
+    /// each page's in paint order.
+    shapes: []const Shape,
+    /// The index in `shapes` of each layer, and the page each is on.
+    at: std.AutoHashMapUnmanaged(Id, usize) = .empty,
+    page_at: []const usize,
     /// Output-only nodes; the source keeps nothing from here.
     tmp: Allocator,
     /// Top-level layers instances still build on.
     needed: std.AutoHashMapUnmanaged(*Node, void) = .empty,
+    /// The source page of each document page, in a file with pages.
+    pages: []*Page = &.{},
 
     fn shape(m: *Merge, e: *Entry) ?Shape {
-        const i = m.doc.indexOf(e.id) orelse return null;
-        return m.doc.shapes.items[i];
+        const i = m.at.get(e.id) orelse return null;
+        return m.shapes[i];
     }
 
     fn index(m: *Merge, e: *Entry) ?usize {
-        return m.doc.indexOf(e.id);
+        return m.at.get(e.id);
+    }
+
+    fn threadsOf(m: *Merge, id: Id) []const document.Thread {
+        const i = m.at.get(id) orelse return &.{};
+        return m.doc.pageCanvas(m.page_at[i]).threadsOf(id);
     }
 
     fn persist(m: *Merge, v: Value) Allocator.Error!Value {
@@ -1786,14 +1917,13 @@ const Merge = struct {
             if (changed) try m.apply(e, key, shapeValue(s, key, px, py));
         }
         e.base = try keepStrings(m.src.arena(), e.base, s);
-        e.head.threads = try m.threadsFor(e.head.threads, e.id, m.src.arena());
+        e.head.threads = try threadsFor(e.head.threads, m.threadsOf(e.id), m.src.arena());
     }
 
     /// The threads the document has for layer `id`, as nodes allocated from
     /// `a`: `old`, the threads written before, when they are the same, and
     /// otherwise each keeping the `//` comments of the thread it was.
-    fn threadsFor(m: *Merge, old: []const ThreadNode, id: Id, a: Allocator) Allocator.Error![]const ThreadNode {
-        const want = m.doc.threadsOf(id);
+    fn threadsFor(old: []const ThreadNode, want: []const document.Thread, a: Allocator) Allocator.Error![]const ThreadNode {
         if (want.len == old.len) {
             for (want, old) |t, o| {
                 if (!t.equals(o.thread)) break;
@@ -1889,7 +2019,7 @@ const Merge = struct {
             };
             if (!skip) try n.props.append(m.tmp, .{ .key = key, .value = value });
         }
-        n.threads = try m.threadsFor(e.head.threads, e.id, m.tmp);
+        n.threads = try threadsFor(e.head.threads, m.threadsOf(e.id), m.tmp);
         const o = try m.tmp.create(Out);
         o.* = .{ .node = n, .key = m.index(e), .moved = true };
         for (e.children) |c| try m.materialize(c, s.x, s.y, &o.children);
@@ -1914,8 +2044,8 @@ const Merge = struct {
         var parent: ?*Entry = null;
         var px: f32 = 0;
         var py: f32 = 0;
-        if (s.parent) |pid| if (m.doc.indexOf(pid)) |i| {
-            const ps = m.doc.shapes.items[i];
+        if (s.parent) |pid| if (m.at.get(pid)) |i| {
+            const ps = m.shapes[i];
             // A copied child can come before its copied parent; add that first.
             try m.addLayer(ps);
             const pe = m.src.entries.get(pid).?;
@@ -1953,6 +2083,16 @@ const Merge = struct {
             @memcpy(kids[0..pe.children.len], pe.children);
             kids[pe.children.len] = e;
             pe.children = kids;
+        } else if (m.pages.len > 0) {
+            // After the other layers of its page.
+            const pg = m.pages[m.page_at[m.at.get(s.id).?]];
+            n.page = pg;
+            const items = m.src.root.items.items;
+            var at = for (items, 0..) |it, i| {
+                if (it == .page and it.page == pg) break i + 1;
+            } else unreachable;
+            while (at < items.len and items[at] == .layer and items[at].layer.page == pg) at += 1;
+            try m.src.root.items.insert(a, at, .{ .layer = n });
         } else {
             try m.src.root.items.append(a, .{ .layer = n });
         }
@@ -2038,48 +2178,157 @@ const Merge = struct {
         for (list.items) |o| try m.arrange(&o.children, o.node.kind != null and o.node.base == null, null);
     }
 
-    fn syncArtboard(m: *Merge) Allocator.Error!void {
+    /// Writes a page's artboard into `have`, its artboard node, or a new
+    /// node it returns when the page's differs from the defaults.
+    fn syncArtboard(m: *Merge, c: document.PageCanvas, have: ?*Node) Allocator.Error!?*Node {
         const defaults: Document = .{ .gpa = undefined };
-        const n = m.src.artboard() orelse blk: {
-            if (m.doc.width == defaults.width and m.doc.height == defaults.height and std.meta.eql(m.doc.background, defaults.background) and
-                m.doc.threadsOf(Document.artboard).len == 0) return;
-            const a = m.src.arena();
+        const a = m.src.arena();
+        const threads = c.threadsOf(Document.artboard);
+        const n = have orelse blk: {
+            if (c.width == defaults.width and c.height == defaults.height and std.meta.eql(c.background, defaults.background) and
+                threads.len == 0) return null;
             const n = try a.create(Node);
             n.* = .{ .name = "artboard", .file = &m.src.root };
-            try m.src.root.items.insert(a, m.src.root.afterImports(), .{ .artboard = n });
             break :blk n;
         };
         const fields = [_]struct { Key, Value, Value }{
-            .{ .width, .{ .number = m.doc.width }, .{ .number = defaults.width } },
-            .{ .height, .{ .number = m.doc.height }, .{ .number = defaults.height } },
-            .{ .background, .{ .color = m.doc.background }, .{ .color = defaults.background } },
+            .{ .width, .{ .number = c.width }, .{ .number = defaults.width } },
+            .{ .height, .{ .number = c.height }, .{ .number = defaults.height } },
+            .{ .background, .{ .color = c.background }, .{ .color = defaults.background } },
         };
         for (fields) |f| {
             if (n.prop(f[0])) |p| {
                 if (!evalValue(p.value).equals(f[1], f[0])) p.value = f[1];
             } else if (!f[1].equals(f[2], f[0])) {
-                try n.props.append(m.src.arena(), .{ .key = f[0], .value = f[1] });
+                try n.props.append(a, .{ .key = f[0], .value = f[1] });
             }
         }
-        n.threads = try m.threadsFor(n.threads, Document.artboard, m.src.arena());
+        n.threads = try threadsFor(n.threads, threads, a);
+        return n;
+    }
+
+    /// Brings the source's pages in line with the document's, and sets
+    /// `pages`. A design without pages stays so while it has one page by
+    /// the default name; otherwise its artboard and layers move into a
+    /// first page, and only the mode stays on an artboard at the top level.
+    /// Pages are written in the document's order, in the places pages had
+    /// in the file; layers of a removed page move to the first page, where
+    /// they stay only when instances still build on them.
+    fn syncPages(m: *Merge) Allocator.Error!void {
+        const src = m.src;
+        const doc = m.doc;
+        const a = src.arena();
+        const root = &src.root;
+        if (!src.paged()) {
+            if (doc.pageCount() == 1 and std.mem.eql(u8, doc.pageName(0), Document.default_page_name)) return;
+            const pg = try a.create(Page);
+            pg.* = .{ .title = "", .doc_id = 0 };
+            var layers: std.ArrayList(Item) = .empty;
+            var first: ?usize = null;
+            var i: usize = 0;
+            while (i < root.items.items.len) {
+                switch (root.items.items[i]) {
+                    .layer => |n| {
+                        if (first == null) first = i;
+                        n.page = pg;
+                        try layers.append(a, root.items.orderedRemove(i));
+                        continue;
+                    },
+                    .artboard => |n| {
+                        pg.artboard = n;
+                        const mode = for (n.props.items, 0..) |p, k| {
+                            if (p.key == .mode) break n.props.orderedRemove(k);
+                        } else {
+                            _ = root.items.orderedRemove(i);
+                            continue;
+                        };
+                        const top = try a.create(Node);
+                        top.* = .{ .name = "artboard", .file = root };
+                        try top.props.append(a, mode);
+                        root.items.items[i] = .{ .artboard = top };
+                    },
+                    else => {},
+                }
+                i += 1;
+            }
+            const at = first orelse root.items.items.len;
+            try root.items.insert(a, at, .{ .page = pg });
+            try root.items.insertSlice(a, at + 1, layers.items);
+        }
+
+        const pages = try m.tmp.alloc(*Page, doc.pageCount());
+        for (pages, 0..) |*slot, i| {
+            const id = doc.pageId(i);
+            slot.* = for (root.items.items) |it| {
+                if (it == .page and it.page.doc_id == id) break it.page;
+            } else blk: {
+                const pg = try a.create(Page);
+                pg.* = .{ .title = "", .doc_id = id };
+                break :blk pg;
+            };
+            if (!std.mem.eql(u8, slot.*.title, doc.pageName(i))) slot.*.title = try a.dupe(u8, doc.pageName(i));
+        }
+        m.pages = pages;
+
+        // The file's other items stay in place, and each place a page took
+        // takes the next page in the document's order.
+        var rest: std.ArrayList(Item) = .empty;
+        var slots: std.ArrayList(usize) = .empty;
+        var layers_of: std.AutoHashMapUnmanaged(*Page, std.ArrayList(Item)) = .empty;
+        for (pages) |pg| try layers_of.put(m.tmp, pg, .empty);
+        for (root.items.items) |it| switch (it) {
+            .page => try slots.append(m.tmp, rest.items.len),
+            .layer => |n| {
+                if (!layers_of.contains(n.page.?)) n.page = pages[0];
+                try layers_of.getPtr(n.page.?).?.append(m.tmp, it);
+            },
+            else => try rest.append(m.tmp, it),
+        };
+        if (slots.items.len == 0) try slots.append(m.tmp, rest.items.len);
+        var items: std.ArrayList(Item) = .empty;
+        var k: usize = 0;
+        for (0..rest.items.len + 1) |r| {
+            while (k < slots.items.len and slots.items[k] == r) : (k += 1) {
+                const end = if (k + 1 == slots.items.len) pages.len else @min(k + 1, pages.len);
+                if (k < pages.len) for (pages[k..end]) |pg| {
+                    try items.append(a, .{ .page = pg });
+                    try items.appendSlice(a, layers_of.get(pg).?.items);
+                };
+            }
+            if (r < rest.items.len) try items.append(a, rest.items[r]);
+        }
+        root.items = items;
     }
 };
 
 /// Merges `doc` into `src` and writes the result as version 2. Fields the
 /// user changed since the last load or save replace what the source had;
 /// everything else keeps its tokens, nesting and instances. Shapes the
-/// source does not know become top-level layers.
+/// source does not know become top-level layers of their page.
 pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error || Io.Writer.Error)!void {
     var tmp_state: std.heap.ArenaAllocator = .init(src.arena_state.child_allocator);
     defer tmp_state.deinit();
+    const tmp = tmp_state.allocator();
     // As the design places its layers, not where auto layout moved them.
-    var designed = doc.*;
-    const shapes = try reflow.designed(tmp_state.allocator(), doc.shapes.items);
-    designed.shapes = .fromOwnedSlice(shapes);
-    var m: Merge = .{ .src = src, .doc = &designed, .tmp = tmp_state.allocator() };
+    var shapes: std.ArrayList(Shape) = .empty;
+    var page_at: std.ArrayList(usize) = .empty;
+    for (0..doc.pageCount()) |i| {
+        const designed = try reflow.designed(tmp, doc.pageCanvas(i).shapes);
+        try shapes.appendSlice(tmp, designed);
+        try page_at.appendNTimes(tmp, i, designed.len);
+    }
+    var m: Merge = .{ .src = src, .doc = doc, .shapes = shapes.items, .page_at = page_at.items, .tmp = tmp };
+    try m.at.ensureTotalCapacity(tmp, @intCast(shapes.items.len));
+    for (shapes.items, 0..) |s, i| m.at.putAssumeCapacity(s.id, i);
 
-    for (shapes) |s| try m.addLayer(s);
-    try m.syncArtboard();
+    try m.syncPages();
+    for (shapes.items) |s| try m.addLayer(s);
+    if (m.pages.len == 0) {
+        const have = src.artboard();
+        if (try m.syncArtboard(doc.pageCanvas(0), have)) |n| if (have == null) try src.root.items.insert(src.arena(), src.root.afterImports(), .{ .artboard = n });
+    } else for (m.pages, 0..) |pg, i| {
+        pg.artboard = try m.syncArtboard(doc.pageCanvas(i), pg.artboard);
+    }
 
     while (true) {
         var changed = false;
@@ -2107,6 +2356,7 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
     var slots: usize = 0;
     for (src.root.items.items) |it| if (it == .layer) {
         slots += 1;
+        for (outs.get(it.layer).?.items) |o| o.page = it.layer.page;
         try layers.appendSlice(m.tmp, outs.get(it.layer).?.items);
     };
     try m.arrange(&layers, true, null);
@@ -2133,7 +2383,27 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
                 try w.writeByte('\n');
                 try printGroup(w, g);
             },
-            .layer => {
+            .page => |pg| {
+                try w.writeByte('\n');
+                try printComments(w, pg.comments, 0);
+                try w.writeAll(page_word ++ " ");
+                try printValue(w, .{ .string = pg.title });
+                try w.writeAll(" {\n");
+                var first = true;
+                if (pg.artboard) |n| {
+                    try printNode(w, n, null, 2);
+                    first = false;
+                }
+                for (layers.items) |o| if (o.page == pg and !isEmpty(o)) {
+                    if (!first) try w.writeByte('\n');
+                    first = false;
+                    try printNode(w, o.node, o, 2);
+                };
+                try printComments(w, pg.trailing, 2);
+                try w.writeAll("}\n");
+            },
+            // A page writes its own layers.
+            .layer => if (m.pages.len == 0) {
                 slot += 1;
                 // The last slot takes every layer left, such as moved ones.
                 const end = if (slot == slots) layers.items.len else @min(next + 1, layers.items.len);
@@ -2572,6 +2842,7 @@ pub fn preview(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Err
         .group, .import => it,
         .artboard => |n| .{ .artboard = try c.node(n) },
         .layer => |n| .{ .layer = try c.node(n) },
+        .page => |pg| .{ .page = try c.page(pg) },
     });
     var entries = src.entries.iterator();
     while (entries.next()) |kv| try copy.entries.put(c.a, kv.key_ptr.*, try c.entry(kv.value_ptr.*));
@@ -2587,6 +2858,16 @@ const Cloner = struct {
     to: *File,
     nodes: std.AutoHashMapUnmanaged(*Node, *Node) = .empty,
     entries: std.AutoHashMapUnmanaged(*Entry, *Entry) = .empty,
+    pages: std.AutoHashMapUnmanaged(*Page, *Page) = .empty,
+
+    fn page(c: *Cloner, pg: *Page) Allocator.Error!*Page {
+        if (c.pages.get(pg)) |x| return x;
+        const x = try c.a.create(Page);
+        try c.pages.put(c.a, pg, x);
+        x.* = pg.*;
+        if (pg.artboard) |n| x.artboard = try c.node(n);
+        return x;
+    }
 
     fn node(c: *Cloner, n: *Node) Allocator.Error!*Node {
         if (n.file != c.from) return n;
@@ -2595,6 +2876,7 @@ const Cloner = struct {
         try c.nodes.put(c.a, n, x);
         x.* = n.*;
         x.file = c.to;
+        if (n.page) |pg| x.page = try c.page(pg);
         if (n.base_node) |b| x.base_node = try c.node(b);
         x.props = .empty;
         try x.props.appendSlice(c.a, n.props.items);
@@ -3480,6 +3762,309 @@ test "invalid references and unsupported constructs name their line" {
     }
 }
 
+const paged =
+    \\kannwas 2
+    \\
+    \\colors = tokens {
+    \\  ink: #1F1B16,
+    \\  paper: #F5F1EA
+    \\}
+    \\
+    \\dark = mode {
+    \\  colors.paper: #0F1A2A
+    \\}
+    \\
+    \\artboard {mode: "dark"}
+    \\
+    \\// Where people sign in.
+    \\page "Sign in" {
+    \\  artboard {width: 390, height: 844, background: colors.paper}
+    \\
+    \\  export button = frame {
+    \\    left: 24,
+    \\    top: 700,
+    \\    width: 342,
+    \\    height: 56,
+    \\    fill: colors.ink
+    \\
+    \\    label = text {top: 16, width: 342, height: 24, contents: "Sign in", fill: #FFFFFF}
+    \\  }
+    \\}
+    \\
+    \\page "Settings" {
+    \\  artboard {
+    \\    width: 390,
+    \\    height: 600
+    \\
+    \\    thread {
+    \\      comment {by: "mia", at: "2026-12-20T08:00:00Z", text: "Shorter than sign in?"}
+    \\    }
+    \\  }
+    \\
+    \\  save = frame : button {
+    \\    top: 500
+    \\    label {contents: "Save"}
+    \\  }
+    \\  // More to come.
+    \\}
+    \\
+;
+
+test "each page draws its own canvas from shared tokens and saves back unchanged" {
+    var l = try Loaded.open(paged, null);
+    defer l.deinit();
+    try testing.expect(l.src.paged());
+    try testing.expectEqual(@as(usize, 2), l.doc.pageCount());
+    try testing.expectEqualStrings("Sign in", l.doc.pageName(0));
+    try testing.expectEqualStrings("Settings", l.doc.pageName(1));
+    try testing.expectEqual(@as(usize, 0), l.doc.page);
+    // The first page: its artboard, its layers, in the file's mode.
+    try testing.expectEqual(@as(f32, 844), l.doc.height);
+    try testing.expectEqual(Color.hex(0x0F1A2A), l.doc.background.?);
+    try testing.expectEqual(@as(usize, 2), l.doc.shapes.items.len);
+    try testing.expectEqual(@as(usize, 0), l.doc.threadsOf(Document.artboard).len);
+    try testing.expect(!l.doc.canUndo());
+
+    // The second page draws an instance of the first page's component.
+    l.doc.showPage(1);
+    try testing.expectEqual(@as(f32, 600), l.doc.height);
+    try testing.expectEqual(Color.hex(0xFFFFFF), l.doc.background.?);
+    try testing.expectEqual(@as(usize, 2), l.doc.shapes.items.len);
+    try testing.expectEqualStrings("save", l.doc.shapes.items[0].name);
+    try testing.expectEqual(Color.hex(0x1F1B16), l.doc.shapes.items[0].fill.?);
+    try testing.expectEqual(@as(f32, 500), l.doc.shapes.items[0].y);
+    try testing.expectEqualStrings("Save", l.doc.shapes.items[1].text);
+    try testing.expectEqual(@as(usize, 1), l.doc.threadsOf(Document.artboard).len);
+    try testing.expect(!l.doc.canUndo());
+    try testing.expectEqual(@as(u64, 0), l.doc.revision);
+
+    // Saved from either page, the file is as written.
+    const bytes = try l.save();
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(paged, bytes);
+}
+
+test "edits, undo and threads stay on their page through switching, saving and reopening" {
+    var l = try Loaded.open(paged, null);
+    defer l.deinit();
+    const button = l.id("button", 0);
+    // Page 1: widen the component, which page 2's instance follows.
+    (try l.doc.edit(button)).w = 300;
+    try l.doc.select(button);
+
+    l.doc.showPage(1);
+    try testing.expect(!l.doc.canUndo());
+    try testing.expect(l.doc.find(button) == null);
+    try testing.expectEqual(@as(?usize, 0), l.doc.pageOf(button));
+    const note = try l.doc.addShape(.text, 24, 40, 200, 30);
+    try l.doc.setText(note, "Notifications");
+    const keep = [_]document.Thread{.{ .comments = &.{.{ .by = "thekorn", .at = "2026-12-22T10:00:00Z", .text = "Add a toggle."}} }};
+    try l.doc.setThreads(note, &keep);
+    // Undo here takes back page 2's last step only.
+    try testing.expect(try l.doc.undo());
+    try testing.expectEqual(@as(usize, 0), l.doc.threadsOf(note).len);
+    try testing.expect(try l.doc.redo());
+
+    l.doc.showPage(0);
+    // Page 1 kept its edit, selection and history.
+    try testing.expectEqual(@as(f32, 300), l.doc.find(button).?.w);
+    try testing.expect(l.doc.isSelected(button));
+    try testing.expect(l.doc.canUndo());
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes,
+        \\page "Settings" {
+        \\  artboard {
+    );
+    try expectContains(bytes, "    contents: \"Notifications\"");
+    try testing.expectEqual(@as(usize, 2), r.doc.pageCount());
+    try testing.expectEqual(@as(f32, 300), r.shape("button", 0).w);
+    try testing.expectEqual(@as(usize, 2), r.doc.shapes.items.len);
+    r.doc.showPage(1);
+    try testing.expectEqual(@as(usize, 3), r.doc.shapes.items.len);
+    // The instance has no width of its own, so it follows the component.
+    try testing.expectEqual(@as(f32, 300), r.shape("save", 0).w);
+    try testing.expectEqualStrings("Notifications", r.doc.shapes.items[2].text);
+    try testing.expectEqual(@as(usize, 1), r.doc.threadsOf(r.doc.shapes.items[2].id).len);
+    try testing.expectEqual(@as(usize, 1), r.doc.threadsOf(Document.artboard).len);
+    // Undo on page 1 still takes back the widening, not page 2's note.
+    l.doc.showPage(0);
+    try testing.expect(try l.doc.undo());
+    try testing.expectEqual(@as(f32, 342), l.doc.find(button).?.w);
+    l.doc.showPage(1);
+    try testing.expect(l.doc.find(note) != null);
+}
+
+test "a design without pages saves unchanged until it gets a second page or a page name" {
+    const flat =
+        \\kannwas 2
+        \\
+        \\colors = tokens {
+        \\  paper: #FFFFFF
+        \\}
+        \\
+        \\dark = mode {
+        \\  colors.paper: #000000
+        \\}
+        \\
+        \\artboard {width: 200, height: 100, background: colors.paper, mode: "dark"}
+        \\
+        \\card = frame {width: 100, height: 50, fill: colors.paper}
+        \\
+        \\// Images go last.
+        \\images = tokens {
+        \\  logo: "x"
+        \\}
+        \\
+    ;
+    var l = try Loaded.open(flat, null);
+    defer l.deinit();
+    try testing.expect(!l.src.paged());
+    try testing.expectEqual(@as(usize, 1), l.doc.pageCount());
+    try testing.expectEqualStrings(Document.default_page_name, l.doc.pageName(0));
+    const same = try l.save();
+    defer testing.allocator.free(same);
+    try testing.expectEqualStrings(flat, same);
+
+    const i = try l.doc.addPage("Dark card");
+    try testing.expectEqual(@as(u64, 1), l.doc.revision);
+    l.doc.showPage(i);
+    // A new page starts with the artboard of the page it was added from.
+    try testing.expectEqual(@as(f32, 200), l.doc.width);
+    try testing.expectEqual(@as(usize, 0), l.doc.shapes.items.len);
+    _ = try l.doc.addShape(.ellipse, 10, 10, 20, 20);
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try testing.expectEqualStrings(
+        \\kannwas 2
+        \\
+        \\colors = tokens {
+        \\  paper: #FFFFFF
+        \\}
+        \\
+        \\dark = mode {
+        \\  colors.paper: #000000
+        \\}
+        \\
+        \\artboard {mode: "dark"}
+        \\
+        \\page "Page 1" {
+        \\  artboard {width: 200, height: 100, background: colors.paper}
+        \\
+        \\  card = frame {width: 100, height: 50, fill: colors.paper}
+        \\}
+        \\
+        \\page "Dark card" {
+        \\  artboard {width: 200, height: 100, background: #000000}
+        \\
+        \\  ellipse-2 = ellipse {
+        \\    name: "Ellipse 2",
+        \\    left: 10,
+        \\    top: 10,
+        \\    width: 20,
+        \\    height: 20,
+        \\    fill: #FF6B4A
+        \\  }
+        \\}
+        \\
+        \\// Images go last.
+        \\images = tokens {
+        \\  logo: "x"
+        \\}
+        \\
+    , bytes);
+    try testing.expectEqualStrings("dark", r.src.activeMode());
+    try testing.expectEqual(@as(usize, 2), r.doc.pageCount());
+    try testing.expectEqual(@as(usize, 1), r.doc.shapes.items.len);
+
+    // Renaming the only page of a design without pages writes it in pages too.
+    var one = try Loaded.open(flat, null);
+    defer one.deinit();
+    try one.doc.renamePage(0, "Card");
+    const named = try one.save();
+    defer testing.allocator.free(named);
+    try expectContains(named, "page \"Card\" {\n  artboard {width: 200");
+}
+
+test "pages are renamed, moved and removed, and a removed page's components stay for instances" {
+    var l = try Loaded.open(paged, null);
+    defer l.deinit();
+    try testing.expectError(error.PageNameTaken, l.doc.renamePage(1, " Sign in "));
+    try testing.expectError(error.InvalidPageName, l.doc.renamePage(1, "  "));
+    try testing.expectError(error.InvalidPageName, l.doc.addPage("Two\nlines"));
+    try l.doc.renamePage(1, "Preferences");
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("Page 3", l.doc.newPageName(&buf));
+    const empty = try l.doc.addPage(l.doc.newPageName(&buf));
+    l.doc.movePage(empty, 0);
+    try testing.expectEqualStrings("Page 3", l.doc.pageName(0));
+    try testing.expectEqual(@as(usize, 1), l.doc.page);
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes,
+        \\artboard {mode: "dark"}
+        \\
+        \\page "Page 3" {
+        \\  artboard {width: 390, height: 844, background: #0F1A2A}
+        \\}
+        \\
+        \\// Where people sign in.
+        \\page "Sign in" {
+    );
+    try expectContains(bytes, "page \"Preferences\" {");
+    try testing.expectEqualStrings("Preferences", r.doc.pageName(2));
+
+    // Removing the page with the component keeps it, hidden, for the instance.
+    try r.doc.removePage(1);
+    try testing.expectError(error.LastPage, blk: {
+        try r.doc.removePage(0);
+        break :blk r.doc.removePage(0);
+    });
+    try testing.expectEqualStrings("Preferences", r.doc.pageName(0));
+    var again: Loaded = undefined;
+    const last = try saveAndReopen(&r, &again);
+    defer testing.allocator.free(last);
+    defer again.deinit();
+    try testing.expectEqual(@as(usize, 1), again.doc.pageCount());
+    try expectContains(last, "page \"Preferences\" {");
+    try expectContains(last, "export button = frame {");
+    try testing.expect(!again.shape("button", 0).visible);
+    try testing.expect(again.shape("save", 0).visible);
+}
+
+test "malformed pages name their line" {
+    const cases = [_]struct { []const u8, anyerror, usize, []const u8 }{
+        .{ "kannwas 2\npage \"A\" {}\nloose = frame {}\n", error.Malformed, 3, "page" },
+        .{ "kannwas 2\nartboard {width: 10}\npage \"A\" {}\n", error.Malformed, 2, "page" },
+        .{ "kannwas 2\npage \"A\" {}\npage \"A\" {}\n", error.Conflict, 3, "A" },
+        .{ "kannwas 2\npage \"A\" {\n  artboard {mode: \"x\"}\n}\n", error.Unsupported, 3, "mode" },
+        .{ "kannwas 2\npage \"A\" {\n  page \"B\" {}\n}\n", error.Malformed, 3, "page" },
+        .{ "kannwas 2\npage \"A\" {\n  c = tokens {}\n}\n", error.Malformed, 3, "c" },
+        .{ "kannwas 2\npage \" \" {}\n", error.Malformed, 2, "page" },
+        .{ "kannwas 2\npage \"A\" {\n  x = frame {}\n", error.Malformed, 2, "page" },
+        .{ "kannwas 2\npage \"A\" {\n  artboard {}\n  artboard {}\n}\n", error.Malformed, 4, "artboard" },
+        .{ "kannwas 2\npage \"A\" {\n  x = frame {}\n}\npage \"B\" {\n  x = frame {}\n}\n", error.Malformed, 6, "x" },
+    };
+    for (cases) |c| {
+        var diag: Diagnostics = .{};
+        try testing.expectError(c[1], Loaded.open(c[0], &diag));
+        try testing.expectEqual(c[2], diag.line);
+        try testing.expectEqualStrings(c[3], diag.subject());
+    }
+    // A layer may still be called page.
+    var l = try Loaded.open("kannwas 2\npage = frame {}\n", null);
+    l.deinit();
+}
+
 test "running out of memory while reading imports leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: Allocator) !void {
@@ -3494,15 +4079,19 @@ test "running out of memory while reading imports leaks nothing" {
 }
 
 test "running out of memory while reading or saving leaks nothing" {
-    for ([_][]const u8{ sample, threaded }) |text| try testing.checkAllAllocationFailures(testing.allocator, struct {
+    for ([_][]const u8{ sample, threaded, paged }) |text| try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: Allocator, design: []const u8) !void {
             const doc, const src = try read(gpa, design["kannwas 2\n".len..], 2, null);
             var d = doc;
             defer d.deinit();
             defer src.destroy();
-            try d.remove(d.shapes.items[2].id);
+            try d.remove(d.shapes.items[1].id);
             const t = try d.addShape(.text, 1, 2, 3, 4);
             try d.setThreads(t, &.{.{ .comments = &.{.{ .by = "mia", .at = "2026-12-21T10:02:00Z", .text = "New" }} }});
+            // Pages, which a design without them then saves in.
+            try d.renamePage(0, "First");
+            d.showPage(try d.addPage("Second"));
+            _ = try d.addShape(.ellipse, 1, 2, 3, 4);
             var out: Io.Writer.Allocating = .init(gpa);
             defer out.deinit();
             write(src, &d, &out.writer) catch |err| switch (err) {
