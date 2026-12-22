@@ -24,6 +24,19 @@ In a checkout, `nix run .` does the same with your local sources, and `nix build
 
 The Nix code lives in `nix/`: `nix/zig.nix` pins Zig for both the flake and devenv, and `nix/package.nix` builds the app. When the dependencies in `build.zig.zon` change, set `hash` in `nix/package.nix` to `lib.fakeHash`, run `nix build`, and copy the hash Nix reports. `nix flake update` moves the flake to newer packages; it has its own `flake.lock`, separate from `devenv.lock`.
 
+## Mac app
+
+On a Mac, build the editor as an app, `zig-out/KannWas.app`, with the kann-was icon:
+
+```sh
+just mac-app             # in the devenv shell
+open zig-out/KannWas.app
+```
+
+`just mac-app` runs `zig build app -Doptimize=ReleaseFast -Dtarget=native-macos.13.0` and then signs the app ad hoc with `codesign --sign -`. Without the target, Zig builds for the macOS it runs on, and older Macs refuse the app. The app runs on the Mac's own processor: Apple silicon or Intel, whichever built it. It isn't signed with a Developer ID or notarized, so on another Mac, right-click it and choose Open the first time, or run `xattr -dr com.apple.quarantine KannWas.app`.
+
+Copy the app anywhere, such as `/Applications`. It declares `.kw` designs and `.kannwas` designs from before as its documents, so double-clicking one in the Finder, or `open design.kw`, opens it in the app. When the open design has unsaved edits, it asks first, as Open does. Opened from the Finder, the app gets the short `PATH` of launchd, and the Changes panel runs `/usr/bin/git`. The icon, `assets/KannWas.icns`, is `assets/app-icon-1024.png` with its corners cut round and set in the 824-pixel tile of macOS icons, made with `sips` and `iconutil`. `zig build app` fails on other systems, and `zig build` alone leaves the app out everywhere.
+
 ## Desktop editor
 
 The canvas fills the window. Use the floating tools on the left to select (V), draw a rectangle (R) or ellipse (O), add text (T), or pan with the hand. Click the zoom percentage to fit the artboard between the open panels. Once you pan or zoom, opening a panel keeps your view in place.
