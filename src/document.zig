@@ -392,6 +392,53 @@ fn freeShapes(gpa: Allocator, list: *std.ArrayList(Shape)) void {
     list.deinit(gpa);
 }
 
+/// What each page keeps to itself: its artboard, layers, selection,
+/// comment threads and undo history. The active page's are the
+/// `Document`'s own fields; the others wait here.
+const Canvas = struct {
+    width: f32 = 1280,
+    height: f32 = 800,
+    background: ?Color = Color.hex(0xFFFFFF),
+    shapes: std.ArrayList(Shape) = .empty,
+    selection: std.ArrayList(Id) = .empty,
+    threads: ThreadMap = .empty,
+    undo_stack: std.ArrayList(Snapshot) = .empty,
+    redo_stack: std.ArrayList(Snapshot) = .empty,
+
+    fn deinit(c: *Canvas, gpa: Allocator) void {
+        freeShapes(gpa, &c.shapes);
+        c.selection.deinit(gpa);
+        freeThreadMap(gpa, &c.threads);
+        Document.clearStack(gpa, &c.undo_stack);
+        c.undo_stack.deinit(gpa);
+        Document.clearStack(gpa, &c.redo_stack);
+        c.redo_stack.deinit(gpa);
+    }
+};
+
+/// One page of a design: a named canvas of its own.
+pub const Page = struct {
+    /// Unique among the document's pages and never reused while it is open.
+    id: u32,
+    /// Owned by the document.
+    name: []const u8,
+    /// The page's canvas while another page is shown.
+    parked: Canvas = .{},
+};
+
+/// The fields of a page's canvas, whether it is shown or not.
+pub const PageCanvas = struct {
+    width: f32,
+    height: f32,
+    background: ?Color,
+    shapes: []const Shape,
+    threads: *const ThreadMap,
+
+    pub fn threadsOf(c: PageCanvas, id: Id) []const Thread {
+        return c.threads.get(id) orelse &.{};
+    }
+};
+
 pub const Document = struct {
     gpa: Allocator,
     width: f32 = 1280,
@@ -418,8 +465,24 @@ pub const Document = struct {
     /// redo restore them with the shapes. A shape's copies start without
     /// threads.
     threads: ThreadMap = .empty,
+    /// The design's pages in order. Empty until a page is added or named:
+    /// a design then has one page, `default_page_name`. The fields above
+    /// are the canvas of page `page`; the others keep theirs in `parked`.
+    pages: std.ArrayList(Page) = .empty,
+    page: usize = 0,
+    next_page_id: u32 = 1,
 
     pub const max_history = 100;
+    /// The name of a design's only page until someone names it.
+    pub const default_page_name = "Page 1";
+    pub const PageError = Allocator.Error || error{
+        /// Empty, only spaces, or with a line break or other control character.
+        InvalidPageName,
+        /// Another page has the name.
+        PageNameTaken,
+        /// The design's only page cannot be removed.
+        LastPage,
+    };
     /// The id `threadsOf` and `setThreads` take for the threads on the artboard;
     /// no shape has it.
     pub const artboard: Id = 0;
@@ -440,7 +503,149 @@ pub const Document = struct {
         while (it.next()) |k| d.gpa.free(k.*);
         d.images.deinit(d.gpa);
         freeThreadMap(d.gpa, &d.threads);
+        for (d.pages.items) |*p| {
+            p.parked.deinit(d.gpa);
+            d.gpa.free(p.name);
+        }
+        d.pages.deinit(d.gpa);
         d.* = undefined;
+    }
+
+    // ---- pages -----------------------------------------------------------
+
+    pub fn pageCount(d: *const Document) usize {
+        return @max(1, d.pages.items.len);
+    }
+
+    pub fn pageName(d: *const Document, i: usize) []const u8 {
+        return if (d.pages.items.len == 0) default_page_name else d.pages.items[i].name;
+    }
+
+    /// Page `i`'s id, which stays while pages are added, moved or renamed.
+    pub fn pageId(d: *const Document, i: usize) u32 {
+        return if (d.pages.items.len == 0) 0 else d.pages.items[i].id;
+    }
+
+    /// The index of the page with id `id`.
+    pub fn pageIndex(d: *const Document, id: u32) ?usize {
+        if (d.pages.items.len == 0) return if (id == 0) 0 else null;
+        for (d.pages.items, 0..) |p, i| if (p.id == id) return i;
+        return null;
+    }
+
+    /// The page layer `id` is on.
+    pub fn pageOf(d: *const Document, id: Id) ?usize {
+        if (d.indexOf(id) != null) return d.page;
+        for (d.pages.items, 0..) |p, i| {
+            if (i == d.page) continue;
+            for (p.parked.shapes.items) |s| if (s.id == id) return i;
+        }
+        return null;
+    }
+
+    /// Page `i`'s artboard, layers and threads, read only. Valid until the
+    /// next change to the document.
+    pub fn pageCanvas(d: *const Document, i: usize) PageCanvas {
+        if (i == d.page) return .{ .width = d.width, .height = d.height, .background = d.background, .shapes = d.shapes.items, .threads = &d.threads };
+        const c = &d.pages.items[i].parked;
+        return .{ .width = c.width, .height = c.height, .background = c.background, .shapes = c.shapes.items, .threads = &c.threads };
+    }
+
+    /// Gives the one implicit page an entry in `pages`.
+    fn listPages(d: *Document) Allocator.Error!void {
+        if (d.pages.items.len > 0) return;
+        const name = try d.gpa.dupe(u8, default_page_name);
+        errdefer d.gpa.free(name);
+        try d.pages.append(d.gpa, .{ .id = 0, .name = name });
+    }
+
+    /// A copy of `name` without surrounding spaces, if it may name a page
+    /// other than `except`.
+    fn pageNameFor(d: *Document, name: []const u8, except: ?usize) PageError![]const u8 {
+        const trimmed = std.mem.trim(u8, name, " ");
+        if (trimmed.len == 0) return error.InvalidPageName;
+        for (trimmed) |c| if (std.ascii.isControl(c)) return error.InvalidPageName;
+        for (0..d.pageCount()) |i| {
+            if (i != except and std.mem.eql(u8, d.pageName(i), trimmed)) return error.PageNameTaken;
+        }
+        return d.gpa.dupe(u8, trimmed);
+    }
+
+    /// "Page 2", "Page 3" …: the first such name no page has.
+    pub fn newPageName(d: *const Document, buf: *[32]u8) []const u8 {
+        var n: usize = d.pageCount() + 1;
+        while (true) : (n += 1) {
+            const name = std.mem.print(buf, "Page {d}", .{n}) catch unreachable;
+            for (0..d.pageCount()) |i| {
+                if (std.mem.eql(u8, d.pageName(i), name)) break;
+            } else return name;
+        }
+    }
+
+    /// Adds an empty page called `name` after the last one, its artboard
+    /// the size and color of the shown page's, and returns its index. The
+    /// shown page stays. Not an undo step; it counts as a change.
+    pub fn addPage(d: *Document, name: []const u8) PageError!usize {
+        try d.listPages();
+        const owned = try d.pageNameFor(name, null);
+        errdefer d.gpa.free(owned);
+        try d.pages.append(d.gpa, .{
+            .id = d.next_page_id,
+            .name = owned,
+            .parked = .{ .width = d.width, .height = d.height, .background = d.background },
+        });
+        d.next_page_id += 1;
+        d.revision += 1;
+        return d.pages.items.len - 1;
+    }
+
+    /// Renames page `i`. Not an undo step; it counts as a change.
+    pub fn renamePage(d: *Document, i: usize, name: []const u8) PageError!void {
+        if (std.mem.eql(u8, d.pageName(i), std.mem.trim(u8, name, " "))) return;
+        try d.listPages();
+        const owned = try d.pageNameFor(name, i);
+        d.gpa.free(d.pages.items[i].name);
+        d.pages.items[i].name = owned;
+        d.revision += 1;
+    }
+
+    /// Removes page `i` with everything on it; the page before it shows
+    /// when it was shown. Not an undo step; it counts as a change.
+    pub fn removePage(d: *Document, i: usize) PageError!void {
+        if (d.pageCount() < 2) return error.LastPage;
+        if (i == d.page) d.showPage(if (i > 0) i - 1 else 1);
+        var p = d.pages.orderedRemove(i);
+        p.parked.deinit(d.gpa);
+        d.gpa.free(p.name);
+        if (d.page > i) d.page -= 1;
+        d.revision += 1;
+    }
+
+    /// Moves page `from` to index `to`. Not an undo step; it counts as a
+    /// change.
+    pub fn movePage(d: *Document, from: usize, to: usize) void {
+        if (from == to or d.pages.items.len < 2) return;
+        const id = d.pages.items[d.page].id;
+        const p = d.pages.orderedRemove(from);
+        d.pages.insertAssumeCapacity(@min(to, d.pages.items.len), p);
+        d.page = d.pageIndex(id).?;
+        d.revision += 1;
+    }
+
+    /// Shows page `i`: its canvas becomes the document's, with its own
+    /// selection and undo history, and the shown page's waits as it is.
+    /// Ends an open edit.
+    pub fn showPage(d: *Document, i: usize) void {
+        d.editing = false;
+        if (i == d.page) return;
+        const was = &d.pages.items[d.page].parked;
+        const next = &d.pages.items[i].parked;
+        inline for (@typeInfo(Canvas).@"struct".field_names) |f| {
+            @field(was, f) = @field(d, f);
+            @field(d, f) = @field(next, f);
+        }
+        next.* = .{};
+        d.page = i;
     }
 
     /// The document's copy of the image `data`, made on first use.
