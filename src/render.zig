@@ -97,7 +97,7 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     const window = if (c.rects.get(root.id())) |r| r else ui.Rect{};
     // About the canvas's top left.
     if (by != 1) c.node(scaled.index).style.transform = .{ .a = by, .d = by, .e = window.x * (1 - by), .f = window.y * (1 - by) };
-    var p: Painter = .{ .c = c, .doc = doc, .view = &at, .cache = cache, .px = 1 / c.scale, .screen = screen, .visible = screen, .rough = by != 1, .fallback = fallback, .window = .{ .x = window.x, .y = window.y } };
+    var p: Painter = .{ .c = c, .doc = doc, .view = &at, .cache = cache, .px = 1 / c.scale, .screen = screen, .visible = screen, .layer_size = .{ .w = screen.w, .h = screen.h }, .rough = by != 1, .fallback = fallback, .window = .{ .x = window.x, .y = window.y } };
 
     p.artboard(doc, th);
     // Out of memory: nothing is clipped this frame.
@@ -119,7 +119,7 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     p.clipTo(null);
     scaled.end();
     // The selection and guides are drawn at the zoom itself.
-    var o: Painter = .{ .c = c, .doc = doc, .view = view, .cache = cache, .px = 1 / c.scale, .screen = .{ .w = c.size.w, .h = c.size.h }, .visible = .{ .w = c.size.w, .h = c.size.h } };
+    var o: Painter = .{ .c = c, .doc = doc, .view = view, .cache = cache, .px = 1 / c.scale, .screen = .{ .w = c.size.w, .h = c.size.h }, .visible = .{ .w = c.size.w, .h = c.size.h }, .layer_size = c.size };
     o.overlay(doc, fb, th);
 }
 
@@ -362,6 +362,8 @@ const Painter = struct {
     /// The clip of the box shapes go into now, and that box.
     clip: ?document.Document.Clip = null,
     clip_box: ?ui.Div = null,
+    /// The size of that box, or of `screen` without one.
+    layer_size: ui.Size = .{},
     /// The box's top left on screen: what goes in it is placed from there.
     origin: ui.Point = .{},
     /// The screen, in points from the canvas's top left, as painted at
@@ -387,10 +389,12 @@ const Painter = struct {
         p.cv = null;
         p.origin = .{};
         p.visible = p.screen;
+        p.layer_size = .{ .w = p.screen.w, .h = p.screen.h };
         const cl = clip orelse return;
         const r = p.snapRect(upright(p.view.rectToScreen(.{ .x = cl.x, .y = cl.y, .w = cl.w, .h = cl.h })));
         p.clip_box = ui.div(p.c).absolute().offset(r.x, r.y).w(r.w).h(r.h).clip().rounded(cl.radius * p.view.zoom);
         p.origin = .{ .x = r.x, .y = r.y };
+        p.layer_size = .{ .w = r.w, .h = r.h };
         p.visible = intersect(p.visible, r);
     }
 
@@ -408,7 +412,10 @@ const Painter = struct {
 
     fn layer(p: *Painter) *ui.Canvas {
         if (p.cv) |cv| return cv;
-        const cv = ui.canvas(p.c, .{ .absolute = true, .width = .fill, .height = .fill });
+        // Sized, not filling its box: NanoUI builds the frame again for a
+        // canvas it has no size for yet, which every layer that moves to
+        // another place among the boxes is.
+        const cv = ui.canvas(p.c, .{ .absolute = true, .width = .{ .px = p.layer_size.w }, .height = .{ .px = p.layer_size.h } });
         p.cv = cv;
         return cv;
     }
@@ -1439,6 +1446,31 @@ test "a moving zoom draws the whole window, scaled from its step, and exactly on
     defer rested.deinit(gpa);
     try testing.expect(near(pixel(rested, t.scale, 340 * 1.1, 250 * 1.1), 0xFF0000));
     try testing.expect(near(pixel(rested, t.scale, 320 * 1.1, 250 * 1.1), 0xFFFFFF));
+}
+
+test "a moving zoom builds each frame once, as shapes come into view" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 600;
+    doc.height = 300;
+    // Past the window's right edge until the zoom shrinks: its layer, after
+    // the text's, is then a box the last frame didn't have.
+    _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 20, .y = 20, .w = 100, .h = 20, .text = "Zoom", .font_size = 12 });
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 440, .y = 20, .w = 40, .h = 40, .fill = .hex(0x0000FF) });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 400, .height = 300 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    for (0..12) |_| {
+        s.cam.zoom /= 1.04;
+        t.frame();
+        try testing.expectEqual(@as(u32, 1), t.ctx.stats.passes);
+    }
 }
 
 test "a moving zoom draws a picture in a frame that clips, scaled from another size onto exactly its box" {
