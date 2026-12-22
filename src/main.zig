@@ -75,6 +75,9 @@ fn run(init: nanoui.Init) !void {
         .min_height = 400,
         .content = .{ .view = state.uiView() },
     });
+    // Designs the system hands the app, such as one double-clicked in the
+    // Finder or given to `open -a KannWas.app` (macOS only).
+    app.onOpenFiles(&state, openFiles);
     const server = if (mcp) startMcp(app.gpa, &state, minimal) else null;
     defer if (server) |s| s.stop();
     try app.run();
@@ -91,6 +94,12 @@ fn startMcp(gpa: std.mem.Allocator, state: *App, minimal: anytype) ?*mcp_desktop
     log.print("MCP access is on at {s}; agents connect with kann-was-mcp", .{server.path()});
     state.setStatus("MCP access is on", .{});
     return server;
+}
+
+/// One window shows one design, so it takes the first file it is given.
+fn openFiles(ctx: *anyopaque, paths: []const []const u8) void {
+    const state: *App = @ptrCast(@alignCast(ctx));
+    if (paths.len > 0) state.openFromSystem(paths[0]);
 }
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {

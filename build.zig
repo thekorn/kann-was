@@ -30,6 +30,7 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run the editor (opens its window)").dependOn(&run.step);
+    macApp(b, target, exe);
 
     // The language server for .kw files, for editors such as Zed:
     // LSP over stdin and stdout, no arguments needed.
@@ -158,3 +159,77 @@ pub fn build(b: *std.Build) void {
         break :lint linter.build();
     });
 }
+
+/// The Mac app: `zig build app` puts the editor in zig-out/KannWas.app, with
+/// the icon from assets/ and .kw and .kannwas designs declared as its
+/// documents, so the Finder opens them in it. Only on macOS; `zig build`
+/// alone leaves it out.
+fn macApp(b: *std.Build, target: std.Build.ResolvedTarget, exe: *std.Build.Step.Compile) void {
+    const app_step = b.step("app", "Build the Mac app, zig-out/KannWas.app (macOS only)");
+    if (target.result.os.tag != .macos) {
+        app_step.dependOn(&b.addFail("KannWas.app is a macOS app: build it on a Mac").step);
+        return;
+    }
+    const bundle = b.addWriteFiles();
+    _ = bundle.add("Contents/Info.plist", info_plist);
+    _ = bundle.addCopyFile(exe.getEmittedBin(), "Contents/MacOS/kann-was");
+    // Made from assets/app-icon-1024.png with its corners cut round and
+    // inset to the 824-pixel tile of macOS icons, with sips and iconutil.
+    _ = bundle.addCopyFile(b.path("assets/KannWas.icns"), "Contents/Resources/KannWas.icns");
+    app_step.dependOn(&b.addInstallDirectory(.{
+        .source_dir = bundle.getDirectory(),
+        .install_dir = .prefix,
+        .install_subdir = "KannWas.app",
+    }).step);
+}
+
+const version = @import("build.zig.zon").version;
+
+/// One document type for both design extensions: the Finder shows them as
+/// kann-was designs and opens them in the app, which takes them with
+/// `App.onOpenFiles` (main.zig).
+const info_plist =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    \\<plist version="1.0">
+    \\<dict>
+    \\  <key>CFBundleName</key><string>kann-was</string>
+    \\  <key>CFBundleDisplayName</key><string>kann-was</string>
+    \\  <key>CFBundleIdentifier</key><string>com.github.thekorn.kann-was</string>
+    \\  <key>CFBundleExecutable</key><string>kann-was</string>
+    \\  <key>CFBundleIconFile</key><string>KannWas</string>
+    \\  <key>CFBundlePackageType</key><string>APPL</string>
+    \\  <key>CFBundleShortVersionString</key><string>
+++ version ++
+    \\</string>
+    \\  <key>CFBundleVersion</key><string>
+++ version ++
+    \\</string>
+    \\  <key>LSMinimumSystemVersion</key><string>13.0</string>
+    \\  <key>NSHighResolutionCapable</key><true/>
+    \\  <key>NSPrincipalClass</key><string>NSApplication</string>
+    \\  <key>CFBundleDocumentTypes</key>
+    \\  <array>
+    \\    <dict>
+    \\      <key>CFBundleTypeName</key><string>kann-was design</string>
+    \\      <key>CFBundleTypeRole</key><string>Editor</string>
+    \\      <key>LSHandlerRank</key><string>Owner</string>
+    \\      <key>LSItemContentTypes</key><array><string>com.github.thekorn.kann-was.design</string></array>
+    \\    </dict>
+    \\  </array>
+    \\  <key>UTExportedTypeDeclarations</key>
+    \\  <array>
+    \\    <dict>
+    \\      <key>UTTypeIdentifier</key><string>com.github.thekorn.kann-was.design</string>
+    \\      <key>UTTypeDescription</key><string>kann-was design</string>
+    \\      <key>UTTypeConformsTo</key><array><string>public.utf8-plain-text</string></array>
+    \\      <key>UTTypeTagSpecification</key>
+    \\      <dict>
+    \\        <key>public.filename-extension</key><array><string>kw</string><string>kannwas</string></array>
+    \\      </dict>
+    \\    </dict>
+    \\  </array>
+    \\</dict>
+    \\</plist>
+    \\
+;

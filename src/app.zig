@@ -869,6 +869,15 @@ pub const App = struct {
         s.path = copy;
     }
 
+    /// Opens a file the system hands the editor, such as a design
+    /// double-clicked in the Finder, as Open does: after asking to discard
+    /// unsaved edits, and importing a Figma file.
+    pub fn openFromSystem(s: *App, path: []const u8) void {
+        if (!s.confirmDiscard()) return;
+        if (fig_import.isFigPath(path)) s.importFig(path, true) else s.openPath(path);
+        if (s.window) |w| w.redraw();
+    }
+
     /// Opens a design, or imports a Figma file (see `importFig`).
     pub fn openPath(s: *App, path: []const u8) void {
         if (fig_import.isFigPath(path)) return s.importFig(path, false);
