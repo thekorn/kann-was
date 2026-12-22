@@ -4,7 +4,9 @@
 //!
 //! Each scenario moves the canvas a step per frame, as a trackpad does,
 //! and times the whole frame (the view built, laid out and painted into
-//! GPU instances) and, with `--render`, drawing it to pixels too. It
+//! GPU instances) and, with `--render`, drawing it to pixels too;
+//! `zoom-rest` times only the first frames after each short zoom, once
+//! the canvas rests and is painted exactly. It
 //! prints the median, 95th percentile and worst frame per scenario, and
 //! with `--json FILE` writes them for a later `--compare FILE` to set the
 //! new numbers beside.
@@ -53,6 +55,10 @@ const Scenario = struct {
     /// The zoom to start from: null for the whole artboard fitted.
     zoom: ?f32,
     step: Step,
+    /// Times only the first `rest_frames` frames once each step's zoom
+    /// comes to rest, not the frames that move it: `step` is then a
+    /// gesture's frame, and is called until the canvas rests.
+    rest: bool = false,
 };
 
 const scenarios = [_]Scenario{
@@ -61,7 +67,15 @@ const scenarios = [_]Scenario{
     .{ .name = "zoom", .about = "zoom in from fit and back out", .zoom = null, .step = zoomInOut },
     .{ .name = "pan-100", .about = "pan at 100%", .zoom = 1, .step = pan },
     .{ .name = "pan-300", .about = "pan at 300%", .zoom = 3, .step = pan },
+    .{ .name = "zoom-rest", .about = "first frames once a short zoom rests", .zoom = null, .step = zoomGesture, .rest = true },
 };
+
+/// Frames timed after each gesture of a `rest` scenario: the first, which
+/// paints exactly, and those making pictures at their new sizes.
+const rest_frames = 4;
+
+/// Frames a gesture of a `rest` scenario zooms for.
+const gesture_frames = 5;
 
 fn still(_: *canvas.Canvas, _: canvas.Vec2, _: usize, _: usize) void {}
 
@@ -74,6 +88,12 @@ fn pan(cv: *canvas.Canvas, _: canvas.Vec2, i: usize, _: usize) void {
 /// In by 4% a frame for the first half, then back out.
 fn zoomInOut(cv: *canvas.Canvas, center: canvas.Vec2, i: usize, n: usize) void {
     cv.zoomAt(center, if (i < n / 2) 1.04 else 1.0 / 1.04);
+}
+
+/// A gesture of 5 frames, 2% each: in for the first half of the gestures,
+/// then back out. `i` counts timed frames.
+fn zoomGesture(cv: *canvas.Canvas, center: canvas.Vec2, i: usize, n: usize) void {
+    cv.zoomAt(center, if (i < n / 2) 1.02 else 1.0 / 1.02);
 }
 
 const Stat = struct {
@@ -172,11 +192,29 @@ pub fn main(init: std.process.Init) !void {
         const paint_ms = try arena.alloc(f64, n);
         const render_ms = try arena.alloc(f64, n);
         for (0..n) |i| {
-            sc.step(&state.cv, center, i, n);
-            const t0 = std.Io.Clock.awake.now(io);
-            t.frame();
+            if (sc.rest and (i % rest_frames == 0)) {
+                // A gesture, then still frames until the canvas rests (in
+                // well under a second): the frame it rests in is timed.
+                for (0..gesture_frames) |_| {
+                    sc.step(&state.cv, center, i, n);
+                    t.frame();
+                }
+                frame_ms[i] = 0;
+                for (0..60) |_| {
+                    const t0 = std.Io.Clock.awake.now(io);
+                    t.frame();
+                    const t1 = std.Io.Clock.awake.now(io);
+                    if (state.render_cache.step != null) continue;
+                    frame_ms[i] = ms(t0, t1);
+                    break;
+                }
+            } else {
+                if (!sc.rest) sc.step(&state.cv, center, i, n);
+                const t0 = std.Io.Clock.awake.now(io);
+                t.frame();
+                frame_ms[i] = ms(t0, std.Io.Clock.awake.now(io));
+            }
             const t1 = std.Io.Clock.awake.now(io);
-            frame_ms[i] = ms(t0, t1);
             build_ms[i] = t.ctx.stats.build_ms;
             layout_ms[i] = t.ctx.stats.layout_ms;
             paint_ms[i] = t.ctx.stats.paint_ms;
