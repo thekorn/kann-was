@@ -2646,6 +2646,10 @@ test "completion offers values, aliases and components with what they resolve to
     try testing.expectEqual(item_kind.enum_member, items[0].kind);
     try testing.expectEqualStrings("Center text horizontally.", items[0].documentation.?.value);
     try expectLabels(&.{ "false", "true" }, try labelsAt(a, sample ++ "t = text {visible: |}"));
+    // So do picture fits and wrap styles, with tokens of their kind.
+    try expectLabels(&.{ ".contain", ".cover", ".stretch" }, try labelsAt(a, sample ++ "r = frame {image-fit: |}"));
+    try expectLabels(&.{ "looks.wrap", ".auto", ".balance", ".pretty" }, try labelsAt(a, sample ++ "looks = tokens {fit: .cover, wrap: .pretty}\nt = text {text-wrap-style: |}"));
+    try testing.expect(has(try labelsAt(a, sample ++ "looks = tokens {fit: .cover, wrap: .pretty}\nr = frame {image-fit: |}"), "looks.fit"));
     // A string property takes string tokens only, and there are none.
     try testing.expectEqual(0, (try labelsAt(a, sample ++ "t = text {contents: |}")).len);
 
@@ -2900,6 +2904,24 @@ test "names from imported files resolve: hovers, colors, definitions, completion
     try testing.expectEqualStrings("`Button` exports no component named `helper`", d[0].message);
     try testing.expectEqualStrings("No token group named `private`", d[1].message);
     try testing.expectEqualStrings("No component named `button`", d[2].message);
+
+    // A token through an import's alias names its group and token.
+    const aliased =
+        \\kannwas 2
+        \\import "tokens.kannwas" as T
+        \\a = frame {fill: T.colors.ink}
+        \\b = frame {fill: T.colors}
+        \\c = frame {fill: T.sizes.x}
+        \\d = frame {fill: T.colors.nope}
+    ;
+    w = .{ .read = w.read, .dir_uri = w.dir_uri };
+    const af: Features = .{ .an = try Analysis.initWith(a, aliased, &w), .uri = "file:///d/page.kw" };
+    const ad = try af.diagnostics(testing.allocator);
+    try testing.expectEqual(3, ad.len);
+    try testing.expectEqualStrings("Name a token after `T.colors`", ad[0].message);
+    try testing.expectEqualStrings("`T` exports no token group named `sizes`", ad[1].message);
+    try testing.expectEqualStrings("No token `nope` in `colors`", ad[2].message);
+    try expectHas("![#1F1B16]", (try af.hover(at.pos(aliased, "T.colors.ink") + 10)).?);
 
     // The mode's bare `ink` is colors.ink, so the tokens file is clean too.
     const lib_tokens = w.files.items[1];
