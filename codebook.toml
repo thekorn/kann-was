@@ -6,6 +6,7 @@ words = [
     "activedescendant",
     "apos",
     "artboard",
+    "astro",
     "atexit",
     "barcode",
     "bgra",
@@ -159,6 +160,7 @@ ignore_paths = [
     "tree-sitter-kannwas/src/**",
     "editors/zed/Cargo.lock",
     "video/package-lock.json",
+    "webpage/package-lock.json",
     # Third-party license text
     "src/testdata/fig/LICENSE",
     "examples/figma-sample.LICENSE",

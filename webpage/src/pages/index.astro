@@ -1,0 +1,258 @@
+---
+// The "Coming soon" landing page, drawn like the end card of the teaser film:
+// the speech-bubble mark, the kann-was wordmark and a black pill on golden
+// rays. The mark and wordmark come from the repository's assets/ folder.
+import "@fontsource-variable/gabarito/wght.css";
+import logoMark from "../../../assets/logo-mark.svg?raw";
+import wordmarkMono from "../../../assets/wordmark-mono.svg?raw";
+
+// Drop the XML title and fixed size so CSS sizes the art and the page labels it.
+const inline = (svg: string) =>
+  svg.replace(/<title>[^<]*<\/title>/, "").replace(/ width="\d+" height="\d+"/, "");
+
+// The end card's mark has a white bubble and a white pencil highlight.
+const mark = inline(logoMark).replaceAll("#FFC83D", "#FFFFFF");
+// Pure black outlines, and a light pencil tip so it reads as wood.
+const wordmark = inline(wordmarkMono)
+  .replaceAll("#111111", "#000000")
+  .replace('<path fill="#FFFFFF"', '<path fill="#FFE3A8"');
+
+// Fourteen light rays around the centre, as in the film.
+const rays = Array.from({ length: 14 }, (_, i) => {
+  const a = ((i * 360) / 14) * (Math.PI / 180);
+  const b = a + (Math.PI * 2) / 28;
+  const p = (t: number) => `${(Math.cos(t) * 100).toFixed(2)} ${(Math.sin(t) * 100).toFixed(2)}`;
+  return `M0 0L${p(a)}L${p(b)}Z`;
+}).join("");
+
+const favicon = `data:image/svg+xml,${encodeURIComponent(logoMark)}`;
+const word = "Coming soon";
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>kann-was · Coming soon</title>
+    <meta name="description" content="kann-was is coming soon." />
+    <meta name="theme-color" content="#FFC83D" />
+    <link rel="icon" type="image/svg+xml" href={favicon} />
+  </head>
+  <body>
+    <main>
+      <div class="rays" aria-hidden="true">
+        <svg viewBox="-100 -100 200 200"><path d={rays} fill="#FFD566" /></svg>
+      </div>
+      <h1>
+        <span class="mark" aria-hidden="true" set:html={mark} />
+        <span class="wordmark" role="img" aria-label="kann-was" set:html={wordmark} />
+      </h1>
+      <p class="soon" aria-label={word}>
+        {[...word].map((c, i) => <span aria-hidden="true" style={`--i:${i}`}>{c}</span>)}
+      </p>
+    </main>
+  </body>
+</html>
+
+<style is:global>
+  html,
+  body {
+    margin: 0;
+    height: 100%;
+    background: #ffc83d;
+    overflow: hidden;
+  }
+
+  body {
+    /* The width of the wordmark; everything else scales with it. */
+    --w: min(84vw, 86svh, 1180px);
+    --mark: calc(var(--w) * 0.4);
+    display: grid;
+    place-items: center;
+    min-height: 100svh;
+  }
+
+  /* The rays fan out from just under the bubble, between mark and wordmark. */
+  .rays {
+    position: absolute;
+    z-index: -1;
+    left: 50%;
+    top: calc(var(--mark) * 0.95);
+    width: 300vmax;
+    aspect-ratio: 1;
+    translate: -50% -50%;
+  }
+
+  .rays svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  main {
+    position: relative;
+    isolation: isolate;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: var(--w);
+  }
+
+  h1 {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    margin: 0;
+    width: 100%;
+  }
+
+  h1 svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    overflow: visible;
+  }
+
+  .mark {
+    width: var(--mark);
+  }
+
+  .wordmark {
+    width: 100%;
+    margin-top: calc(var(--w) * -0.02);
+  }
+
+  .soon {
+    margin: calc(var(--w) * 0.05) 0 0;
+    padding: 0.19em 0.47em 0.27em;
+    border-radius: 100vmax;
+    background: #000;
+    color: #ffc83d;
+    font: 900 calc(var(--w) * 0.124) / 1 "Gabarito Variable", sans-serif;
+    letter-spacing: -0.02em;
+    white-space: pre;
+    rotate: -3deg;
+  }
+
+  .soon span {
+    display: inline-block;
+  }
+
+  /* Phones and tall tablets have room for a bigger mark, as in the vertical film. */
+  @media (orientation: portrait) {
+    body {
+      --mark: calc(var(--w) * 0.62);
+    }
+  }
+
+  /* The film's entrance, played once: the rays open, the mark pops, the letters
+     rise and the pill slams in. Then the rays keep turning slowly and the
+     pill's letters hop now and then. */
+  @media (prefers-reduced-motion: no-preference) {
+    .rays {
+      animation:
+        rays-open 0.6s cubic-bezier(0.22, 1, 0.36, 1) both,
+        rays-turn 120s linear infinite;
+    }
+
+    .mark {
+      animation: pop 0.7s 0.2s cubic-bezier(0.34, 1.8, 0.64, 1) both;
+    }
+
+    .wordmark #wordmark > * {
+      transform-box: fill-box;
+      transform-origin: 50% 100%;
+      animation: rise 0.5s cubic-bezier(0.34, 1.9, 0.64, 1) both;
+    }
+
+    /* Its nine parts, eight letters and the pencil, rise left to right. */
+    .wordmark #wordmark > :nth-child(1) {
+      animation-delay: 0.75s;
+    }
+    .wordmark #wordmark > :nth-child(2) {
+      animation-delay: 0.80s;
+    }
+    .wordmark #wordmark > :nth-child(3) {
+      animation-delay: 0.85s;
+    }
+    .wordmark #wordmark > :nth-child(4) {
+      animation-delay: 0.90s;
+    }
+    .wordmark #wordmark > :nth-child(5) {
+      animation-delay: 0.95s;
+    }
+    .wordmark #wordmark > :nth-child(6) {
+      animation-delay: 1.00s;
+    }
+    .wordmark #wordmark > :nth-child(7) {
+      animation-delay: 1.05s;
+    }
+    .wordmark #wordmark > :nth-child(8) {
+      animation-delay: 1.10s;
+    }
+    .wordmark #wordmark > :nth-child(9) {
+      animation-delay: 1.15s;
+    }
+
+    .soon {
+      animation: slam 0.55s 1.15s cubic-bezier(0.34, 1.6, 0.64, 1) both;
+    }
+
+    .soon span {
+      animation: hop 4s calc(2.4s + var(--i) * 0.03s) ease-out infinite;
+    }
+
+    @keyframes rays-open {
+      from {
+        scale: 0;
+      }
+    }
+
+    @keyframes rays-turn {
+      to {
+        rotate: 360deg;
+      }
+    }
+
+    @keyframes pop {
+      from {
+        scale: 0;
+        rotate: -25deg;
+      }
+    }
+
+    @keyframes rise {
+      from {
+        translate: 0 60%;
+        scale: 1 0.2;
+        opacity: 0;
+      }
+      40% {
+        opacity: 1;
+      }
+    }
+
+    @keyframes slam {
+      from {
+        scale: 3.2;
+        rotate: 9deg;
+        opacity: 0;
+      }
+      30% {
+        opacity: 1;
+      }
+    }
+
+    @keyframes hop {
+      0%,
+      12% {
+        translate: 0 0;
+      }
+      4% {
+        translate: 0 -0.16em;
+      }
+    }
+  }
+</style>
+
