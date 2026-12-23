@@ -1738,6 +1738,46 @@ fn reopen(gpa: Allocator, opened: *storage.Opened) !storage.Opened {
     return storage.open(gpa, out.written(), null);
 }
 
+test "component property assignments set a part's text and visibility, and swaps are noted" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var report: Report = .{};
+    var m: Mapper = .{ .a = a, .file = undefined, .report = &report };
+    const obj = struct {
+        fn of(fields: []const fig.Field) Value {
+            return .{ .object = .{ .type_name = "", .fields = fields } };
+        }
+    }.of;
+    const node: fig.Node = .{ .guid = .{ .session_id = 1, .local_id = 2 }, .parent = null, .position = "", .type = "TEXT", .name = "Label", .visible = true, .opacity = 1, .size = null, .transform = null, .fields = .null };
+    const part: Part = .{ .ident = "label", .node = &node, .kind = .text, .props = .{}, .local = .{}, .w = 0, .h = 0, .children = &.{} };
+    var p: Props = .{};
+
+    // Text from the assignment's value, or from a variable's.
+    try m.assign(&p, part, obj(&.{.{ .name = "value", .value = obj(&.{.{ .name = "textValue", .value = obj(&.{.{ .name = "characters", .value = .{ .string = "Buy now" } }}) }}) }}), "TEXT_DATA", "Label");
+    try testing.expectEqualStrings("Buy now", p.contents.?);
+    const var_text = obj(&.{.{ .name = "value", .value = obj(&.{.{ .name = "textDataValue", .value = obj(&.{.{ .name = "characters", .value = .{ .string = "From a variable" } }}) }}) }});
+    try m.assign(&p, part, obj(&.{.{ .name = "varValue", .value = var_text }}), "TEXT_DATA", "Label");
+    try testing.expectEqualStrings("From a variable", p.contents.?);
+    // A text assignment to a part that isn't text changes nothing.
+    var frame = part;
+    frame.kind = .rect;
+    var q: Props = .{};
+    try m.assign(&q, frame, obj(&.{.{ .name = "value", .value = obj(&.{.{ .name = "textValue", .value = obj(&.{.{ .name = "characters", .value = .{ .string = "x" } }}) }}) }}), "TEXT_DATA", "Box");
+    try testing.expectEqual(@as(?[]const u8, null), q.contents);
+
+    try m.assign(&p, part, obj(&.{.{ .name = "value", .value = obj(&.{.{ .name = "boolValue", .value = .{ .bool = false } }}) }}), "VISIBLE", "Label");
+    try testing.expectEqual(@as(?bool, false), p.visible);
+    // Without a value, the field stays as it was.
+    try m.assign(&p, part, obj(&.{}), "VISIBLE", "Label");
+    try testing.expectEqual(@as(?bool, false), p.visible);
+
+    try testing.expectEqual(@as(usize, 0), report.lossCount());
+    try m.assign(&p, part, obj(&.{}), "OVERRIDDEN_SYMBOL_ID", "Icon slot");
+    try testing.expectEqual(@as(u32, 1), report.counts.get(.swaps));
+    try testing.expectEqualStrings("Icon slot", report.examples.get(.swaps).items[0]);
+}
+
 // structure.fig, from fig2sketch's tests (MIT): component "Component 1"
 // (a rectangle and the text "ABC") inside the frame "Symbols and images",
 // with the instances "Component 2", which overrides the text with "XYZ",
