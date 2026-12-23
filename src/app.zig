@@ -91,6 +91,8 @@ pub const App = struct {
     text_buf: ui.TextBuffer = .{},
 
     pending: ?Action = null,
+    /// The canvas leaves out comment markers (Shift+C).
+    markers_hidden: bool = false,
     /// The mode the user picked, which the next frame draws the design in
     /// before it shows anything (owned); "" for none.
     next_mode: ?[]u8 = null,
@@ -419,6 +421,12 @@ pub const App = struct {
             ui.text(c, count, .{ .size = 12, .color = theme.muted });
             ui.div(c).w(1).h(16).bg(theme.border).end();
             ui.textf(c, .{ .size = 12, .color = theme.muted }, "{d:.0} × {d:.0}", .{ s.doc.width, s.doc.height });
+            // Shows or hides the comment markers, while there are any.
+            if (openThreads(&s.doc) > 0) {
+                ui.div(c).w(1).h(16).bg(theme.border).end();
+                const tip = if (s.markers_hidden) "Show comment markers (Shift+C)" else "Hide comment markers (Shift+C)";
+                if (iconButton(c, if (s.markers_hidden) "comment-markers-off" else "comment-markers", if (s.markers_hidden) icons.comment_off else icons.comment, tip, if (s.markers_hidden) .normal else .active)) s.markers_hidden = !s.markers_hidden;
+            }
             info.end();
         }
 
@@ -527,7 +535,7 @@ pub const App = struct {
     /// the layer, or nothing for the artboard, and opens the inspector at
     /// its comments. Hidden while a gesture or text edit is under way.
     fn commentMarkers(s: *App, c: *ui.Context) void {
-        if (s.pressing or s.editing != null or s.doc.threads.count() == 0) return;
+        if (s.markers_hidden or s.pressing or s.editing != null or s.doc.threads.count() == 0) return;
         const shows = s.doc.shown(c.alloc()) catch return;
         var it = s.doc.threads.iterator();
         while (it.next()) |kv| {
@@ -722,6 +730,7 @@ pub const App = struct {
         if (plainKey(c, 's', true)) s.toggleLayers(c);
         if (plainKey(c, 'e', true)) s.toggleInspector(c);
         if (plainKey(c, 'g', true)) s.toggleChanges();
+        if (plainKey(c, 'c', true)) s.markers_hidden = !s.markers_hidden;
         if (plainKey(c, 'v', false)) s.chooseTool(.select);
         if (plainKey(c, 'r', false)) s.chooseTool(.rect);
         if (plainKey(c, 'o', false) or plainKey(c, 'e', false)) s.chooseTool(.ellipse);
@@ -1239,7 +1248,20 @@ fn cursorFor(k: canvas.Cursor) ?ui.Cursor {
 }
 
 /// Toolbar icons, 24-unit line icons drawn in the toolbar's color.
+/// How many comment threads in the design are open, on layers and the
+/// artboard.
+fn openThreads(doc: *const Document) usize {
+    var n: usize = 0;
+    var it = doc.threads.valueIterator();
+    while (it.next()) |list| for (list.*) |t| {
+        if (!t.resolved()) n += 1;
+    };
+    return n;
+}
+
 const icons = struct {
+    const comment = head ++ "<path d='M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-9l-5 4v-4H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z'/></svg>";
+    const comment_off = head ++ "<path d='M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-9l-5 4v-4H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z'/><path d='M3 3l18 18'/></svg>";
     const head = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>";
     const home = head ++ "<path d='M4 10L12 3l8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z'/></svg>";
     const folder = head ++ "<path d='M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z'/></svg>";

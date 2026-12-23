@@ -1738,6 +1738,17 @@ test "markers show open comment threads on the canvas and open them in the inspe
     try std.testing.expect(state.doc.primarySelected() == null);
     try std.testing.expect(t.hasText("Wider?"));
 
+    // Shift+C and the bottom bar's button hide and show them all.
+    t.typeText("C");
+    t.settle(0.2);
+    try std.testing.expect(state.markers_hidden);
+    try std.testing.expect(!t.hasText("2") and !t.hasText("1"));
+    const toggle = t.findText("800 × 600").?;
+    t.click(toggle.x + toggle.w + 30, toggle.y + toggle.h / 2);
+    t.settle(0.2);
+    try std.testing.expect(!state.markers_hidden);
+    try std.testing.expect(t.hasText("2"));
+
     // Resolving the last open thread on a layer takes its marker away.
     try state.doc.setThreads(document.Document.artboard, &.{});
     t.settle(0.2);
