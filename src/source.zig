@@ -3848,6 +3848,22 @@ test "each page draws its own canvas from shared tokens and saves back unchanged
     const bytes = try l.save();
     defer testing.allocator.free(bytes);
     try testing.expectEqualStrings(paged, bytes);
+
+    // A preview of an edit writes what saving will, every page included,
+    // and leaves the source as it was: previewing again writes the same.
+    try l.doc.moveBy(l.doc.shapes.items[0].id, 0, 7);
+    var first: Io.Writer.Allocating = .init(testing.allocator);
+    defer first.deinit();
+    try preview(l.src, &l.doc, &first.writer);
+    var again: Io.Writer.Allocating = .init(testing.allocator);
+    defer again.deinit();
+    try preview(l.src, &l.doc, &again.writer);
+    try testing.expectEqualStrings(first.written(), again.written());
+    const edited = try l.save();
+    defer testing.allocator.free(edited);
+    try testing.expectEqualStrings(edited, first.written());
+    try testing.expect(!std.mem.eql(u8, paged, edited));
+    try testing.expect(std.mem.find(u8, edited, "page \"Sign in\"") != null);
 }
 
 test "edits, undo and threads stay on their page through switching, saving and reopening" {
