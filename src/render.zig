@@ -63,7 +63,7 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     // then made once a step, not once a frame. Exact once it rests.
     var at = view.*;
     var by: f32 = 1;
-    var fallback: ?canvas.Canvas = null;
+    var fallback = false;
     if (cache.zooming(c, view.zoom)) {
         // The step painted last while it is near enough, so a step is
         // drawn afresh only every few frames: scaled up a little blurred,
@@ -87,10 +87,14 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
             const missing = cache.settling == 0 or c.text.images.skipped or cache.deferred;
             cache.deferred = false;
             cache.settling = if (moved and missing and cache.settling < max_settling) cache.settling + 1 else 0;
-            if (cache.settling == 0) cache.rested = view.*;
+            // Settled: every picture is made as at this view.
+            if (cache.settling == 0) {
+                cache.rested = view.*;
+                cache.pictures_made.clearRetainingCapacity();
+            }
         }
         if (cache.settling > 0) {
-            fallback = cache.rested;
+            fallback = true;
             c.frameIn(0);
         }
     }
@@ -148,6 +152,14 @@ const text_per_frame = 2000;
 /// rest anew: NanoUI decodes a picture whole, whatever size it is drawn
 /// at, in the frame that asks.
 const pictures_per_frame = 1 << 19;
+
+/// Pictures a moving zoom makes again at its step a frame, at most: a
+/// decoded one costs NanoUI a scaling of its pixels, a few ms if large.
+const sharpen_per_frame = 2;
+
+/// How much larger than made a moving zoom shows a picture before it makes
+/// it again: scaled down, or up a little, it stays sharp enough.
+const sharpen_above = 1.25;
 
 /// Pictures of more pixels than this are decoded on threads of their own,
 /// off the frame (`Cache.pixels`); smaller ones in it, as NanoUI does.
@@ -281,6 +293,9 @@ pub const Cache = struct {
     /// The zoom each picture was last asked for at its exact size, by
     /// its shape's id (`image`).
     picture_zooms: std.AutoHashMapUnmanaged(document.Id, f32) = .empty,
+    /// The zoom and box each picture a zoom made again at its step, by its
+    /// shape's id, until the canvas settles; the rest as at `rested`.
+    pictures_made: std.AutoHashMapUnmanaged(document.Id, Made) = .empty,
     /// A paint since `settling` was last decided left text or pictures
     /// for a later frame to draw at the zoom it rests at.
     deferred: bool = false,
@@ -295,21 +310,67 @@ pub const Cache = struct {
         done: std.atomic.Value(bool) = .init(false),
         /// Null when the bytes are no picture.
         result: ?ui.DecodedImage = null,
+        /// The picture halved again and again: NanoUI makes each size from
+        /// the smallest at least as large, not from every pixel decoded.
+        halves: [8]ui.ImageSource.Pixels = undefined,
+        halved: u8 = 0,
 
         fn run(d: *Decode) void {
             d.result = ui.decodeImage(decode_gpa, d.bytes, 4096) catch null;
             decode_gpa.free(d.bytes);
             d.bytes = &.{};
+            if (d.result) |r| d.halve(r.pixels());
             d.done.store(true, .release);
+        }
+
+        /// Averages each two by two pixels of `from` into one, down to a
+        /// longest side of 256.
+        fn halve(d: *Decode, from: ui.ImageSource.Pixels) void {
+            var src = from;
+            while (d.halved < d.halves.len and @max(src.width, src.height) >= 512) {
+                const w = @max(1, src.width / 2);
+                const h = @max(1, src.height / 2);
+                const out = decode_gpa.alloc(u8, @as(usize, w) * h * 4) catch return;
+                for (0..h) |y| for (0..w) |x| {
+                    const y1 = @min(2 * y + 1, src.height - 1);
+                    const x1 = @min(2 * x + 1, src.width - 1);
+                    for (0..4) |k| {
+                        var sum: u32 = 0;
+                        for ([2]usize{ 2 * y, y1 }) |sy| for ([2]usize{ 2 * x, x1 }) |sx| {
+                            sum += src.bgra[(sy * src.width + sx) * 4 + k];
+                        };
+                        out[(y * w + x) * 4 + k] = @intCast((sum + 2) / 4);
+                    }
+                };
+                src = .{ .bgra = out, .width = w, .height = h };
+                d.halves[d.halved] = src;
+                d.halved += 1;
+            }
+        }
+
+        /// The pixels to make the picture from at `side` pixels on its
+        /// longest side.
+        fn at(d: *const Decode, r: ui.DecodedImage, side: f32) ui.ImageSource.Pixels {
+            // NanoUI keeps large pictures at sides of whole 64 pixels.
+            const need = if (side > 512) std.mem.alignForward(u32, @intFromFloat(@ceil(side)), 64) else @as(u32, @intFromFloat(@ceil(side)));
+            var i = d.halved;
+            while (i > 0) : (i -= 1) {
+                const h = d.halves[i - 1];
+                if (@max(h.width, h.height) >= need) return h;
+            }
+            return r.pixels();
         }
 
         fn deinit(d: *Decode) void {
             if (d.thread) |t| t.join();
             decode_gpa.free(d.bytes);
             if (d.result) |r| r.deinit(decode_gpa);
+            for (d.halves[0..d.halved]) |h| decode_gpa.free(h.bgra);
             decode_gpa.destroy(d);
         }
     };
+
+    const Made = struct { zoom: f32, w: f32, h: f32 };
 
     const PictureSource = union(enum) { bytes, waiting, pixels: ui.ImageSource.Pixels };
 
@@ -378,15 +439,18 @@ pub const Cache = struct {
     /// Where the pixels of `pic`, `size` pixels large, come from: a large
     /// picture decoded off the frame, once, or `.waiting` until it is; a
     /// small one, or one past `decoded_budget`, from its bytes in the frame.
-    fn pixels(cache: *Cache, pic: Picture, size: ui.Size) PictureSource {
+    /// `side`: the longest side in pixels it is to be made at.
+    fn pixels(cache: *Cache, pic: Picture, size: ui.Size, side: f32) PictureSource {
         const own = @as(u64, @intFromFloat(size.w)) * @as(u64, @intFromFloat(size.h));
         if (own <= decode_apart) return .bytes;
         const k = std.hash.Wyhash.hash(0, pic.key);
         if (cache.decodes.get(k)) |d| {
             if (!d.done.load(.acquire)) return .waiting;
-            return if (d.result) |r| .{ .pixels = r.pixels() } else .bytes;
+            return if (d.result) |r| .{ .pixels = d.at(r, side) } else .bytes;
         }
-        if (cache.decoded_bytes + own * 4 > decoded_budget) return .bytes;
+        // With its halves, a third more.
+        const kept = own * 4 / 3 * 4;
+        if (cache.decoded_bytes + kept > decoded_budget) return .bytes;
         const d = decode_gpa.create(Decode) catch return .bytes;
         d.* = .{ .bytes = decode_gpa.dupe(u8, pic.bytes) catch {
             decode_gpa.destroy(d);
@@ -396,7 +460,7 @@ pub const Cache = struct {
             d.deinit();
             return .bytes;
         };
-        cache.decoded_bytes += own * 4;
+        cache.decoded_bytes += kept;
         return .waiting;
     }
 
@@ -424,6 +488,7 @@ pub const Cache = struct {
         cache.texts = .empty;
         cache.text_zooms = .empty;
         cache.picture_zooms = .empty;
+        cache.pictures_made = .empty;
         cache.vectors = .empty;
         cache.pictures = .empty;
     }
@@ -510,15 +575,17 @@ const Painter = struct {
     /// Painted for a moving zoom: text is placed by its widths at its own
     /// size, not measured again at this one.
     rough: bool = false,
-    /// The view the moving zoom sized pictures by, while they are being
-    /// made at their sizes at rest: drawn so under them meanwhile.
-    fallback: ?canvas.Canvas = null,
+    /// Pictures are being made at their sizes at rest: each is drawn as the
+    /// moving zoom made it under its new one meanwhile.
+    fallback: bool = false,
     /// The canvas's top left in the window, which transforms are about.
     window: ui.Point = .{},
     /// Characters of text this frame may still draw at a new zoom step.
     text_left: usize = text_per_frame,
     /// Pixels of pictures this frame may still decode at a new size.
     picture_left: f32 = pictures_per_frame,
+    /// Pictures this frame of a moving zoom may still make at its step.
+    sharpen_left: u8 = sharpen_per_frame,
 
     /// Puts the shapes that follow in a box cut to `clip`, or in none.
     fn clipTo(p: *Painter, clip: ?document.Document.Clip) void {
@@ -795,39 +862,62 @@ const Painter = struct {
             if (s.fades()) p.fadedFill(s, r, if (s.kind == .rect) radius else 0) else quad(p.layer(), r, fill, transparent, 0, radius);
         }
         if (s.gradient.len > 0) p.gradients(s, r);
-        if (p.rough) return p.picture(s, r, radius, pic, size, p.cache.rested);
-        if (p.fallback) |was| {
+        const made = p.madeAt(s);
+        if (p.rough) {
+            // Those it shows blurred, larger than made, a few a frame made
+            // again at the step's size, once decoded; the rest scaled from
+            // the size they were made at last.
+            const zoom = p.cache.zoom orelse p.view.zoom;
+            const stale = if (made) |m| zoom / m.zoom > sharpen_above else true;
+            if (!stale or p.sharpen_left == 0 or p.cache.pixels(pic, size, 0) == .waiting)
+                return p.picture(s, r, radius, pic, size, made);
+            p.sharpen_left -= 1;
+            p.keepMade(s, r);
+            return p.picture(s, r, radius, pic, size, null);
+        }
+        if (p.fallback) {
             // Made at its new size once its turn comes: until then only as
             // the moving zoom drew it.
             const z = p.view.zoom;
             if (p.cache.picture_zooms.get(s.id) != z) {
                 if (p.picture_left <= 0) {
                     p.cache.deferred = true;
-                    return p.picture(s, r, radius, pic, size, was);
+                    return p.picture(s, r, radius, pic, size, made);
                 }
                 p.picture_left -= size.w * size.h;
                 p.cache.picture_zooms.put(p.cache.arena.allocator(), s.id, z) catch {};
             }
-            _ = p.picture(s, r, radius, pic, size, was);
+            _ = p.picture(s, r, radius, pic, size, made);
         }
         return p.picture(s, r, radius, pic, size, null);
     }
 
+    /// The zoom and box picture `s` was made at last: as kept, else as at
+    /// the zoom the canvas last rested at; null before it has.
+    fn madeAt(p: *const Painter, s: *const document.Shape) ?Cache.Made {
+        if (p.cache.pictures_made.get(s.id)) |m| return m;
+        const rest = p.cache.rested orelse return null;
+        const was = p.snapRect(upright(rest.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h })));
+        return .{ .zoom = rest.zoom, .w = was.w, .h = was.h };
+    }
+
+    /// Keeps that picture `s` is made at this zoom, on its box `r`.
+    fn keepMade(p: *Painter, s: *const document.Shape, r: ui.Rect) void {
+        p.cache.pictures_made.put(p.cache.arena.allocator(), s.id, .{ .zoom = p.view.zoom, .w = r.w, .h = r.h }) catch {};
+    }
+
     /// The picture `pic` of `s` onto its box `r`, at its size there, or
-    /// sized as at the zoom of `rest_view` and scaled onto the box.
-    fn picture(p: *Painter, s: *const document.Shape, r: ui.Rect, radius: f32, pic: Cache.Picture, size: ui.Size, rest_view: ?canvas.Canvas) bool {
-        // NanoUI decodes a picture again for every size it is asked at, in
-        // the frame that asks, a large one in about as long as a frame has.
-        // So while the zoom moves, the picture is asked for at the size it
-        // was drawn at when the zoom last rested, scaled by `k` onto its
-        // box: softer for a while, then sharp again once the zoom rests.
+    /// at the size it was `made` at and scaled onto the box.
+    fn picture(p: *Painter, s: *const document.Shape, r: ui.Rect, radius: f32, pic: Cache.Picture, size: ui.Size, made: ?Cache.Made) bool {
+        // NanoUI makes a picture again for every size it is asked at, in
+        // the frame that asks: so most frames of a moving zoom ask for it
+        // at a size it already has, scaled by `k` onto its box.
         var b = r;
         var k: f32 = 1;
-        if (rest_view) |rest| {
-            const was = p.snapRect(upright(rest.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h })));
-            b.w = was.w;
-            b.h = was.h;
-            k = p.view.zoom / rest.zoom;
+        if (made) |m| {
+            b.w = m.w;
+            b.h = m.h;
+            k = p.view.zoom / m.zoom;
         }
         const ia = size.w / @max(size.h, 1);
         const ba = b.w / @max(b.h, 1e-3);
@@ -865,13 +955,15 @@ const Painter = struct {
             const ay = p.window.y + y;
             p.c.node(holder.index).style.transform = .{ .a = k, .d = k, .e = ax * (1 - k), .f = ay * (1 - k) };
         }
-        const source: ui.ImageSource = switch (p.cache.pixels(pic, size)) {
+        // The side NanoUI makes it at (`imageSide` there).
+        const side = @max(b.w / @max(part[2] - part[0], 0.01), b.h / @max(part[3] - part[1], 0.01)) * p.c.scale;
+        const source: ui.ImageSource = switch (p.cache.pixels(pic, size, side)) {
             .bytes => .{ .encoded = pic.bytes },
             .pixels => |px| .{ .pixels = px },
             // Not yet decoded: only its fill for now, and a zoom coming to
             // rest isn't done until it shows.
             .waiting => {
-                if (p.fallback != null) p.cache.deferred = true;
+                if (p.fallback) p.cache.deferred = true;
                 return true;
             },
         };
@@ -988,7 +1080,7 @@ const Painter = struct {
         const z = p.view.zoom;
         const was = p.cache.text_zooms.get(s.id) orelse if (p.cache.rested) |r| r.zoom else z;
         // While moving, and while a zoom comes to rest.
-        const new = (p.rough or p.fallback != null) and was != z;
+        const new = (p.rough or p.fallback) and was != z;
         // Only text in view waits for a later frame.
         if (new and p.text_left == 0) {
             if (p.textScaled(s, th, was)) p.cache.deferred = true;
@@ -1894,6 +1986,40 @@ test "a large picture is decoded off the frame, then drawn" {
     const shot = try t.render(gpa);
     defer shot.deinit(gpa);
     try testing.expect(near(pixel(shot, t.scale, 100, 100), 0x0000FF));
+}
+
+test "a moving zoom makes pictures again at its step, two a frame" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 400;
+    doc.height = 300;
+    const url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PQQkAAAgAsetfWiP4FgYrsGqeExAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA4LMf88OL0EKXAAAAAAElFTkSuQmCC";
+    for (0..5) |i| {
+        const x: f32 = @floatFromInt(20 + i * 60);
+        _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = x, .y = 20, .w = 40, .h = 40, .image = url });
+    }
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 400, .height = 300 });
+    defer t.deinit();
+    s.cam.zoom = 0.5;
+    t.settle(0.5);
+    t.advance(0.3);
+
+    // Shown larger than made: each frame of the zoom, two more at the step
+    // it is painted at; the others as they were made at rest.
+    for (0..4) |frame| {
+        s.cam.zoom = 0.7 + 0.01 * @as(f32, @floatFromInt(frame));
+        t.frame();
+        const step = s.cache.step.?;
+        var at_step: usize = 0;
+        var it = s.cache.pictures_made.valueIterator();
+        while (it.next()) |m| at_step += @intFromBool(m.zoom == step);
+        try testing.expectEqual(@min(5, 2 * (frame + 1)), at_step);
+    }
 }
 
 test "a moving zoom draws a picture in a frame that clips, scaled from another size onto exactly its box" {
