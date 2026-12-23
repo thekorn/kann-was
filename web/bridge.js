@@ -294,6 +294,24 @@ class Editor {
   removePage(index) { return this.#run('kw_remove_page', index) === 1; }
   movePage(from, to) { this.#run('kw_move_page', from, to); }
 
+  // ---- search --------------------------------------------------------------
+
+  /** The layers on every page whose name, or the component an instance
+   * places, holds `query` (ignoring case), best first: `{total, hits}`,
+   * at most `limit` hits. Each hit is `{page, id, kind, name, role,
+   * component, path, hidden, nth, of}`: `role` is 'component', 'instance',
+   * 'layer' or 'part' (copied into an instance), `component` what an
+   * instance places, `path` the layers it sits in joined by ' / ', and
+   * `nth` of `of` its place among hits alike in page, path and name (0 of 0
+   * for none). Reads only: no change is reported. */
+  search(query, limit = 200) {
+    const len = this.#check(this.#withBytes(query, (p, n) => this.#x.kw_search(p, n, limit)));
+    return JSON.parse(decoder.decode(this.#out(len)));
+  }
+  /** Pans so layer `id` (on the page in view) sits at (x, y), at the same
+   * zoom. */
+  centerOn(id, x, y) { this.#run('kw_center_on', id, x, y); }
+
   // ---- files ---------------------------------------------------------------
 
   /** An empty design. Call zoomToFit afterwards, as after load. */

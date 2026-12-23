@@ -181,8 +181,8 @@ function updateBars() {
   const bottom = $("#bottom");
   bottom.classList.toggle("narrow", right < 680);
   bottom.classList.toggle("tiny", right - 172 < 40);
-  $("#status").textContent = statusText || "Find a layer…";
-  $("#find").title = statusText;
+  $("#status").textContent = statusText || "Search all pages…";
+  $("#find").title = statusText || "Find a layer or component on any page";
   $("#find-hint").hidden = statusText !== "" || $("#find").clientWidth < 200;
 }
 
@@ -229,13 +229,6 @@ function toggleInspector() {
   schedule();
 }
 
-function findLayer() {
-  commitText();
-  statusText = "";
-  if (!layersOpen) toggleLayers();
-  searchEl.focus();
-  searchEl.select();
-}
 
 function zoomBy(factor) {
   unfit();
@@ -282,7 +275,7 @@ function wireBars() {
   arrangeRow($("#selection-arrange"));
   for (const b of document.querySelectorAll("[data-tool]")) b.addEventListener("click", () => chooseTool(b.dataset.tool));
   for (const b of document.querySelectorAll("[data-cmd]")) b.addEventListener("click", () => commands[b.dataset.cmd]());
-  $("#find").addEventListener("click", findLayer);
+  $("#find").addEventListener("click", openSearch);
   // Buttons never keep the keyboard, so shortcuts keep working after a click.
   for (const b of document.querySelectorAll("button")) b.addEventListener("mousedown", (e) => e.preventDefault());
 }
@@ -444,11 +437,11 @@ function wireKeys() {
   window.addEventListener("keydown", (e) => {
     const cmd = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
-    // ⌘K finds a layer and ⌘1 fits the artboard between the panels, from
-    // anywhere, as on the desktop.
+    // ⌘K searches every page and ⌘1 fits the artboard between the panels,
+    // from anywhere, as on the desktop.
     if (cmd && !e.shiftKey && !e.altKey && (key === "k" || key === "1")) {
       e.preventDefault();
-      if (key === "k") findLayer();
+      if (key === "k") openSearch();
       else refit();
       return;
     }
@@ -607,7 +600,7 @@ function listedLayers() {
 function updateLayers() {
   if (!layersOpen) return;
   const key = JSON.stringify([state.shapes.map((s) => [s.id, s.name, s.kind, s.visible, s.locked]), state.selection, searchEl.value]);
-  if (key === layersKey || renaming) return;
+  if (key === layersKey || renaming) return revealLayer();
   layersKey = key;
   $("#layer-count").textContent = String(state.shapes.length);
   layersEl.replaceChildren();
@@ -621,6 +614,15 @@ function updateLayers() {
   const listed = listedLayers();
   for (const i of listed) layersEl.append(layerRow(state.shapes[i], sel.has(state.shapes[i].id)));
   if (listed.length === 0) layersEl.append(el("li", "no-match", "No matching layers"));
+  revealLayer();
+}
+
+// Scrolls the row of the layer a search went to into view, once.
+let revealId = null;
+function revealLayer() {
+  if (revealId === null) return;
+  layersEl.querySelector(`li[data-id="${revealId}"]`)?.scrollIntoView({ block: "nearest" });
+  revealId = null;
 }
 
 function wireSearch() {
@@ -1123,6 +1125,156 @@ function alignRow() {
   return r;
 }
 
+// ---- global search (⌘K) ------------------------------------------------------
+// Layers and components on every page, found by the core (src/search.zig)
+// and listed as the desktop's src/search_palette.zig lists them. ↑ and ↓
+// move, Return or a click goes to the hit, Escape or a click outside
+// closes. Only going to a hit changes anything: the page, the selection and
+// the view.
+
+const paletteEl = $("#search-palette");
+const searchInput = $("#search-input");
+const searchResults = $("#search-results");
+let found = { total: 0, hits: [] };
+let activeHit = 0;
+// What had the keyboard before the search, to give it back on Escape.
+let searchReturn = null;
+
+function openSearch() {
+  commitText();
+  statusText = "";
+  schedule();
+  if (paletteEl.hidden) {
+    searchReturn = document.activeElement;
+    searchInput.value = "";
+    $("#search-backdrop").hidden = false;
+    paletteEl.hidden = false;
+    runSearch();
+  }
+  searchInput.focus();
+  searchInput.select();
+}
+
+function closeSearch(giveBack = true) {
+  if (paletteEl.hidden) return;
+  $("#search-backdrop").hidden = true;
+  paletteEl.hidden = true;
+  searchInput.value = "";
+  found = { total: 0, hits: [] };
+  searchResults.replaceChildren();
+  searchInput.setAttribute("aria-expanded", "false");
+  searchInput.removeAttribute("aria-activedescendant");
+  if (giveBack && searchReturn && searchReturn !== document.body && document.contains(searchReturn)) searchReturn.focus();
+  else searchInput.blur();
+  searchReturn = null;
+}
+
+function runSearch() {
+  const q = searchInput.value.trim();
+  found = q ? editor.search(q) : { total: 0, hits: [] };
+  const pages = editor.state().pages;
+  searchResults.replaceChildren(...found.hits.map((h, i) => hitRow(h, i, pages)));
+  searchInput.setAttribute("aria-expanded", String(found.hits.length > 0));
+  const note = $("#search-note");
+  if (!q) {
+    note.textContent = pages.length > 1
+      ? `Names of layers and components on all ${pages.length} pages. ↑ ↓ to move, Return to go there.`
+      : "Names of layers and components. ↑ ↓ to move, Return to go there.";
+  } else if (found.hits.length === 0) {
+    note.textContent = `No layer or component is called “${q}”.`;
+  } else if (found.total > found.hits.length) {
+    note.textContent = `The first ${found.hits.length} of ${found.total} matches. Type more to narrow them.`;
+  } else {
+    note.textContent = "";
+  }
+  setActiveHit(0);
+}
+
+// One hit: its name and what it is, its page on the right, and the layers
+// it sits in below.
+function hitRow(h, i, pages) {
+  const li = el("li");
+  li.id = `hit-${i}`;
+  li.setAttribute("role", "option");
+  li.classList.toggle("hidden-layer", h.hidden);
+  li.innerHTML = `<span class="kind">${kindIcons[h.kind] ?? kindIcons.rect}</span><span class="hit-lines"><span class="hit-top"><span class="hit-name"></span></span><span class="hit-path"></span></span>`;
+  li.querySelector(".hit-name").textContent = h.name;
+  const top = li.querySelector(".hit-top");
+  const badge = (text, accent) => top.append(el("span", accent ? "badge accent" : "badge", text));
+  if (h.of > 1) badge(`${h.nth} of ${h.of}`, false);
+  if (h.role === "component") badge("Component", true);
+  if (h.role === "instance") badge(`Instance of ${h.component}`, true);
+  if (h.hidden) badge("Hidden", false);
+  li.querySelector(".hit-path").textContent = h.path ? `in ${h.path}` : "Top level";
+  if (pages.length > 1) {
+    const page = el("span", `hit-page${h.page === editor.state().page ? " current" : ""}`, pages[h.page].name);
+    li.append(page);
+  }
+  // The field keeps the keyboard.
+  li.addEventListener("mousedown", (e) => e.preventDefault());
+  li.addEventListener("click", () => goToHit(found.hits[i]));
+  return li;
+}
+
+function setActiveHit(i) {
+  const rows = searchResults.children;
+  if (rows.length === 0) {
+    searchInput.removeAttribute("aria-activedescendant");
+    return;
+  }
+  activeHit = Math.min(Math.max(i, 0), rows.length - 1);
+  for (const [k, row] of [...rows].entries()) row.setAttribute("aria-selected", String(k === activeHit));
+  searchInput.setAttribute("aria-activedescendant", rows[activeHit].id);
+  rows[activeHit].scrollIntoView({ block: "nearest" });
+}
+
+// Shows the hit's page, selects the hit alone, reveals it in Layers and
+// centers it at the page's zoom, which fits the artboard on a page not
+// looked at yet. The design and its undo history stay as they were.
+function goToHit(hit) {
+  closeSearch(false);
+  commitText();
+  endSession();
+  if (hit.page !== state.page) {
+    const hadView = editor.showPage(hit.page);
+    if (!hadView) fitArtboard();
+  }
+  editor.select(hit.id, "replace");
+  searchEl.value = "";
+  layersKey = "";
+  if (!layersOpen) toggleLayers();
+  unfit();
+  const ws = workspace();
+  editor.centerOn(hit.id, ws.x + ws.w / 2, ws.h / 2);
+  revealId = hit.id;
+  schedule();
+}
+
+function wirePalette() {
+  searchInput.addEventListener("input", runSearch);
+  searchInput.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveHit(activeHit + (e.key === "ArrowDown" ? 1 : -1));
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const hit = found.hits[activeHit];
+      if (hit) goToHit(hit);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSearch();
+    } else if (e.key === "Tab") {
+      // The search is a dialog with one field: the keyboard stays in it.
+      e.preventDefault();
+    }
+  });
+  $("#search-backdrop").addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    closeSearch();
+  });
+}
+
 // ---- start -------------------------------------------------------------------
 
 async function start() {
@@ -1142,6 +1294,7 @@ async function start() {
   wireCanvas();
   wireKeys();
   wireSearch();
+  wirePalette();
   wirePages();
   wireTextEdit();
   editor.onChange(schedule);

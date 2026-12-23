@@ -3,6 +3,7 @@
 # Add project words with `codebook-lsp add <word>` or the editor's code action.
 
 words = [
+    "activedescendant",
     "apos",
     "artboard",
     "atexit",

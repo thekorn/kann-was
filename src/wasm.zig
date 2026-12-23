@@ -20,6 +20,7 @@ const document = @import("document.zig");
 const canvas = @import("canvas.zig");
 const storage = @import("storage.zig");
 const svg = @import("svg.zig");
+const layer_search = @import("search.zig");
 
 const Allocator = std.mem.Allocator;
 const Document = document.Document;
@@ -143,6 +144,24 @@ pub const Editor = struct {
     /// The whole artboard in view, never past 100% (⌘1).
     pub fn zoomToFit(e: *Editor, size: Vec2) void {
         e.cv.fitArtboard(&e.doc, size);
+    }
+
+    /// Pans so layer `id` sits at `at`, at the same zoom, as a search hit
+    /// does. The design doesn't change.
+    pub fn centerOn(e: *Editor, id: Id, at: Vec2) Document.Error!void {
+        const s = e.doc.find(id) orelse return error.UnknownShape;
+        e.cv.pan = at.sub((Vec2{ .x = s.x + s.w / 2, .y = s.y + s.h / 2 }).scale(e.cv.zoom));
+    }
+
+    /// The best `limit` layers on every page whose name, or the component an
+    /// instance places, holds `query`, as JSON `{total, hits}` with
+    /// search.zig's fields. Changes nothing.
+    pub fn search(e: *Editor, query: []const u8, limit: usize, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var arena: std.heap.ArenaAllocator = .init(e.gpa);
+        defer arena.deinit();
+        const r = layer_search.find(arena.allocator(), &e.doc, e.source, query, limit) catch return error.WriteFailed;
+        var j: std.json.Stringify = .{ .writer = w };
+        try j.write(.{ .total = r.total, .hits = r.hits });
     }
 
     // ---- text in place -------------------------------------------------------
@@ -901,6 +920,15 @@ const wasm = struct {
     pub fn showPage(i: u32) callconv(.c) i32 {
         return viewed(editor.showPage(i));
     }
+    /// Reads only, so it leaves the revision alone.
+    pub fn search(ptr: [*]const u8, len: usize, limit: u32) callconv(.c) i32 {
+        clearOut();
+        editor.search(bytes(ptr, len), limit, &out.writer) catch return fail("Out of memory");
+        return @intCast(out.written().len);
+    }
+    pub fn centerOn(id: u32, x: f32, y: f32) callconv(.c) i32 {
+        return status(editor.centerOn(id, .{ .x = x, .y = y }));
+    }
     pub fn addPage() callconv(.c) i32 {
         return status(editor.addPage());
     }
@@ -1108,6 +1136,45 @@ test "a version 2 design reopens with its references and saves them back" {
     try testing.expect(std.mem.startsWith(u8, saved.written(), "kannwas 2\n"));
     try e.load(saved.written(), "new.kw", &msg.writer);
     try testing.expectEqual(1, e.doc.shapes.items.len);
+}
+
+test "a search lists layers of every page as JSON, and going to one changes only the view" {
+    var e = try testEditor();
+    defer e.deinit();
+    const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, "examples/pages.kw", testing.allocator, .unlimited);
+    defer testing.allocator.free(text);
+    var message: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer message.deinit();
+    try e.load(text, "pages.kw", &message.writer);
+    const revision = e.doc.revision;
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try e.search("button", 2, &out.writer);
+    const Found = struct { total: usize, hits: []const struct { page: usize, id: Id, name: []const u8, role: []const u8, component: []const u8, path: []const u8, nth: u32, of: u32 } };
+    const parsed = try std.json.parseFromSlice(Found, testing.allocator, out.written(), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    // The component, then the instances placing it, two of three shown.
+    try testing.expectEqual(3, parsed.value.total);
+    try testing.expectEqual(2, parsed.value.hits.len);
+    try testing.expectEqualStrings("component", parsed.value.hits[0].role);
+    try testing.expectEqual(2, parsed.value.hits[0].page);
+    const submit = parsed.value.hits[1];
+    try testing.expectEqualStrings("instance", submit.role);
+    try testing.expectEqualStrings("button", submit.component);
+    try testing.expectEqual(0, submit.page);
+
+    // Going there: the page, the layer alone, and the view centered on it.
+    _ = try e.showPage(2);
+    _ = try e.showPage(submit.page);
+    try e.select(submit.id, .replace);
+    e.cv.zoom = 0.5;
+    try e.centerOn(submit.id, .{ .x = 400, .y = 300 });
+    const s = e.doc.find(submit.id).?;
+    try testing.expectEqual(Vec2{ .x = 400, .y = 300 }, e.cv.toScreen(.{ .x = s.x + s.w / 2, .y = s.y + s.h / 2 }));
+    try testing.expectEqual(revision, e.doc.revision);
+    try testing.expect(!e.doc.canUndo());
+    try testing.expectError(error.UnknownShape, e.centerOn(9999, .{ .x = 0, .y = 0 }));
 }
 
 test "each page keeps its layers, view and undo history, and every page reopens" {
