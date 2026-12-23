@@ -38,6 +38,10 @@ run-web port="8000":
     zig build web
     python3 tools/serve-web.py {{ port }} zig-out/web
 
+# Build the website in webpage/ and deploy it to www.kann-was.design on Cloudflare; needs CLOUDFLARE_API_TOKEN with Workers Scripts edit permission
+deploy-webpage:
+    cd webpage && npm ci && npm run build && npx wrangler deploy
+
 # Build the Zed extension and stage it for "zed: install dev extension", by default in zig-out/zed-kannwas
 zed-extension dir="":
     zig build

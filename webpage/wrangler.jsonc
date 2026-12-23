@@ -1,0 +1,19 @@
+// `just deploy-webpage` builds the site and uploads dist/ to this Cloudflare
+// Worker, which only serves the static files. A redirect rule in the
+// kann-was.design zone sends the bare domain to www.
+{
+  "name": "kann-was-website",
+  "account_id": "e51a52022ceb2c932a3393880f0352eb",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
+  "routes": [
+    { "pattern": "www.kann-was.design", "custom_domain": true },
+    { "pattern": "kann-was.design", "custom_domain": true }
+  ],
+  "workers_dev": false,
+  "preview_urls": false
+}
