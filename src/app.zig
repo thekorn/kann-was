@@ -17,6 +17,7 @@ const git = @import("git.zig");
 const changes_mod = @import("changes.zig");
 const chat_mod = @import("chat.zig");
 const devtools_mod = @import("devtools.zig");
+const search_palette = @import("search_palette.zig");
 const log = @import("log.zig").Scoped(.app);
 
 const Document = document.Document;
@@ -51,6 +52,11 @@ pub const App = struct {
     /// The saved design's changes since its last git commit.
     changes: changes_mod.Changes = .{},
     changes_open: bool = false,
+    /// The global search (⌘K), over every page.
+    search: search_palette.Palette = .{},
+    /// The layer the search went to: the next frame, laid out with Layers
+    /// open, centers it. 0 for none.
+    centering: Id = 0,
     /// The AI chat, which turns what the user writes into edits.
     chat: chat_mod.Chat = .{},
     /// The frame rate overlay, with KANN_WAS_DEVTOOLS=1; null otherwise.
@@ -119,6 +125,7 @@ pub const App = struct {
         s.text_buf.deinit();
         s.changes.deinit(s.gpa);
         s.chat.deinit(s.gpa);
+        s.search.deinit();
         s.render_cache.deinit();
         if (s.path) |p| s.gpa.free(p);
         if (s.import_name) |n| s.gpa.free(n);
@@ -219,6 +226,10 @@ pub const App = struct {
         const right = c.size.w - theme.inspector_width * slide;
         const left = if (s.layers_open) theme.layers_width + theme.margin else 0;
         s.workspace = .{ .x = left, .w = right - left, .h = c.size.h };
+        if (s.centering != 0) {
+            s.centerOn(s.centering);
+            s.centering = 0;
+        }
         s.updateTitle();
         s.canvasRegion(c);
         s.toolbar(c);
@@ -277,6 +288,7 @@ pub const App = struct {
             });
         }
         s.chat.panel(s, c, s.workspace);
+        if (s.search.view(c, s.gpa, &s.doc, s.source, .{ s.design, s.doc.revision })) |hit| s.jumpTo(c, hit.page, hit.id);
         // Above the bottom bar, at the canvas's left edge, until dragged.
         if (s.devtools) |*d| d.view(c, .{ .x = s.workspace.x + theme.margin, .y = c.size.h - theme.toolbar_height - 2 * theme.margin - devtools_mod.height });
     }
@@ -405,10 +417,29 @@ pub const App = struct {
         s.chat.toggle();
     }
 
-    fn findLayer(s: *App, c: *ui.Context) void {
+    /// Opens the global search, which finds layers on every page.
+    fn findAnywhere(s: *App) void {
         s.commitEdit();
+        s.status_len = 0;
+        s.search.show();
+    }
+
+    /// Goes to layer `id` on page `page`, as a search hit does: shows the
+    /// page, selects the layer alone, reveals it in Layers and, at the next
+    /// frame, centers it on the canvas at the page's zoom, which fits the
+    /// artboard on a page not looked at yet. Only the view and selection
+    /// change; nothing is added to undo.
+    pub fn jumpTo(s: *App, c: *ui.Context, page: usize, id: Id) void {
+        s.showPage(page);
+        s.commitEdit();
+        s.doc.select(id) catch return;
+        // The zoom it shows at, before Layers takes room.
+        if (s.fitted) s.fit();
         if (!s.layers_open) s.toggleLayers(c);
-        s.panels.search.focus();
+        s.panels.search.clear();
+        s.panels.reveal = id;
+        s.centering = id;
+        c.animationFrame();
     }
 
     fn bottomBar(s: *App, c: *ui.Context, right: f32) void {
@@ -436,9 +467,9 @@ pub const App = struct {
             const x = if (right >= 680) (right - width - ai_button_width - 8) / 2 else theme.margin;
             const msg = s.status_buf[0..s.status_len];
             const pill = bar(c, "find", x, y).w(width).roundedFull().pl(16).pr(9).gap(8).hover(theme.input_bg);
-            if (msg.len > 0) _ = pill.tooltip(msg, .{});
+            _ = pill.tooltip(if (msg.len > 0) msg else "Find a layer or component on any page", .{});
             const label = ui.div(c).grow().clip();
-            ui.text(c, if (msg.len > 0) msg else "Find a layer…", .{ .size = 13, .color = theme.muted, .truncate = .ellipsis });
+            ui.text(c, if (msg.len > 0) msg else "Search all pages…", .{ .size = 13, .color = theme.muted, .truncate = .ellipsis });
             label.end();
             if (msg.len == 0 and width >= 200) {
                 const hint = ui.div(c).h(22).px(6).center().rounded(6).bg(theme.input_bg);
@@ -446,10 +477,7 @@ pub const App = struct {
                 hint.end();
             }
             icon(c, "search", icons.search, theme.muted);
-            if (pill.clicked()) {
-                s.status_len = 0;
-                s.findLayer(c);
-            }
+            if (pill.clicked()) s.findAnywhere();
             pill.end();
             s.aiButton(c, x + width + 8, y, right - theme.margin - 148);
         }
@@ -484,12 +512,7 @@ pub const App = struct {
     fn canvasRegion(s: *App, c: *ui.Context) void {
         const box = ui.div(c).sizeFull().clip();
         const it = box.interaction();
-        if (s.fitted) {
-            // Extra clearance for the tool strip, artboard label and bottom bar.
-            const area = s.workspace.inset(.xy(20, 40));
-            s.cv.fitArtboard(&s.doc, .{ .x = area.w, .y = area.h });
-            s.cv.pan = s.cv.pan.add(.{ .x = area.x, .y = area.y });
-        }
+        if (s.fitted) s.fit();
         // Every pass asks again: a rebuild pass starts without these.
         if (it.hovered or s.pressing) c.wants_moves = true;
         if (it.hovered) c.wants_wheel = true;
@@ -707,7 +730,7 @@ pub const App = struct {
         if (c.shortcut(.{ .key = 'o', .cmd = true })) s.request(.open);
         if (c.shortcut(.{ .key = 'n', .cmd = true })) s.request(.new);
         if (c.shortcut(.{ .key = 'e', .cmd = true })) s.request(.export_svg);
-        if (c.shortcut(.{ .key = 'k', .cmd = true })) s.findLayer(c);
+        if (c.shortcut(.{ .key = 'k', .cmd = true })) s.findAnywhere();
         if (c.shortcut(.{ .key = 'j', .cmd = true })) s.toggleChat();
         if (c.shortcut(.{ .key = '0', .cmd = true })) s.zoomBy(1 / s.cv.zoom);
         if (c.shortcut(.{ .key = '1', .cmd = true })) s.fitted = true;
@@ -717,6 +740,11 @@ pub const App = struct {
         if (c.shortcut(.{ .key = Key.page_down, .cmd = true }) and s.doc.page + 1 < s.doc.pageCount()) s.showPage(s.doc.page + 1);
         if (c.shortcut(.{ .key = Key.page_up, .cmd = true }) and s.doc.page > 0) s.showPage(s.doc.page - 1);
 
+        // Plain keys don't reach the design behind the search.
+        if (s.search.open) {
+            if (plainKey(c, Key.escape, false)) s.search.close(c);
+            return;
+        }
         if (s.editing != null) {
             if (plainKey(c, Key.escape, false)) s.commitEdit();
             return;
@@ -781,6 +809,14 @@ pub const App = struct {
         const middle: Vec2 = .{ .x = s.workspace.x + s.workspace.w / 2, .y = s.workspace.h / 2 };
         const at: Vec2 = .{ .x = shape.x + shape.w / 2, .y = shape.y + shape.h / 2 };
         s.cv.pan = middle.sub(at.scale(s.cv.zoom));
+    }
+
+    /// Fits the artboard in the workspace, with extra clearance for the
+    /// tool strip, artboard label and bottom bar.
+    fn fit(s: *App) void {
+        const area = s.workspace.inset(.xy(20, 40));
+        s.cv.fitArtboard(&s.doc, .{ .x = area.w, .y = area.h });
+        s.cv.pan = s.cv.pan.add(.{ .x = area.x, .y = area.y });
     }
 
     fn zoomBy(s: *App, factor: f32) void {
