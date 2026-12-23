@@ -1241,6 +1241,30 @@ test "Changes says why a design can't be committed and offers to track a folder 
     try std.testing.expect(t.hasText("Couldn't commit: .gitignore excludes this design"));
 }
 
+test "auto layout in the editor lays text out in its fonts and grows its frame" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    state.perform(.new);
+    const d = &state.doc;
+    _ = try d.insert(.{ .id = 1, .kind = .rect, .name = "Card", .x = 0, .y = 0, .w = 120, .h = 60, .reflow = true });
+    // One line in its box as written, many in its fonts at this width.
+    _ = try d.insert(.{ .id = 2, .kind = .text, .name = "Body", .x = 10, .y = 10, .w = 100, .h = 20, .font_size = 16, .wrap = true, .parent = 1, .text = "A sentence long enough to need several lines {{dot}} in a box this narrow" });
+    _ = try d.insert(.{ .id = 3, .kind = .ellipse, .name = "dot", .x = 0, .y = 0, .w = 8, .h = 8, .parent = 1, .@"inline" = true });
+    _ = try d.insert(.{ .id = 4, .kind = .rect, .name = "Rule", .x = 10, .y = 40, .w = 100, .h = 1, .parent = 1 });
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    t.settle(0.3);
+    const body = d.find(2).?;
+    try std.testing.expect(body.h > 40);
+    // What's below the text moves down by as much, and the frame grows.
+    try std.testing.expectApproxEqAbs(@as(f32, 40) + body.h - 20, d.find(4).?.y, 0.01);
+    try std.testing.expect(d.find(1).?.h > 60);
+    // The mark sits inside the text's box.
+    const dot = d.find(3).?;
+    try std.testing.expect(dot.y >= body.y and dot.y + dot.h <= body.y + body.h + 0.01);
+}
+
 // ---- file actions -------------------------------------------------------------
 
 const nanoui = @import("nanoui");
