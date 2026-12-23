@@ -105,6 +105,8 @@ pub fn build(b: *std.Build) void {
     const web = b.step("web", "Build the web editor into zig-out/web/");
     web.dependOn(&b.addInstallArtifact(wasm, .{ .dest_dir = .{ .override = web_dir } }).step);
     web.dependOn(&b.addInstallDirectory(.{ .source_dir = b.path("web"), .install_dir = web_dir, .install_subdir = "" }).step);
+    // The app icon as the page's favicon, which index.html links.
+    web.dependOn(&b.addInstallFileWithDir(b.path("assets/app-icon.svg"), web_dir, "favicon.svg").step);
     b.getInstallStep().dependOn(web);
 
     // Tests render views offscreen with ui.Tester: no window opens.
