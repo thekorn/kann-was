@@ -27,3 +27,5 @@ editors/zed/grammars/
 
 .DS_Store
 .env
+
+coverage.html
