@@ -30,6 +30,8 @@ stdenv.mkDerivation (finalAttrs: {
     fileset = lib.fileset.unions [
       ../build.zig
       ../build.zig.zon
+      # The web editor's favicon.
+      ../assets/app-icon.svg
       ../src
       ../web
     ];
