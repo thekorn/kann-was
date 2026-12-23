@@ -1590,6 +1590,59 @@ test "a gradient runs smoothly over its fill, as CSS draws it" {
     try testing.expect(near(pixel(shot, sc, 160, 119), 0x0000FF));
 }
 
+test "an ellipse keeps its outline under a gradient, a fade and its stroke, and a picture fits a tall box" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 400;
+    doc.height = 260;
+    doc.background = .hex(0xFFFFFF);
+    // Red under a gradient clear at its top and blue at its bottom, in black.
+    _ = try doc.insert(.{ .id = 0, .kind = .ellipse, .name = "", .x = 10, .y = 10, .w = 100, .h = 100, .fill = .hex(0xFF0000), .gradient = "linear-gradient(transparent, #0000FF)", .stroke = .hex(0x000000), .stroke_width = 4 });
+    // A gradient alone, black to white across.
+    _ = try doc.insert(.{ .id = 0, .kind = .ellipse, .name = "", .x = 130, .y = 10, .w = 100, .h = 100, .gradient = "linear-gradient(90deg, #000000, #FFFFFF)" });
+    // Black, clear at its top and solid from half way down, in red.
+    _ = try doc.insert(.{ .id = 0, .kind = .ellipse, .name = "", .x = 10, .y = 130, .w = 100, .h = 100, .fill = .hex(0x000000), .fade_top = 0.5, .stroke = .hex(0xFF0000), .stroke_width = 2 });
+    // A blue square picture fit into a box twice as tall as wide.
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 250, .y = 10, .w = 40, .h = 80, .image_fit = .contain, .image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PQQkAAAgAsetfWiP4FgYrsGqeExAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA4LMf88OL0EKXAAAAAAElFTkSuQmCC" });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 400, .height = 260 });
+    defer t.deinit();
+    // Pictures decode off the frame.
+    for (0..200) |_| {
+        t.settle(0.05);
+        const shot = try t.render(gpa);
+        defer shot.deinit(gpa);
+        if (near(pixel(shot, t.scale, 270, 50), 0x0000FF)) break;
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    const shot = try t.render(gpa);
+    defer shot.deinit(gpa);
+    const sc = t.scale;
+
+    // Red fading to blue, not through black, inside a black outline.
+    try testing.expect(near(pixel(shot, sc, 60, 60), 0x800080));
+    try testing.expect(near(pixel(shot, sc, 60, 12), 0x000000));
+    try testing.expect(near(pixel(shot, sc, 60, 107), 0x000000));
+    try testing.expect(near(pixel(shot, sc, 180, 60), 0x808080));
+    try testing.expect(near(pixel(shot, sc, 155, 60), 0x404040));
+    // Half way down the fade is half black; past it, solid.
+    try testing.expect(near(pixel(shot, sc, 60, 155), 0x808080));
+    try testing.expect(near(pixel(shot, sc, 60, 200), 0x000000));
+    try testing.expect(near(pixel(shot, sc, 60, 131), 0xFF0000));
+    // Round: each box's corners stay white.
+    for ([_][2]f32{ .{ 14, 14 }, .{ 106, 106 }, .{ 134, 14 }, .{ 226, 106 }, .{ 14, 134 }, .{ 106, 226 } }) |corner|
+        try testing.expect(near(pixel(shot, sc, corner[0], corner[1]), 0xFFFFFF));
+    // The picture is as wide as its box and centered down it.
+    try testing.expect(near(pixel(shot, sc, 270, 50), 0x0000FF));
+    try testing.expect(near(pixel(shot, sc, 252, 32), 0x0000FF));
+    try testing.expect(near(pixel(shot, sc, 270, 25), 0xFFFFFF));
+    try testing.expect(near(pixel(shot, sc, 270, 75), 0xFFFFFF));
+}
+
 test "a frame's backdrop blur blurs what lies under it, and only there, fading as its fill does" {
     const gpa = testing.allocator;
     var doc = document.Document.init(gpa);
