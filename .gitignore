@@ -29,3 +29,7 @@ editors/zed/grammars/
 .env
 
 coverage.html
+
+# Teaser video: dependencies and rendered frames
+video/node_modules/
+video/out/
