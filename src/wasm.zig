@@ -1181,6 +1181,15 @@ test "each page keeps its layers, view and undo history, and every page reopens"
     try testing.expectEqual(.rect, e.doc.shapes.items[0].kind);
     try testing.expect(e.dirty());
     try testing.expectError(error.LastPage, e.removePage(0));
+
+    // Removing another page keeps the one in view as it is.
+    try e.load(out.written(), "pages.kw", &msg.writer);
+    e.cv.zoom = 3;
+    try testing.expect(try e.removePage(1));
+    try testing.expectEqual(1, e.doc.pageCount());
+    try testing.expectEqual(3, e.cv.zoom);
+    try testing.expectEqual(10, e.doc.shapes.items[0].x);
+    try testing.expectError(error.UnknownPage, e.removePage(4));
 }
 
 test "a design without pages saves back without them" {
