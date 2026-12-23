@@ -5,7 +5,8 @@
 //! file opens, so an import gets nesting and components like any design and
 //! saves the same way. The `.fig` itself is only read.
 //!
-//! - Pages sit left to right on one artboard, in the order Figma lists them.
+//! - Each Figma page becomes a page of the design, in the order Figma lists
+//!   them, with an artboard around its layers in the page's background.
 //! - Frames, groups, sections and rectangles become frames, ellipses
 //!   ellipses and text text, nested as in Figma, with each layer's bounding
 //!   box as its geometry. Frames clip their content as in Figma.
@@ -22,8 +23,8 @@
 //! - Components become top-level layers and instances refer to them, with
 //!   overrides, component properties and resized parts as override blocks.
 //!   Components that instances use but that sit inside a frame, or come
-//!   from a library, are drawn in a components area right of the pages;
-//!   a nested one's place shows an instance of it.
+//!   from a library, are drawn on a page of their own, Components; a
+//!   nested one's place shows an instance of it.
 //! - Solid color styles become `colors` tokens.
 //! - What the editor can't keep is counted in a `Report`, which the import
 //!   also writes as comments at the top of the design.
@@ -127,15 +128,10 @@ pub const Report = struct {
     /// One line per note, each without a line break, for a dialog and for
     /// the comments at the top of the design.
     pub fn writeNotes(r: *const Report, w: *Io.Writer) Io.Writer.Error!void {
-        if (r.pages.items.len > 1) {
-            try w.writeAll("Pages sit left to right: ");
-            for (r.pages.items, 0..) |p, i| try w.print("{s}{s}", .{ if (i == 0) "" else ", ", p });
-            try w.writeAll(".\n");
-        }
         if (r.empty_pages > 0) try w.print("{d} empty {s} left out.\n", .{ r.empty_pages, plural(r.empty_pages, "page was", "pages were") });
         if (r.tokens > 0) try w.print("{d} color {s} became colors tokens.\n", .{ r.tokens, plural(r.tokens, "style", "styles") });
-        if (r.hoisted > 0) try w.print("{d} {s} right of the pages, where editing {s} changes every instance; {s} original {s} instances.\n", .{ r.hoisted, plural(r.hoisted, "component inside a frame sits", "components inside frames sit"), plural(r.hoisted, "it", "them"), plural(r.hoisted, "its", "their"), plural(r.hoisted, "place shows", "places show") });
-        if (r.library > 0) try w.print("{d} library {s} right of the pages.\n", .{ r.library, plural(r.library, "component sits", "components sit") });
+        if (r.hoisted > 0) try w.print("{d} {s} on the Components page, where editing {s} changes every instance; {s} original {s} instances.\n", .{ r.hoisted, plural(r.hoisted, "component inside a frame sits", "components inside frames sit"), plural(r.hoisted, "it", "them"), plural(r.hoisted, "its", "their"), plural(r.hoisted, "place shows", "places show") });
+        if (r.library > 0) try w.print("{d} library {s} on the Components page.\n", .{ r.library, plural(r.library, "component sits", "components sit") });
         for (std.enums.values(Loss)) |loss| {
             const n = r.counts.get(loss);
             if (n == 0) continue;
@@ -527,7 +523,7 @@ const Layer = struct {
     overrides: Override = .{ .ident = "" },
     /// The page this layer came from, or null for a library component.
     page: ?usize,
-    /// A component written in the components area, right of the pages: a
+    /// A component written in the components area, on the Components page: a
     /// library component, or one nested in a frame, whose place then
     /// shows an instance of it (`slot`).
     area: bool = false,
@@ -644,7 +640,6 @@ fn weightOfStyle(style: []const u8) f32 {
 
 /// Deeper layers are left out: `source.zig` refuses nesting past 64.
 const max_depth = 60;
-const page_gap = 400;
 const margin = 80;
 const default_background = Color.hex(0xF5F5F5);
 
@@ -685,7 +680,7 @@ const Mapper = struct {
     tops: std.ArrayList(*Layer) = .empty,
     top_names: std.StringHashMapUnmanaged(void) = .empty,
     instances: std.ArrayList(*Layer) = .empty,
-    /// Components drawn right of the pages, in the order they were found.
+    /// Components drawn on the Components page, in the order they were found.
     area: std.ArrayList(*Layer) = .empty,
     tokens: std.ArrayList(Token) = .empty,
     token_names: std.StringHashMapUnmanaged(void) = .empty,
@@ -1437,10 +1432,8 @@ fn convert(a: Allocator, file: *const fig.File, report: *Report, w: *Io.Writer) 
     try m.index();
     const root = file.root() orelse return error.NothingToImport;
 
-    // Pages left to right, each moved so its layers start at the margin.
-    var x: f32 = margin;
-    var bottom: f32 = margin;
-    var background: ?Color = null;
+    // Each page moved so its layers start at the margin of its artboard.
+    var pages: std.ArrayList(PageOut) = .empty;
     for (file.children(root)) |page| {
         if (!std.mem.eql(u8, page.type, "CANVAS")) continue;
         // Library components live on internal pages; `component` maps
@@ -1454,20 +1447,21 @@ fn convert(a: Allocator, file: *const fig.File, report: *Report, w: *Io.Writer) 
             const b = Affine.of(get(k.fields, "transform")).box(w_, h_);
             bounds = if (bounds) |u| boxUnion(u, b) else b;
         }
-        const name = try clean(a, str(get(page.fields, "name")) orelse "Page", 40);
         const bb = bounds orelse {
             report.empty_pages += 1;
             continue;
         };
-        if (background == null) {
-            if (get(page.fields, "backgroundColor")) |c| background = colorOf(c, 1);
-        }
+        const name = try pageTitle(a, str(get(page.fields, "name")) orelse "", pages.items);
         const index = report.pages.items.len;
         try report.pages.append(a, name);
-        const shift: Affine = .{ .tx = x - bb.x, .ty = margin - bb.y };
+        try pages.append(a, .{
+            .title = name,
+            .w = bb.w + 2 * margin,
+            .h = bb.h + 2 * margin,
+            .background = if (get(page.fields, "backgroundColor")) |c| colorOf(c, 1) else null,
+        });
+        const shift: Affine = .{ .tx = margin - bb.x, .ty = margin - bb.y };
         for (kids) |k| if (try m.layer(k, null, shift, 0, index)) |l| try m.tops.append(a, l);
-        x += bb.w + page_gap;
-        bottom = @max(bottom, margin + bb.h);
     }
 
     var i: usize = 0;
@@ -1481,18 +1475,12 @@ fn convert(a: Allocator, file: *const fig.File, report: *Report, w: *Io.Writer) 
     };
     if (m.tops.items.len == 0 and m.area.items.len == 0) return error.NothingToImport;
 
-    // The components area: one column right of the pages.
-    var area_x: f32 = x;
-    var area_y: f32 = margin;
+    // The components area: one column on a page of its own.
     var area_w: f32 = 0;
+    var area_h: f32 = margin;
     for (m.area.items) |l| {
         area_w = @max(area_w, l.box.w);
-        area_y += l.box.h + margin;
-    }
-    if (m.area.items.len > 0) {
-        bottom = @max(bottom, area_y - margin);
-        area_x = x;
-        x += area_w + page_gap;
+        area_h += l.box.h + margin;
     }
 
     try w.print("{s} {d}\n\n", .{ storage.magic, storage.format_version });
@@ -1513,22 +1501,60 @@ fn convert(a: Allocator, file: *const fig.File, report: *Report, w: *Io.Writer) 
         }
         try w.writeAll("}\n");
     }
-    try w.print("\nartboard {{width: {d}, height: {d}, background: ", .{ round(x - page_gap + margin), round(bottom + margin) });
-    try writeColor(w, background orelse default_background);
-    try w.writeAll("}\n");
 
     var wr: Writer = .{ .m = &m, .w = w };
-    for (m.tops.items) |l| try wr.layer(l, 0, null);
-    var y: f32 = margin;
-    for (m.area.items) |l| {
-        try wr.areaCopy(l, area_x, y);
-        y += l.box.h + margin;
+    for (pages.items, 0..) |pg, index| {
+        try writePageStart(w, pg);
+        for (m.tops.items) |l| if (l.page == index) try wr.layer(l, 0, null);
+        try w.writeAll("}\n");
+    }
+    if (m.area.items.len > 0) {
+        try writePageStart(w, .{
+            .title = try pageTitle(a, "Components", pages.items),
+            .w = area_w + 2 * margin,
+            .h = area_h,
+            .background = if (pages.items.len > 0) pages.items[0].background else null,
+        });
+        var y: f32 = margin;
+        for (m.area.items) |l| {
+            try wr.areaCopy(l, margin, y);
+            y += l.box.h + margin;
+        }
+        try w.writeAll("}\n");
     }
     // Last, so the layers come first in the file.
     if (m.images.items.len > 0) {
         try w.writeAll("\n// The pictures of image fills, as PNG or JPEG data URLs.\nimages = tokens {\n");
         for (m.images.items) |t| try w.print("  {s}: \"{s}\"\n", .{ t.ident, t.url });
         try w.writeAll("}\n");
+    }
+}
+
+/// A page of the import: its title and the artboard around its layers.
+const PageOut = struct { title: []const u8, w: f32, h: f32, background: ?Color };
+
+fn writePageStart(w: *Io.Writer, pg: PageOut) Io.Writer.Error!void {
+    try w.writeAll("\npage ");
+    try writeString(w, pg.title);
+    try w.print(" {{\n  artboard {{width: {d}, height: {d}, background: ", .{ round(pg.w), round(pg.h) });
+    try writeColor(w, pg.background orelse default_background);
+    try w.writeAll("}\n");
+}
+
+/// A page title from Figma's page name: on one line, trimmed, \"Page\" when
+/// nothing is left, and followed by a number when an earlier page has it.
+fn pageTitle(a: Allocator, raw: []const u8, before: []const PageOut) Allocator.Error![]const u8 {
+    const cleaned = try a.dupe(u8, try clean(a, raw, 40));
+    // `clean` keeps DEL, which no page title may hold either.
+    std.mem.replaceScalar(u8, cleaned, 0x7F, ' ');
+    const stem = std.mem.trim(u8, cleaned, " ");
+    const base = if (stem.len == 0) "Page" else stem;
+    var n: usize = 1;
+    while (true) : (n += 1) {
+        const name = if (n == 1) base else try std.fmt.allocPrint(a, "{s} {d}", .{ base, n });
+        for (before) |p| {
+            if (std.mem.eql(u8, p.title, name)) break;
+        } else return name;
     }
 }
 
@@ -1560,9 +1586,11 @@ fn writeString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
 const Writer = struct {
     m: *Mapper,
     w: *Io.Writer,
+    /// Levels every line is indented by: 1 inside a page.
+    offset: usize = 1,
 
     fn indent(wr: *Writer, n: usize) Io.Writer.Error!void {
-        try wr.w.splatByteAll(' ', n * 2);
+        try wr.w.splatByteAll(' ', (n + wr.offset) * 2);
     }
 
     /// The identifier instances use for a component.
@@ -1602,6 +1630,7 @@ const Writer = struct {
     /// A component in the components area, at `x`, `y` on the artboard.
     fn areaCopy(wr: *Writer, l: *Layer, x: f32, y: f32) Io.Writer.Error!void {
         const w = wr.w;
+        try wr.indent(0);
         try w.print("export {s} = frame {{\n", .{l.area_ident});
         var p = l.full.withoutDefaults();
         p.left = round(x);
@@ -1610,6 +1639,7 @@ const Writer = struct {
         // after the original so the layer list shows them as one.
         try wr.propsNamed(p, l.name, l.area_ident, 1);
         for (l.children.items) |c| try wr.layer(c, 1, l);
+        try wr.indent(0);
         try w.writeAll("}\n");
     }
 
@@ -1734,11 +1764,15 @@ test "a Figma file imports with its layout, components and overrides" {
     try testing.expectEqualStrings("XYZ", (try shapeIn(doc, "Component 2", "ABC")).text);
     try testing.expectEqualStrings("ABC", label.text);
     try testing.expectEqual(Color.hex(0xFF0000), (try shapeIn(doc, "Component 3", "Rectangle 1")).fill.?);
-    // The component sits right of the page; its place shows an instance.
-    const component = try shapeIn(doc, null, "Component 1");
-    try testing.expect(component.x > frame.x + frame.w);
-    try testing.expectEqual(Color.hex(0xD9D9D9), (try shapeIn(doc, "Component 1", "Rectangle 1")).fill.?);
+    // The component sits on a Components page; its place shows an instance.
     _ = try shapeIn(doc, "Symbols and images", "Component 1");
+    try testing.expectEqual(@as(usize, 2), doc.pageCount());
+    try testing.expectEqualStrings("Components", doc.pageName(1));
+    doc.showPage(1);
+    const component = try shapeIn(doc, null, "Component 1");
+    try testing.expectEqual(@as(f32, margin), component.x);
+    try testing.expectEqual(Color.hex(0xD9D9D9), (try shapeIn(doc, "Component 1", "Rectangle 1")).fill.?);
+    doc.showPage(0);
 
     const r = &im.report;
     try testing.expectEqual(@as(usize, 1), r.pages.items.len);
@@ -1757,10 +1791,13 @@ test "a Figma file imports with its layout, components and overrides" {
 
     // Editing the component reaches the instance that doesn't override the
     // text, after saving and reopening as well.
+    doc.showPage(1);
+    const component_id = (try shapeIn(doc, null, "Component 1")).id;
     const text_id = for (doc.shapes.items) |sh| {
-        if (sh.parent == component.id and sh.kind == .text) break sh.id;
+        if (sh.parent == component_id and sh.kind == .text) break sh.id;
     } else return error.TestShapeMissing;
     try doc.setText(text_id, "Hello");
+    doc.showPage(0);
     var again = try reopen(gpa, &im.opened);
     defer again.deinit();
     try testing.expectEqualStrings("Hello", (try shapeIn(&again.doc, "Component 3", "ABC")).text);
@@ -1828,32 +1865,48 @@ test "the boarding pass example keeps its pictures, outlines, shadows and fonts"
     try testing.expectEqualStrings(map.image, (try shapeIn(&again.doc, crop.name, "png-clipart-world-map-globe-map-mapa-mundi-globe-grey 2 image")).image);
 }
 
-test "pages sit left to right" {
+test "each Figma page becomes a page with its own artboard" {
     const gpa = testing.allocator;
     var im = try importBytes(gpa, @embedFile("testdata/fig/prototyping.fig"));
     defer im.deinit();
     const pages = im.report.pages.items;
     try testing.expectEqual(@as(usize, 2), pages.len);
-    try testing.expectEqualStrings("Scrolling", pages[0]);
-    try testing.expectEqualStrings("Overlays", pages[1]);
-    // Every layer of the second page is right of every layer of the first,
-    // which holds only "Frame 1" and "Overlay centre".
     const doc = &im.opened.doc;
-    var first_right: f32 = 0;
-    var second_left: f32 = std.math.inf(f32);
-    var second: usize = 0;
-    for (doc.shapes.items) |s| {
-        if (s.parent != null) continue;
-        if (std.mem.eql(u8, s.name, "Frame 1") or std.mem.eql(u8, s.name, "Overlay centre")) {
-            first_right = @max(first_right, s.x + s.w);
-        } else {
-            second_left = @min(second_left, s.x);
-            second += 1;
+    try testing.expectEqual(@as(usize, 2), doc.pageCount());
+    try testing.expectEqualStrings("Scrolling", doc.pageName(0));
+    try testing.expectEqualStrings("Overlays", doc.pageName(1));
+    // The first page holds only "Frame 1" and "Overlay centre"; the
+    // second its 16 layers. Each page's layers start at its margin, and
+    // its artboard holds them.
+    for ([_]usize{ 2, 16 }, 0..) |tops, i| {
+        doc.showPage(i);
+        var n: usize = 0;
+        var left: f32 = std.math.inf(f32);
+        var top: f32 = std.math.inf(f32);
+        for (doc.shapes.items) |sh| {
+            if (sh.parent != null) continue;
+            n += 1;
+            left = @min(left, sh.x);
+            top = @min(top, sh.y);
+            try testing.expect(sh.x + sh.w <= doc.width + 0.01 and sh.y + sh.h <= doc.height + 0.01);
+            if (i == 0) try testing.expect(std.mem.eql(u8, sh.name, "Frame 1") or std.mem.eql(u8, sh.name, "Overlay centre"));
         }
+        try testing.expectEqual(tops, n);
+        try testing.expectApproxEqAbs(@as(f32, margin), left, 0.01);
+        try testing.expectApproxEqAbs(@as(f32, margin), top, 0.01);
     }
-    try testing.expectEqual(@as(usize, 16), second);
-    try testing.expect(first_right + page_gap <= second_left + 0.01);
-    try testing.expect(doc.width >= 2 * margin + first_right);
+}
+
+test "page titles stay on one line and apart" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var before: std.ArrayList(PageOut) = .empty;
+    for ([_][]const u8{ "Home", "  ", "Home", "Two\nlines\x7F", "Page" }) |raw| {
+        try before.append(a, .{ .title = try pageTitle(a, raw, before.items), .w = 1, .h = 1, .background = null });
+    }
+    const want = [_][]const u8{ "Home", "Page", "Home 2", "Two lines", "Page 2" };
+    for (want, before.items) |w, p| try testing.expectEqualStrings(w, p.title);
 }
 
 test "files that aren't Figma files are refused" {

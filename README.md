@@ -293,7 +293,7 @@ The import keeps what the editor can show. Frames, groups, sections and rectangl
 
 `examples/Boarding Pass.fig` is a fuller example: two phone screens of a flight app with photos, a world map, a curved card with a shadow, icons, a dashed tear-off line, a barcode and a QR code. Try it with `just run-app "examples/Boarding Pass.fig"`. Its text uses Inter; the editor uses the font when it's installed and falls back to its own font otherwise.
 
-Every page sits on the one artboard, left to right in Figma's order. Components that instances use but that sit inside a frame or come from a library are placed in a column to the right of the pages. A nested component's original place then shows an instance of it.
+Each Figma page becomes a [page](#pages) of the design, in Figma's order and under its name, with an artboard around its layers in the page's background. Empty pages are left out, and two pages of one name get a number after the second. Components that instances use but that sit inside a frame or come from a library are placed in a column on a page of their own, Components. A nested component's original place then shows an instance of it.
 
 What the editor can't keep yet is listed in the comments at the top of the design, and Open… shows the same list after importing. That includes gradients, which keep their first color, tiled image fills, which turn gray, and inner shadows, blurs and extra shadows, which are dropped. Italics, auto layout, rotated text and frames, masks, blend modes and swapped nested instances aren't kept either. The web editor doesn't import `.fig` files yet, and it doesn't draw vectors, pictures, shadows, gradients or backdrop blur.
 
