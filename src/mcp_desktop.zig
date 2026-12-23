@@ -139,7 +139,146 @@ const file_tools = [_]FileTool{
         .destructive = true,
         .call = unused,
     } },
+    .{ .run = showPage, .tool = .{
+        .name = "show_page",
+        .title = "Show a page",
+        .description = "Shows another page of the design in the editor. A design can have several pages, each a canvas of its own with its own artboard, layers and undo; every other tool reads and edits the page shown. Name the page by its index from get_design's `pages`, or by its name. Returns the pages and the one shown.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{" ++ page_schema ++ "},\"required\":[\"page\"],\"additionalProperties\":false}",
+        .output_schema = pages_output,
+        .read_only = false,
+        .idempotent = true,
+        .call = unused,
+    } },
+    .{ .run = addPage, .tool = .{
+        .name = "add_page",
+        .title = "Add a page",
+        .description = "Adds an empty page after the last one, with the shown page's artboard size and background, and shows it unless show is false. Without a name it is called \"Page N\". Names are unique among the design's pages and fit on one line. Adding a page is unsaved work but no undo step. Returns the pages and the one shown.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1},\"show\":{\"type\":\"boolean\",\"description\":\"Show the new page; true unless false\"}},\"additionalProperties\":false}",
+        .output_schema = pages_output,
+        .read_only = false,
+        .call = unused,
+    } },
+    .{ .run = renamePage, .tool = .{
+        .name = "rename_page",
+        .title = "Rename a page",
+        .description = "Renames a page, named by its index or its current name. The new name must fit on one line and no other page may have it. Renaming is unsaved work but no undo step. Returns the pages and the one shown.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{" ++ page_schema ++ ",\"name\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"page\",\"name\"],\"additionalProperties\":false}",
+        .output_schema = pages_output,
+        .read_only = false,
+        .idempotent = true,
+        .call = unused,
+    } },
+    .{ .run = deletePage, .tool = .{
+        .name = "delete_page",
+        .title = "Delete a page",
+        .description = "Deletes a page with every layer and comment on it, after the user agrees in the editor; it can't be undone. The design's only page can't be deleted. Returns the pages and the one shown.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{" ++ page_schema ++ "},\"required\":[\"page\"],\"additionalProperties\":false}",
+        .output_schema = pages_output,
+        .read_only = false,
+        .destructive = true,
+        .call = unused,
+    } },
 };
+
+const page_schema =
+    \\"page":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","minLength":1}],"description":"The page's index in get_design's pages, or its name"}
+;
+
+const pages_output =
+    \\{"type":"object","properties":{"pages":{"type":"array","items":{"type":"string"}},"page":{"type":"integer"},"unsaved":{"type":"boolean"}},"required":["pages","page","unsaved"]}
+;
+
+/// The page the `page` argument names, or why it names none.
+fn pageArg(app: *App, arena: Allocator, args: json.Value) Allocator.Error!union(enum) { index: usize, fail: []const u8 } {
+    const doc = &app.doc;
+    const v = (if (args == .object) args.object.get("page") else null) orelse return .{ .fail = "Pass page, a page's index or name" };
+    switch (v) {
+        .integer => |i| {
+            if (i >= 0 and i < doc.pageCount()) return .{ .index = @intCast(i) };
+            return .{ .fail = try arena.print("No page {d}: the design has {d} pages, from 0", .{ i, doc.pageCount() }) };
+        },
+        .string => |name| {
+            for (0..doc.pageCount()) |i| if (std.mem.eql(u8, doc.pageName(i), name)) return .{ .index = i };
+            return .{ .fail = try arena.print("No page is called \"{s}\"", .{name}) };
+        },
+        else => return .{ .fail = "page must be a page's index or name" },
+    }
+}
+
+/// What the page tools report: every page's name and the one shown.
+fn pagesResult(app: *App, arena: Allocator) Allocator.Error!Result {
+    const names = try arena.alloc([]const u8, app.doc.pageCount());
+    for (names, 0..) |*n, i| n.* = app.doc.pageName(i);
+    return ok(arena, .{ .pages = names, .page = app.doc.page, .unsaved = app.dirty() });
+}
+
+fn pageNameError(arena: Allocator, e: document.Document.PageError, name: []const u8) Allocator.Error!Result {
+    return .{ .fail = switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PageNameTaken => try arena.print("Another page is called \"{s}\"", .{name}),
+        error.InvalidPageName => "A page name needs some text, on one line",
+        error.LastPage => "The design's only page can't be deleted",
+    } };
+}
+
+fn showPage(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Result {
+    const i = switch (try pageArg(app, arena, args)) {
+        .index => |i| i,
+        .fail => |f| return .{ .fail = f },
+    };
+    if (i != app.doc.page) {
+        app.showPage(i);
+        app.setStatus("An agent showed {s}", .{app.doc.pageName(i)});
+    }
+    return pagesResult(app, arena);
+}
+
+fn addPage(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Result {
+    app.settleForAgent();
+    var buf: [32]u8 = undefined;
+    const name = string(args, "name") orelse app.doc.newPageName(&buf);
+    const i = app.doc.addPage(name) catch |e| return pageNameError(arena, e, name);
+    const show = if (args == .object) if (args.object.get("show")) |v| v != .bool or v.bool else true else true;
+    if (show) app.showPage(i);
+    app.setStatus("An agent added {s}", .{app.doc.pageName(i)});
+    return pagesResult(app, arena);
+}
+
+fn renamePage(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Result {
+    const i = switch (try pageArg(app, arena, args)) {
+        .index => |i| i,
+        .fail => |f| return .{ .fail = f },
+    };
+    const name = string(args, "name") orelse return .{ .fail = "Pass name, the page's new name" };
+    app.doc.renamePage(i, name) catch |e| return pageNameError(arena, e, name);
+    app.panels.renaming_page = null;
+    return pagesResult(app, arena);
+}
+
+fn deletePage(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Result {
+    const i = switch (try pageArg(app, arena, args)) {
+        .index => |i| i,
+        .fail => |f| return .{ .fail = f },
+    };
+    if (app.doc.pageCount() < 2) return pageNameError(arena, error.LastPage, "");
+    // Without a window there's nobody to ask.
+    if (app.window == null) return .{ .fail = "Deleting a page needs the user's agreement, and the user can't be asked, so nothing was changed." };
+    const id = app.doc.pageId(i);
+    const title = try arena.print("Delete the page \u{201C}{s}\u{201D}?", .{app.doc.pageName(i)});
+    app.modal = true;
+    // The safe answer comes first: a dialog that can't show returns it.
+    const answer = nanoui.dialog.message(.{
+        .title = title,
+        .detail = "An agent wants to delete this page. Its layers and comments go with it, and this can't be undone.",
+        .kind = .warning,
+        .buttons = &.{ "Keep Page", "Delete Page" },
+    });
+    app.modal = false;
+    if (answer.button != 1) return .{ .fail = "The user kept the page, so nothing was changed." };
+    app.settleForAgent();
+    app.deletePage(id) catch |e| return pageNameError(arena, e, "");
+    return pagesResult(app, arena);
+}
 
 fn listDesigns(app: *App, arena: Allocator, _: json.Value) Allocator.Error!Result {
     var designs: std.ArrayList([]const u8) = .empty;
@@ -798,6 +937,48 @@ test "agents can't drop unsaved work, and bad source leaves the design alone" {
     const fresh = try f.okValue(try f.call("new_design", "{}"));
     try testing.expect(fresh.get("path").? == .null);
     try testing.expectEqual(0, f.app.doc.shapes.items.len);
+}
+
+test "agents show, add and rename pages, and edit the page shown" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.app.openPath("examples/pages.kw");
+    const a = f.path(&.{"pages.kw"});
+    f.app.saveTo(a);
+
+    const shown = try f.okValue(try f.call("show_page", "{\"page\":\"Components\"}"));
+    try testing.expectEqual(2, shown.get("page").?.integer);
+    try testing.expectEqual(3, shown.get("pages").?.array.items.len);
+    try testing.expectEqual(@as(usize, 2), f.app.doc.page);
+    // The editing tools now work on Components: its button.
+    const design = try f.okValue(try f.call("get_design", "{}"));
+    try testing.expectEqual(2, design.get("page").?.integer);
+    try testing.expectEqualStrings("button", design.get("layers").?.array.items[1].object.get("path").?.string);
+
+    try Fixture.expectFail(try f.call("show_page", "{\"page\":7}"), "No page 7");
+    try Fixture.expectFail(try f.call("show_page", "{\"page\":\"Nope\"}"), "No page is called");
+    try Fixture.expectFail(try f.call("rename_page", "{\"page\":0,\"name\":\"Welcome\"}"), "Another page");
+
+    // A new page is shown and drawn on; the page left keeps its own undo.
+    const added = try f.okValue(try f.call("add_page", "{\"name\":\"Settings\"}"));
+    try testing.expectEqual(3, added.get("page").?.integer);
+    try testing.expect(added.get("unsaved").?.bool);
+    try testing.expect(!f.app.doc.canUndo());
+    _ = try f.okValue(try f.call("create_layer", "{\"kind\":\"ellipse\",\"name\":\"Toggle\",\"width\":20,\"height\":20}"));
+    _ = try f.okValue(try f.call("add_page", "{\"show\":false}"));
+    try testing.expectEqual(@as(usize, 3), f.app.doc.page);
+    try testing.expectEqualStrings("Page 5", f.app.doc.pageName(4));
+    _ = try f.okValue(try f.call("rename_page", "{\"page\":\"Page 5\",\"name\":\"Profile\"}"));
+    // Deleting asks the user, and there's no window to ask in.
+    try Fixture.expectFail(try f.call("delete_page", "{\"page\":\"Profile\"}"), "can't be asked");
+    try testing.expectEqual(@as(usize, 5), f.app.doc.pageCount());
+
+    _ = try f.okValue(try f.call("save_design", "{}"));
+    const text = try f.tmp.dir.readFileAlloc(testing.io, "pages.kw", f.arena.allocator(), .unlimited);
+    try testing.expect(std.mem.find(u8, text, "page \"Settings\" {") != null);
+    try testing.expect(std.mem.find(u8, text, "name: \"Toggle\"") != null);
+    try testing.expect(std.mem.find(u8, text, "page \"Profile\" {") != null);
 }
 
 test "editing tools finish the user's typing first and each change is one undo step" {

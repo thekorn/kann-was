@@ -778,11 +778,18 @@ pub const App = struct {
             .buttons = &.{ "Delete Page", "Cancel" },
         });
         if (r.button != 0) return;
-        const i_now = s.doc.pageIndex(id) orelse return;
-        if (i_now == s.doc.page) s.showPage(if (i_now > 0) i_now - 1 else 1);
+        s.deletePage(id) catch |e| s.failed(null, "Couldn't delete the page: {t}", .{e});
+    }
+
+    /// Deletes page `id` with everything on it, without asking; the page
+    /// before it shows when it was shown.
+    pub fn deletePage(s: *App, id: u32) document.Document.PageError!void {
+        const i = s.doc.pageIndex(id) orelse return;
+        if (s.doc.pageCount() < 2) return error.LastPage;
+        if (i == s.doc.page) s.showPage(if (i > 0) i - 1 else 1);
         var name_buf: [64]u8 = undefined;
-        const name = std.mem.print(&name_buf, "{s}", .{s.doc.pageName(i_now)}) catch "the page";
-        s.doc.removePage(i_now) catch |e| return s.failed(null, "Couldn't delete the page: {t}", .{e});
+        const name = std.mem.print(&name_buf, "{s}", .{s.doc.pageName(i)}) catch "the page";
+        try s.doc.removePage(i);
         _ = s.views.remove(id);
         s.panels.renaming_page = null;
         s.setStatus("Deleted {s}", .{name});

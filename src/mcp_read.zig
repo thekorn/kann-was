@@ -36,7 +36,7 @@ pub const tools: []const Tool = &.{
         .title = "Get design overview",
         .description =
         \\Start here. Describes the design open in kann-was right now, including unsaved work: the file and whether it has unsaved changes, its pages and the one shown, the artboard (the canvas size and background), the selection, a text layer being typed into, undo and redo, counts of layers, tokens and components, and the top-level layers.
-        \\A design can have several pages, each a canvas of its own with its own artboard, layers and undo. Every tool reads and edits the shown page (`page`); the user switches pages in Layers. `get_source` returns every page.
+        \\A design can have several pages, each a canvas of its own with its own artboard, layers and undo. Every tool reads and edits the shown page (`page`); show_page switches to another, and add_page, rename_page and delete_page manage them. `get_source` returns every page.
         \\Layers are named by `id`, which every tool that reads or edits a layer accepts. Ids stay the same while the design is open and change when another design is opened, so check `file.path` again after the file changes.
         ,
         .input_schema =
