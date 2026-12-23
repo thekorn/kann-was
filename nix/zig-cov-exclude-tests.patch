@@ -1,0 +1,156 @@
+diff --git a/src/coverage.zig b/src/coverage.zig
+index cc57bd0..01a1de7 100644
+--- a/src/coverage.zig
++++ b/src/coverage.zig
+@@ -83,6 +83,77 @@ pub const CoverageData = struct {
+     }
+ };
+ 
++/// Mark which lines of Zig `source` sit inside a `test` block, from the `test`
++/// line through its closing brace. Braces in strings, character literals,
++/// multiline strings, and comments are not counted. Caller frees the result,
++/// one entry per line.
++pub fn testBlockLines(allocator: std.mem.Allocator, source: []const u8) ![]bool {
++    var marks: std.ArrayList(bool) = .empty;
++    errdefer marks.deinit(allocator);
++    var in_test = false;
++    var depth: i32 = 0;
++    var opened = false;
++    var it = std.mem.splitScalar(u8, source, '\n');
++    while (it.next()) |line| {
++        const code = std.mem.trimStart(u8, line, " \t");
++        if (!in_test and std.mem.startsWith(u8, code, "test") and code.len > 4 and
++            (code[4] == ' ' or code[4] == '"' or code[4] == '{'))
++        {
++            in_test = true;
++            depth = 0;
++            opened = false;
++        }
++        try marks.append(allocator, in_test);
++        if (!in_test or std.mem.startsWith(u8, code, "\\\\")) continue;
++        var i: usize = 0;
++        while (i < code.len) : (i += 1) {
++            switch (code[i]) {
++                '{' => {
++                    depth += 1;
++                    opened = true;
++                },
++                '}' => depth -= 1,
++                '"', '\'' => {
++                    const quote = code[i];
++                    i += 1;
++                    while (i < code.len and code[i] != quote) : (i += 1) {
++                        if (code[i] == '\\') i += 1;
++                    }
++                },
++                '/' => if (i + 1 < code.len and code[i + 1] == '/') break,
++                else => {},
++            }
++        }
++        if (opened and depth <= 0) in_test = false;
++    }
++    return marks.toOwnedSlice(allocator);
++}
++
++test "testBlockLines marks test blocks and ignores braces in literals" {
++    const source =
++        \\fn f() void {}
++        \\test "a {" {
++        \\    const s = "}}";
++        \\    const c = '}';
++        \\    // }
++        \\    const m =
++        \\        \\\\}
++        \\    ;
++        \\    if (true) {
++        \\    }
++        \\}
++        \\const x = struct {
++        \\    test {
++        \\    }
++        \\    fn testing() void {}
++        \\};
++    ;
++    const marks = try testBlockLines(std.testing.allocator, source);
++    defer std.testing.allocator.free(marks);
++    const want = [_]bool{ false, true, true, true, true, true, true, true, true, true, true, false, true, true, false, false };
++    try std.testing.expectEqualSlices(bool, &want, marks);
++}
++
+ /// Builder accumulates per-file line hit counts, then produces CoverageData.
+ pub const Builder = struct {
+     allocator: std.mem.Allocator,
+diff --git a/src/main.zig b/src/main.zig
+index 26100f2..0b1ba4e 100644
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -90,6 +90,7 @@ fn printUsage() void {
+         \\  --include=<substr>        Only report files matching (repeatable;
+         \\                            overrides the default project-dir filter)
+         \\  --exclude=<substr>        Drop files matching (repeatable)
++        \\  --exclude-tests           Drop lines inside test blocks
+         \\  --max-annotations=<n>     Cap for --format=github (default 10, 0 = all)
+         \\
+         \\By default only files under --project are reported (the Zig std library
+@@ -124,6 +125,8 @@ const Opts = struct {
+     include: std.ArrayList([]const u8) = .empty,
+     /// Substrings; files matching any are dropped (applied after include).
+     exclude: std.ArrayList([]const u8) = .empty,
++    /// Drop lines inside `test` blocks from the report.
++    exclude_tests: bool = false,
+     /// Cap on annotations emitted by --format=github (0 = unlimited).
+     max_annotations: usize = 10,
+     extra_args: std.ArrayList([]const u8) = .empty,
+@@ -216,6 +219,8 @@ fn parseOpts(gpa: std.mem.Allocator, raw_args: []const []const u8) !Opts {
+             opts.project = arg["--project=".len..];
+         } else if (std.mem.startsWith(u8, arg, "--include=")) {
+             try opts.include.append(gpa, arg["--include=".len..]);
++        } else if (std.mem.eql(u8, arg, "--exclude-tests")) {
++            opts.exclude_tests = true;
+         } else if (std.mem.startsWith(u8, arg, "--exclude=")) {
+             try opts.exclude.append(gpa, arg["--exclude=".len..]);
+         } else if (std.mem.startsWith(u8, arg, "--max-annotations=")) {
+@@ -282,6 +287,35 @@ fn cmdReport(gpa: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !
+     try generateReport(gpa, io, zcov_files, &opts);
+ }
+ 
++/// Drop the lines inside `test` blocks of every file whose source can be read,
++/// and recount the line totals. Blocks cannot be traced back to lines here, so
++/// the block totals are cleared rather than left counting test code.
++fn excludeTestBlocks(io: std.Io, data: *coverage.CoverageData) !void {
++    const gpa = data.allocator;
++    data.summary.lines_found = 0;
++    data.summary.lines_hit = 0;
++    data.summary.blocks_found = 0;
++    data.summary.blocks_hit = 0;
++    for (data.files) |*fc| {
++        if (std.Io.Dir.cwd().readFileAlloc(io, fc.path, gpa, std.Io.Limit.limited(64 << 20))) |source| {
++            defer gpa.free(source);
++            const in_test = try coverage.testBlockLines(gpa, source);
++            defer gpa.free(in_test);
++            var kept: usize = 0;
++            for (fc.lines) |lc| {
++                if (lc.line >= 1 and lc.line <= in_test.len and in_test[lc.line - 1]) continue;
++                fc.lines[kept] = lc;
++                kept += 1;
++            }
++            if (kept < fc.lines.len) fc.lines = try gpa.realloc(fc.lines, kept);
++        } else |_| {}
++        for (fc.lines) |lc| {
++            data.summary.lines_found += 1;
++            if (lc.hit_count > 0) data.summary.lines_hit += 1;
++        }
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // Core: build coverage model from .zcov files, generate report
+ // ---------------------------------------------------------------------------
+@@ -319,6 +353,7 @@ fn generateReport(
+ 
+     var cov_data = try builder.build();
+     defer cov_data.deinit();
++    if (opts.exclude_tests) try excludeTestBlocks(io, &cov_data);
+ 
+     if (cov_data.files.len == 0) {
+         const filtering = opts.include.items.len > 0 or opts.exclude.items.len > 0 or project_prefix != null;

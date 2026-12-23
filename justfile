@@ -15,10 +15,10 @@ test:
     cargo fmt --check --manifest-path editors/zed/Cargo.toml
     cargo build --quiet --release --target wasm32-wasip2 --manifest-path editors/zed/Cargo.toml
 
-# Run the tests under zig-cov and report line coverage of src/, passing zig-cov options on, such as --format=html --output=zig-out/coverage.html
+# Run the tests under zig-cov and report line coverage of src/ outside test blocks, passing zig-cov options on, such as --format=html --output=zig-out/coverage.html
 coverage *args:
     "$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths .#zig-cov)/bin/zig-cov" test \
-        --include="{{ justfile_directory() }}/src/" --exclude=src/test_runner.zig {{ args }}
+        --include="{{ justfile_directory() }}/src/" --exclude=src/test_runner.zig --exclude=src/tests.zig --exclude-tests {{ args }}
 
 # Start the desktop editor, optimized, passing any arguments on, such as a design to open; KANN_WAS_OPTIMIZE=Debug for a debug build
 run-app *args:

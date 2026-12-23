@@ -18,6 +18,10 @@ stdenv.mkDerivation {
     hash = "sha256-1btQKPw+8kZmcQOsfYldKg1wbxS3XGaiq9Ie7YMfsk0=";
   };
 
+  # Adds --exclude-tests, which drops the lines inside test blocks from the
+  # report, so `just coverage` measures the code under test only.
+  patches = [ ./zig-cov-exclude-tests.patch ];
+
   nativeBuildInputs = [ zig ];
 
   meta = {

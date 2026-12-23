@@ -144,6 +144,8 @@ ignore_paths = [
     # Third-party license text
     "src/testdata/fig/LICENSE",
     "examples/figma-sample.LICENSE",
+    # Patches to third-party code, such as zig-cov
+    "nix/*.patch",
 ]
 
 ignore_patterns = [
