@@ -40,6 +40,9 @@ pub const Theme = struct {
 /// Distance labels keep this size on screen at every zoom.
 const label_size = 11;
 
+/// Shared by the threads that decode pictures (`Cache.Decode`).
+const decode_gpa = std.heap.smp_allocator;
+
 /// Text smaller than this on screen, in points, is left out: it would be
 /// an unreadable smudge.
 const min_text_size = 1;
@@ -54,6 +57,7 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     // Vectors and pictures up to the window's size, several at once.
     ui.imageLimits(c, .{ .picture_side = 4096, .atlas_side = 8192, .decoded_bytes = 64 << 20 });
     cache.trim();
+    cache.pumpDecodes(c);
     // While the zoom moves, the design is painted at the zoom step at or
     // above it and scaled down to it: glyphs, pictures and vectors are
     // then made once a step, not once a frame. Exact once it rests.
@@ -144,6 +148,17 @@ const text_per_frame = 2000;
 /// rest anew: NanoUI decodes a picture whole, whatever size it is drawn
 /// at, in the frame that asks.
 const pictures_per_frame = 1 << 19;
+
+/// Pictures of more pixels than this are decoded on threads of their own,
+/// off the frame (`Cache.pixels`); smaller ones in it, as NanoUI does.
+const decode_apart = 256 * 256;
+
+/// Pictures decoded at once off the frame, at most.
+const decodes_at_once = 2;
+
+/// Bytes of pixels decoded off the frame kept, at most; past it, pictures
+/// are decoded in the frame again.
+const decoded_budget = 256 << 20;
 
 /// Frames at rest that draw pictures as the moving zoom did under their
 /// new sizes, at most, should some never be made.
@@ -244,6 +259,13 @@ pub const Cache = struct {
     /// The zoom painted last, and when it last changed (`zooming`).
     zoom: ?f32 = null,
     zoomed_at: f64 = -std.math.inf(f64),
+    /// Large pictures decoded off the frame, by the hash of their key, in
+    /// `decode_gpa`, which threads may share; kept while the cache is.
+    decodes: std.AutoHashMapUnmanaged(u64, *Decode) = .empty,
+    /// Bytes of pixels they hold or will.
+    decoded_bytes: u64 = 0,
+    /// Threads decoding now.
+    threads: u8 = 0,
     /// The zoom step a moving zoom is painted at; null once it rests.
     step: ?f32 = null,
     /// The view painted last at rest, exactly: a moving zoom asks for
@@ -263,6 +285,34 @@ pub const Cache = struct {
     /// for a later frame to draw at the zoom it rests at.
     deferred: bool = false,
 
+    /// A picture decoded on a thread of its own (`pixels`).
+    const Decode = struct {
+        /// Its own copy of the encoded bytes: the cache's may go meanwhile.
+        bytes: []u8,
+        started: bool = false,
+        thread: ?std.Thread = null,
+        /// Set by the thread once `result` is.
+        done: std.atomic.Value(bool) = .init(false),
+        /// Null when the bytes are no picture.
+        result: ?ui.DecodedImage = null,
+
+        fn run(d: *Decode) void {
+            d.result = ui.decodeImage(decode_gpa, d.bytes, 4096) catch null;
+            decode_gpa.free(d.bytes);
+            d.bytes = &.{};
+            d.done.store(true, .release);
+        }
+
+        fn deinit(d: *Decode) void {
+            if (d.thread) |t| t.join();
+            decode_gpa.free(d.bytes);
+            if (d.result) |r| r.deinit(decode_gpa);
+            decode_gpa.destroy(d);
+        }
+    };
+
+    const PictureSource = union(enum) { bytes, waiting, pixels: ui.ImageSource.Pixels };
+
     const Picture = struct {
         /// The length of the URL and the hash of its end, which tell it from
         /// another kept at the same address once the first is gone.
@@ -280,7 +330,74 @@ pub const Cache = struct {
     }
 
     pub fn deinit(cache: *Cache) void {
+        var it = cache.decodes.valueIterator();
+        while (it.next()) |d| d.*.deinit();
+        cache.decodes.deinit(decode_gpa);
         cache.arena.deinit();
+    }
+
+    /// Whether pictures are still being decoded off the frame: frames until
+    /// it is false show them all.
+    pub fn decoding(cache: *const Cache) bool {
+        var it = cache.decodes.valueIterator();
+        while (it.next()) |d| if (!d.*.done.load(.acquire) or d.*.thread != null) return true;
+        return false;
+    }
+
+    /// Picks up decodes that finished and starts those waiting, while
+    /// room allows; asks for frames until none is left to finish.
+    fn pumpDecodes(cache: *Cache, c: *ui.Context) void {
+        var waiting = false;
+        var it = cache.decodes.valueIterator();
+        while (it.next()) |dp| {
+            const d = dp.*;
+            if (d.thread) |t| if (d.done.load(.acquire)) {
+                t.join();
+                d.thread = null;
+                cache.threads -= 1;
+            };
+            if (!d.done.load(.acquire)) waiting = true;
+        }
+        if (!waiting) return;
+        it = cache.decodes.valueIterator();
+        while (it.next()) |dp| {
+            if (cache.threads >= decodes_at_once) break;
+            const d = dp.*;
+            if (d.started) continue;
+            d.started = true;
+            d.thread = std.Thread.spawn(.{}, Decode.run, .{d}) catch {
+                // No thread: decoded here, this once.
+                d.run();
+                continue;
+            };
+            cache.threads += 1;
+        }
+        c.frameIn(1.0 / 60.0);
+    }
+
+    /// Where the pixels of `pic`, `size` pixels large, come from: a large
+    /// picture decoded off the frame, once, or `.waiting` until it is; a
+    /// small one, or one past `decoded_budget`, from its bytes in the frame.
+    fn pixels(cache: *Cache, pic: Picture, size: ui.Size) PictureSource {
+        const own = @as(u64, @intFromFloat(size.w)) * @as(u64, @intFromFloat(size.h));
+        if (own <= decode_apart) return .bytes;
+        const k = std.hash.Wyhash.hash(0, pic.key);
+        if (cache.decodes.get(k)) |d| {
+            if (!d.done.load(.acquire)) return .waiting;
+            return if (d.result) |r| .{ .pixels = r.pixels() } else .bytes;
+        }
+        if (cache.decoded_bytes + own * 4 > decoded_budget) return .bytes;
+        const d = decode_gpa.create(Decode) catch return .bytes;
+        d.* = .{ .bytes = decode_gpa.dupe(u8, pic.bytes) catch {
+            decode_gpa.destroy(d);
+            return .bytes;
+        } };
+        cache.decodes.put(decode_gpa, k, d) catch {
+            d.deinit();
+            return .bytes;
+        };
+        cache.decoded_bytes += own * 4;
+        return .waiting;
     }
 
     /// Whether the zoom has moved in the last `zoom_rest` seconds; asks for
@@ -748,9 +865,19 @@ const Painter = struct {
             const ay = p.window.y + y;
             p.c.node(holder.index).style.transform = .{ .a = k, .d = k, .e = ax * (1 - k), .f = ay * (1 - k) };
         }
+        const source: ui.ImageSource = switch (p.cache.pixels(pic, size)) {
+            .bytes => .{ .encoded = pic.bytes },
+            .pixels => |px| .{ .pixels = px },
+            // Not yet decoded: only its fill for now, and a zoom coming to
+            // rest isn't done until it shows.
+            .waiting => {
+                if (p.fallback != null) p.cache.deferred = true;
+                return true;
+            },
+        };
         return ui.image(p.c, .{
             .key = pic.key,
-            .bytes = pic.bytes,
+            .source = source,
             .box = .{ .w = b.w, .h = b.h },
             .radius = if (s.image_fit == .contain) 0 else radius / k,
             .opacity = std.math.clamp(s.opacity, 0, 1),
@@ -1684,6 +1811,36 @@ test "a zoom coming to rest draws text at its zoom a few shapes a frame, then re
         t.frame();
     }
     try testing.expect(s.cache.settling == 0 and s.cache.rested.?.zoom == z);
+}
+
+test "a large picture is decoded off the frame, then drawn" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 400;
+    doc.height = 300;
+    doc.background = .hex(0xFFFFFF);
+    // 300 × 300 pixels of blue: more than a frame decodes itself.
+    const url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAASwAAAEsCAIAAAD2HxkiAAACdElEQVR42u3TMQ0AAAjAsPk3DRq4eJpUwZJVA7ySAEwIJgRMCCYETAgmBEwIJgRMCCYETAgmBEwIJgRMCCYETAgmBEwIJgRMCCYETAgmBEwIJgRMCCYETAgmBEwIJgRMCCYETAgmBEwIJgRMCCYETAgmBEwIJgRMCCYETAgmBEwIJgRMCCYETAgmBEwIJgRMCCYETAgmBEwIJgRMCCYEE0oAJgQTAiYEEwImBBMCJgQTAiYEEwImBBMCJgQTAiYEEwImBBMCJgQTAiYEEwImBBMCJgQTAiYEEwImBBMCJgQTAiYEEwImBBMCJgQTAiYEEwImBBMCJgQTAiYEEwImBBMCJgQTAiYEEwImBBMCJgQTAiYEEwImBBMCJgQTAiYEE4IJAROCCQETggkBE4IJAROCCQETggkBE4IJAROCCQETggkBE4IJAROCCQETggkBE4IJAROCCQETggkBE4IJAROCCQETggkBE4IJAROCCQETggkBE4IJAROCCQETggkBE4IJAROCCQETggkBE4IJAROCCQETggkBE4IJAROCCQEJwIRgQsCEYELAhGBCwIRgQsCEYELAhGBCwIRgQsCEYELAhGBCwIRgQsCEYELAhGBCwIRgQsCEYELAhGBCwIRgQsCEYELAhGBCwIRgQsCEYELAhGBCwIRgQsCEYELAhGBCwIRgQsCEYELAhGBCwIRgQsCEYELAhGBCwIRgQsCEYEJAAjAhmBAwIZgQMCGYEDAhmBAwIZgQMCGYEDAhmBAwIZgQMCGYEDAhmBAwIZgQMCGYEDAhmBAwIZgQMCGYEDAhmBAwIZgQMCGYEDAhmBAwIZgQOFl3TETztLRbFQAAAABJRU5ErkJggg==";
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 50, .y = 50, .w = 100, .h = 100, .image = url });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 400, .height = 300 });
+    defer t.deinit();
+    t.frame();
+    try testing.expectEqual(@as(usize, 1), s.cache.decodes.count());
+    // Frames keep coming until the thread is done; then it shows.
+    var frames: usize = 0;
+    while (s.cache.decoding()) : (frames += 1) {
+        try testing.expect(t.ctx.frame_in != null and frames < 100_000);
+        t.frame();
+    }
+    t.frame();
+    const shot = try t.render(gpa);
+    defer shot.deinit(gpa);
+    try testing.expect(near(pixel(shot, t.scale, 100, 100), 0x0000FF));
 }
 
 test "a moving zoom draws a picture in a frame that clips, scaled from another size onto exactly its box" {

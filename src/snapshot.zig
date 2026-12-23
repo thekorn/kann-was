@@ -17,6 +17,9 @@ pub fn main(init: std.process.Init) !void {
     try t.init(init.gpa, .init(&state, App.view), .{ .width = 1440, .height = 900 });
     defer t.deinit();
     t.settle(0.5);
+    // Large pictures are decoded off the frame: until they all show.
+    while (state.render_cache.decoding()) t.frame();
+    t.settle(0.5);
     // Select a shape so the selection handles and inspector show.
     if (state.doc.shapes.items.len > 2) {
         const id = state.doc.shapes.items[2].id;

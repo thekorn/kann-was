@@ -169,6 +169,8 @@ pub fn main(init: std.process.Init) !void {
     // design to show before moving it.
     t.settle(2);
     t.pump(0.2);
+    // Large pictures are decoded off the frame, by threads.
+    while (state.render_cache.decoding()) t.frame();
     t.settle(2);
 
     var results: std.ArrayList(Result) = .empty;
