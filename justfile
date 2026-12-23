@@ -38,7 +38,7 @@ run-web port="8000":
     zig build web
     python3 tools/serve-web.py {{ port }} zig-out/web
 
-# Build the website in webpage/ and deploy it to www.kann-was.design on Cloudflare; needs CLOUDFLARE_API_TOKEN with Workers Scripts edit permission
+# Build the website in webpage/ and deploy it to www.kann-was.design on Cloudflare; needs CLOUDFLARE_API_TOKEN with Workers Scripts and Workers Routes edit permissions
 deploy-webpage:
     cd webpage && npm ci && npm run build && npx wrangler deploy
 
