@@ -71,15 +71,17 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
         at.pan = view.pan.scale(1 / by);
         cache.settling = 0;
     } else {
-        // At rest after a zoom, pictures are made at their new sizes, a few
-        // a frame, and NanoUI leaves out those it hasn't made yet: until a
-        // frame draws them all, each is drawn first as the moving zoom drew
-        // it, under its new one, so none blinks out. Decided once a frame,
+        // At rest after a zoom, text and pictures are made at their new
+        // sizes a few a frame (`textShape`, `image`), and NanoUI leaves out
+        // pictures it hasn't made yet: until a frame draws them all, each
+        // is drawn first as the moving zoom drew it, under its new one, so
+        // none blinks out. Decided once a frame,
         // whichever of its builds this is.
         if (cache.decided != c.frame) {
             cache.decided = c.frame;
             const moved = if (cache.rested) |was| was.zoom != view.zoom else false;
-            const missing = cache.settling == 0 or c.text.images.skipped;
+            const missing = cache.settling == 0 or c.text.images.skipped or cache.deferred;
+            cache.deferred = false;
             cache.settling = if (moved and missing and cache.settling < max_settling) cache.settling + 1 else 0;
             if (cache.settling == 0) cache.rested = view.*;
         }
@@ -96,7 +98,7 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     const window = if (c.rects.get(root.id())) |r| r else ui.Rect{};
     // About the canvas's top left.
     if (by != 1) c.node(scaled.index).style.transform = .{ .a = by, .d = by, .e = window.x * (1 - by), .f = window.y * (1 - by) };
-    var p: Painter = .{ .c = c, .doc = doc, .view = &at, .cache = cache, .px = 1 / c.scale, .screen = screen, .visible = screen, .layer_size = .{ .w = screen.w, .h = screen.h }, .rough = by != 1, .fallback = fallback, .window = .{ .x = window.x, .y = window.y } };
+    var p: Painter = .{ .c = c, .doc = doc, .view = &at, .cache = cache, .px = 1 / c.scale, .screen = screen, .visible = screen, .layer_size = .{ .w = screen.w, .h = screen.h }, .rough = by != 1, .fallback = fallback, .picture_left = if (cache.settling == 1) 0 else pictures_per_frame, .window = .{ .x = window.x, .y = window.y } };
 
     p.artboard(doc, th);
     // Out of memory: nothing is clipped this frame.
@@ -137,9 +139,15 @@ const zoom_rest = 0.15;
 /// about what fits a frame alongside the rest.
 const text_per_frame = 2000;
 
+/// Pixels of pictures, as stored, a zoom that comes to rest asks for at
+/// their new sizes a frame, at most, after the first, which draws the
+/// rest anew: NanoUI decodes a picture whole, whatever size it is drawn
+/// at, in the frame that asks.
+const pictures_per_frame = 1 << 19;
+
 /// Frames at rest that draw pictures as the moving zoom did under their
 /// new sizes, at most, should some never be made.
-const max_settling = 30;
+const max_settling = 120;
 
 const transparent: ui.Color = .{ .a = 0 };
 
@@ -248,6 +256,12 @@ pub const Cache = struct {
     decided: u64 = std.math.maxInt(u64),
     /// The zoom each text shape was drawn at last, by id (`textShape`).
     text_zooms: std.AutoHashMapUnmanaged(document.Id, f32) = .empty,
+    /// The zoom each picture was last asked for at its exact size, by
+    /// its shape's id (`image`).
+    picture_zooms: std.AutoHashMapUnmanaged(document.Id, f32) = .empty,
+    /// A paint since `settling` was last decided left text or pictures
+    /// for a later frame to draw at the zoom it rests at.
+    deferred: bool = false,
 
     const Picture = struct {
         /// The length of the URL and the hash of its end, which tell it from
@@ -292,6 +306,7 @@ pub const Cache = struct {
         _ = cache.arena.reset(.retain_capacity);
         cache.texts = .empty;
         cache.text_zooms = .empty;
+        cache.picture_zooms = .empty;
         cache.vectors = .empty;
         cache.pictures = .empty;
     }
@@ -385,6 +400,8 @@ const Painter = struct {
     window: ui.Point = .{},
     /// Characters of text this frame may still draw at a new zoom step.
     text_left: usize = text_per_frame,
+    /// Pixels of pictures this frame may still decode at a new size.
+    picture_left: f32 = pictures_per_frame,
 
     /// Puts the shapes that follow in a box cut to `clip`, or in none.
     fn clipTo(p: *Painter, clip: ?document.Document.Clip) void {
@@ -662,7 +679,20 @@ const Painter = struct {
         }
         if (s.gradient.len > 0) p.gradients(s, r);
         if (p.rough) return p.picture(s, r, radius, pic, size, p.cache.rested);
-        if (p.fallback) |was| _ = p.picture(s, r, radius, pic, size, was);
+        if (p.fallback) |was| {
+            // Made at its new size once its turn comes: until then only as
+            // the moving zoom drew it.
+            const z = p.view.zoom;
+            if (p.cache.picture_zooms.get(s.id) != z) {
+                if (p.picture_left <= 0) {
+                    p.cache.deferred = true;
+                    return p.picture(s, r, radius, pic, size, was);
+                }
+                p.picture_left -= size.w * size.h;
+                p.cache.picture_zooms.put(p.cache.arena.allocator(), s.id, z) catch {};
+            }
+            _ = p.picture(s, r, radius, pic, size, was);
+        }
         return p.picture(s, r, radius, pic, size, null);
     }
 
@@ -823,22 +853,28 @@ const Painter = struct {
     }
 
     /// Text shape `s`. NanoUI shapes text and makes its glyphs again for
-    /// every size, so a moving zoom draws text at a new step only up to
-    /// `text_per_frame` characters a frame, in order, and the rest as it
-    /// drew them last, scaled, until later frames get to them.
+    /// every size, so a moving zoom, and one coming to rest, draws text
+    /// at a new zoom only up to `text_per_frame` characters a frame, in
+    /// order, and the rest as it drew them last, scaled, until later
+    /// frames get to them.
     fn textShape(p: *Painter, s: *const document.Shape, th: Theme) void {
         const z = p.view.zoom;
         const was = p.cache.text_zooms.get(s.id) orelse if (p.cache.rested) |r| r.zoom else z;
-        const new = p.rough and was != z;
-        if (new and p.text_left == 0) return p.textScaled(s, th, was);
+        // While moving, and while a zoom comes to rest.
+        const new = (p.rough or p.fallback != null) and was != z;
+        // Only text in view waits for a later frame.
+        if (new and p.text_left == 0) {
+            if (p.textScaled(s, th, was)) p.cache.deferred = true;
+            return;
+        }
         if (!p.drawText(s, th)) return;
         if (new) p.text_left -|= s.text.len;
         p.cache.text_zooms.put(p.cache.arena.allocator(), s.id, z) catch {};
     }
 
     /// Text shape `s` as drawn at zoom `at`, scaled to this one about the
-    /// canvas's top left.
-    fn textScaled(p: *Painter, s: *const document.Shape, th: Theme, at: f32) void {
+    /// canvas's top left; false when none of it is in view.
+    fn textScaled(p: *Painter, s: *const document.Shape, th: Theme, at: f32) bool {
         const k = p.view.zoom / at;
         var view = p.view.*;
         view.zoom = at;
@@ -857,8 +893,9 @@ const Painter = struct {
         q.screen = screen;
         q.layer_size = .{ .w = screen.w, .h = screen.h };
         q.visible = .{ .x = p.visible.x / k, .y = p.visible.y / k, .w = p.visible.w / k, .h = p.visible.h / k };
-        _ = q.drawText(s, th);
+        const drawn = q.drawText(s, th);
         p.cv = null;
+        return drawn;
     }
 
     /// Text shape `s` at this zoom; false when none of it is in view.
@@ -1603,6 +1640,50 @@ test "a moving zoom draws text at a new step a few shapes a frame, the rest scal
             try testing.expect(inked);
         }
     }
+}
+
+test "a zoom coming to rest draws text at its zoom a few shapes a frame, then rests" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 400;
+    doc.height = 300;
+    doc.background = .hex(0xFFFFFF);
+    // Twice what a frame draws at a new zoom, in ten rows.
+    const row: [text_per_frame / 5]u8 = @splat('H');
+    for (0..10) |i| {
+        const y: f32 = @floatFromInt(10 + i * 25);
+        _ = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 20, .y = y, .w = 4000, .h = 14, .text = &row, .font_size = 12, .fill = .hex(0x000000) });
+    }
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 400, .height = 300 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    // Moving for a few frames, then left to rest.
+    for (0..4) |i| {
+        s.cam.zoom = 1.02 + 0.01 * @as(f32, @floatFromInt(i));
+        t.frame();
+    }
+    var frames: usize = 0;
+    while (s.cache.step != null) : (frames += 1) {
+        try testing.expect(frames < 30);
+        t.frame();
+    }
+    const z = s.cam.zoom;
+    for (0..3) |frame| {
+        var at_rest: usize = 0;
+        var it = s.cache.text_zooms.valueIterator();
+        while (it.next()) |v| at_rest += @intFromBool(v.* == z);
+        // Half the rows at the zoom it rests at in its first frame, all by
+        // the second, and painted exactly from then on.
+        try testing.expectEqual(@as(usize, if (frame == 0) 5 else 10), at_rest);
+        t.frame();
+    }
+    try testing.expect(s.cache.settling == 0 and s.cache.rested.?.zoom == z);
 }
 
 test "a moving zoom draws a picture in a frame that clips, scaled from another size onto exactly its box" {
