@@ -1230,6 +1230,23 @@ test "stops at its limits" {
     deep.deinit();
 }
 
+test "the memory budget counts growing and shrinking in place, and refuses growth past its limit" {
+    var budget: Budget = .{ .child = testing.allocator, .limit = 100 };
+    const a = budget.allocator();
+    var buf = try a.alloc(u8, 40);
+    try testing.expectEqual(@as(usize, 40), budget.used);
+    // Past the limit: refused, nothing counted, the buffer as it was.
+    try testing.expectEqual(@as(?[]u8, null), a.remap(buf, 120));
+    try testing.expect(budget.exceeded);
+    try testing.expectEqual(@as(usize, 40), budget.used);
+    buf = a.remap(buf, 10) orelse try a.realloc(buf, 10);
+    try testing.expectEqual(@as(usize, 10), budget.used);
+    if (a.remap(buf, 90)) |grown| buf = grown;
+    try testing.expectEqual(buf.len, budget.used);
+    a.free(buf);
+    try testing.expectEqual(@as(usize, 0), budget.used);
+}
+
 test "fails cleanly on damaged copies of a real export" {
     // Mutations of the bare canvas, which has no CRC to catch them: each
     // must decode or fail with a DecodeError, without crashing or leaking.
