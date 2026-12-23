@@ -339,6 +339,19 @@ test "pages switch from Layers, keep their own edits and undo, and save and reop
     // avatar, greeting, start and its label, and the dot.
     try std.testing.expectEqual(@as(usize, 5), state.doc.shapes.items.len);
     try std.testing.expectEqualStrings("dark", state.source.activeMode());
+
+    // Deleting the page shown shows the one before it, or after the first.
+    try state.deletePage(state.doc.pageId(1));
+    try std.testing.expectEqualStrings("Deleted Welcome", state.status_buf[0..state.status_len]);
+    try std.testing.expectEqual(@as(usize, 3), state.doc.pageCount());
+    try std.testing.expectEqualStrings("Sign in", state.doc.pageName(state.doc.page));
+    try state.deletePage(state.doc.pageId(0));
+    try std.testing.expectEqualStrings("Components", state.doc.pageName(state.doc.page));
+    // Another page goes without changing the one shown; the last one stays.
+    try state.deletePage(state.doc.pageId(1));
+    try std.testing.expectEqualStrings("Components", state.doc.pageName(state.doc.page));
+    try std.testing.expectError(error.LastPage, state.deletePage(state.doc.pageId(0)));
+    try std.testing.expectEqual(@as(usize, 1), state.doc.pageCount());
 }
 
 test "a design that imports files opens and switches modes in the editor" {
@@ -1082,6 +1095,54 @@ test "saved edits accumulate in Changes until the user commits only the design" 
     t.settle(0.1);
     try std.testing.expectEqual(.changed, state.changes.status.?.state);
     try std.testing.expect(t.containsText("lines since the last commit"));
+}
+
+test "Changes says why a design can't be committed and offers to track a folder outside git" {
+    const io = std.testing.io;
+    var state = try App.init(gpa, io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    _ = t.shortcut(.{ .key = 'g', .shift = true });
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Save this design to track its changes in git."));
+
+    // A folder under /tmp is in no repository, as the git tests assume.
+    var bytes: [8]u8 = undefined;
+    io.random(&bytes);
+    var root_buf: [64]u8 = undefined;
+    const root = try std.mem.print(&root_buf, "/tmp/kann-was-changes-{s}", .{&std.fmt.bytesToHex(bytes, .lower)});
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var buf: [128]u8 = undefined;
+    const design = try std.mem.print(&buf, "{s}/poster.kw", .{root});
+    state.saveTo(design);
+    if (state.changes.status.?.state == .no_git) return error.SkipZigTest;
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("This design's folder isn't in a git repository."));
+    try std.testing.expect(t.hasText("Start tracking"));
+
+    // A commit asks for a message first, then names what stands in its way.
+    state.commitDesign();
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Couldn't commit: write a message first"));
+    state.changes.message.set("Poster");
+    state.commitDesign();
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Couldn't commit: the folder isn't in a git repository"));
+
+    // In a repository whose .gitignore excludes it, it can't be committed.
+    gpa.free(try gitOut(root, &.{ "init", "-q" }));
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "poster.kw\n" });
+    state.refreshChanges();
+    t.settle(0.1);
+    try std.testing.expect(t.hasText(".gitignore excludes this design, so it can't be committed."));
+    state.commitDesign();
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Couldn't commit: .gitignore excludes this design"));
 }
 
 // ---- AI chat ------------------------------------------------------------------
