@@ -1595,7 +1595,7 @@ pub const Features = struct {
                         });
                     }
                     children = list.items;
-                    detail = "tokens";
+                    detail = if (n.mode) "mode" else "tokens";
                     break :blk 3; // namespace
                 },
                 .layer => blk: {
@@ -2514,7 +2514,9 @@ test "pages hold their artboard and layers, which share one namespace" {
     // Pages stand in place of what they hold, in file order.
     try testing.expectEqual(6, s.len);
     try testing.expectEqualStrings("colors", s[0].name);
+    try testing.expectEqualStrings("tokens", s[0].detail.?);
     try testing.expectEqualStrings("dark", s[1].name);
+    try testing.expectEqualStrings("mode", s[1].detail.?);
     try testing.expectEqualStrings("artboard", s[2].name);
     try testing.expectEqualStrings("Sign in", s[3].name);
     try testing.expectEqual(2, s[3].kind);
