@@ -581,6 +581,12 @@ test "balance evens out a heading's lines and pretty keeps a word from ending al
             return @floatFromInt(text.len * 2);
         }
     }.f }), &out, a));
+    // Too few words to score breaks: the narrowest width that keeps two
+    // lines, not greedily "wide go|a".
+    s.text = "wide go a";
+    s.w = 8;
+    out.clearRetainingCapacity();
+    try testing.expectEqualStrings("wide|go a", try texts(try layout(a, s, 8, 0, m), &out, a));
 
     // Greedily "the of to|in at by|a": of the three lines with two words
     // last, the one leaving 3 and 1 free beats 0 and 4, squared.
