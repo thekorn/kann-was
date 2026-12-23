@@ -103,6 +103,9 @@ pub const Panels = struct {
     replying: ?usize = null,
     /// Resolved threads opened to show their comments, by layer and place.
     expanded: std.AutoHashMapUnmanaged(ThreadKey, void) = .empty,
+    /// Set by a comment marker on the canvas: the inspector scrolls to its
+    /// end, where the comments are, at its next frame.
+    show_comments: bool = false,
 
     const Scrub = struct { field: Field, start: f32, from_x: f32 };
     const ThreadKey = struct { id: Id, index: usize };
@@ -549,6 +552,7 @@ pub const Panels = struct {
         const s = primary orelse {
             header(c, "Inspector", "");
             // Scrolls when a design has more modes than the panel holds.
+            p.scrollToComments(c);
             ui.scroll(c, .{ .width = .fill, .grow = 1, .padding = .xy(theme.inset + 6, 16), .gap = 4, .scrollbar = .{ .overlay = theme.muted } });
             ui.text(c, "Nothing selected", .{ .size = theme.font_size, .color = theme.text });
             ui.text(c, "Select a layer to edit its position, size, fill and text.", .{ .size = theme.font_size, .color = theme.muted, .wrap = true });
@@ -568,6 +572,7 @@ pub const Panels = struct {
         const kind = s.kind;
 
         if (n > 1) header(c, c.print("{d} layers", .{n}), "") else header(c, kindLabel(kind), "");
+        p.scrollToComments(c);
         ui.scroll(c, .{ .width = .fill, .grow = 1, .padding = .{ .left = 16, .right = 16, .bottom = 16 }, .gap = 7, .scrollbar = .{ .overlay = theme.muted } });
         defer ui.end(c);
 
@@ -756,6 +761,14 @@ pub const Panels = struct {
     }
 
     // ---- comments --------------------------------------------------------
+
+    /// Scrolls the inspector's list, which opens next, to its end when a
+    /// marker asked for the comments.
+    fn scrollToComments(p: *Panels, c: *ui.Context) void {
+        if (!p.show_comments) return;
+        p.show_comments = false;
+        ui.scrollToEnd(c, c.peekId(null));
+    }
 
     /// The comment threads of layer `id`, or of the artboard for a null
     /// `kind`, then a field to start one about it or one of its properties.

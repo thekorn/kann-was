@@ -507,6 +507,7 @@ pub const App = struct {
         if (s.editing) |id| s.textEditor(c, id);
         s.chat.progressBadge(s, c);
         box.end();
+        s.commentMarkers(c);
 
         const at = bar_at orelse return;
         const quick = island(c, "selection", at.x, at.y).row().size(at.w, at.h).itemsCenter().pr(3).roundedFull().layer(15);
@@ -519,6 +520,55 @@ pub const App = struct {
         }
         if (iconButton(c, "properties", icons.settings, "Inspector (Shift+E)", if (s.inspector_open) .active else .normal)) s.toggleInspector(c);
         quick.end();
+    }
+
+    /// A marker at the top-right corner of each shown layer, and of the
+    /// artboard, with open comment threads: their count. A click selects
+    /// the layer, or nothing for the artboard, and opens the inspector at
+    /// its comments. Hidden while a gesture or text edit is under way.
+    fn commentMarkers(s: *App, c: *ui.Context) void {
+        if (s.pressing or s.editing != null or s.doc.threads.count() == 0) return;
+        const shows = s.doc.shown(c.alloc()) catch return;
+        var it = s.doc.threads.iterator();
+        while (it.next()) |kv| {
+            const id = kv.key_ptr.*;
+            var open: usize = 0;
+            var first: []const u8 = "";
+            for (kv.value_ptr.*) |t| if (!t.resolved()) {
+                if (open == 0) first = t.comments[0].text;
+                open += 1;
+            };
+            if (open == 0) continue;
+            const box: canvas.Rect = if (id == Document.artboard)
+                .{ .x = 0, .y = 0, .w = s.doc.width, .h = s.doc.height }
+            else blk: {
+                const i = s.doc.indexOf(id) orelse continue;
+                if (!shows[i]) continue;
+                const sh = s.doc.shapes.items[i];
+                break :blk .{ .x = sh.x, .y = sh.y, .w = sh.w, .h = sh.h };
+            };
+            const r = s.cv.rectToScreen(box);
+            const size: f32 = 22;
+            const x = r.x + r.w - size / 2;
+            const y = r.y - size / 2;
+            // Off the canvas, the marker would float over the toolbar.
+            if (x + size < s.workspace.x or x > s.workspace.x + s.workspace.w or y + size < theme.toolbar_height + theme.margin or y > c.size.h) continue;
+            ui.keyInt(c, @as(u64, id) + 1);
+            const pin = ui.div(c).fixed().offset(x, y).size(size, size).layer(14).occlude().center().roundedFull()
+                .bg(theme.accent).border(Color.white).borderW(2).shadowSm();
+            const hit = pin.interaction();
+            ui.text(c, c.print("{d}", .{open}), .{ .size = 11, .weight = .semibold, .color = .white });
+            const line = first[0 .. std.mem.findScalar(u8, first, '\n') orelse first.len];
+            _ = pin.tooltip(if (open == 1) c.print("1 open thread: {s}", .{line}) else c.print("{d} open threads: {s}", .{ open, line }), .{});
+            pin.end();
+            if (hit.clicked) {
+                s.commitEdit();
+                if (id == Document.artboard) s.doc.clearSelection() else s.doc.select(id) catch {};
+                if (!s.inspector_open) s.toggleInspector(c);
+                s.panels.show_comments = true;
+                c.animationFrame();
+            }
+        }
     }
 
     /// Where the bar of actions for the selection goes: under it, or above

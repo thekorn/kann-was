@@ -1657,3 +1657,89 @@ test "double-clicking a layer row selects it and centers it on the canvas withou
     t.settle(0.2);
     try std.testing.expectEqualStrings("Dot", state.doc.find(badge).?.name);
 }
+
+test "markers show open comment threads on the canvas and open them in the inspector" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    const text =
+        \\kannwas 2
+        \\
+        \\artboard {
+        \\  width: 800,
+        \\  height: 600
+        \\
+        \\  thread {
+        \\    comment {by: "mia", at: "2026-12-20T08:00:00Z", text: "Wider?"}
+        \\  }
+        \\}
+        \\
+        \\button = frame {
+        \\  left: 100,
+        \\  top: 200,
+        \\  width: 220,
+        \\  height: 64
+        \\
+        \\  thread {
+        \\    comment {by: "mia", at: "2026-12-21T09:14:00Z", text: "Too tall?"}
+        \\  }
+        \\
+        \\  thread fill {
+        \\    comment {by: "mia", at: "2026-12-21T10:02:00Z", text: "Darker?"}
+        \\  }
+        \\}
+        \\
+        \\done = frame {
+        \\  left: 500,
+        \\  top: 200,
+        \\  width: 100,
+        \\  height: 100
+        \\
+        \\  thread {
+        \\    resolved-by: "mia", resolved-at: "2026-12-22T08:30:00Z"
+        \\    comment {by: "mia", at: "2026-12-21T09:00:00Z", text: "Fine now"}
+        \\  }
+        \\}
+        \\
+    ;
+    state.replaceDocument(try @import("storage.zig").open(gpa, text, null), null);
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+
+    // Two open threads on the button, one on the artboard, none on the
+    // layer whose only thread is resolved; each at its top-right corner.
+    const button = state.doc.shapes.items[0];
+    const corner = state.cv.toScreen(.{ .x = button.x + button.w, .y = button.y });
+    const two = t.findText("2").?;
+    try std.testing.expectApproxEqAbs(corner.x, two.x + two.w / 2, 2);
+    try std.testing.expectApproxEqAbs(corner.y, two.y + two.h / 2, 2);
+    const one = t.findText("1").?;
+    const board = state.cv.toScreen(.{ .x = state.doc.width, .y = 0 });
+    try std.testing.expectApproxEqAbs(board.x, one.x + one.w / 2, 2);
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .text => |tx| try std.testing.expect(!std.mem.eql(u8, tx.str, "0")),
+        else => {},
+    };
+
+    // A click selects the layer and opens the inspector at its comments,
+    // without moving or changing anything.
+    try t.clickText("2");
+    t.settle(0.5);
+    try std.testing.expectEqual(button.id, state.doc.primarySelected().?.id);
+    try std.testing.expect(state.inspector_open);
+    try std.testing.expect(t.hasText("Too tall?"));
+    try std.testing.expect(t.hasText("Comment on this layer"));
+    try std.testing.expectEqual(button.x, state.doc.shapes.items[0].x);
+    try std.testing.expect(!state.dirty());
+
+    // The marker on the artboard clears the selection for its threads.
+    try t.clickText("1");
+    t.settle(0.5);
+    try std.testing.expect(state.doc.primarySelected() == null);
+    try std.testing.expect(t.hasText("Wider?"));
+
+    // Resolving the last open thread on a layer takes its marker away.
+    try state.doc.setThreads(document.Document.artboard, &.{});
+    t.settle(0.2);
+    try std.testing.expect(!t.hasText("1"));
+}
