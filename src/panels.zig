@@ -1942,6 +1942,13 @@ test "number fields step with arrows, take commas, refuse junk and clamp sizes" 
     try testing.expectEqual(@as(usize, 1), h.doc.undo_stack.items.len);
     _ = try h.doc.undo();
     try testing.expectEqual(@as(f32, 440), h.doc.find(hill).?.w);
+
+    // Fields show up to two decimals, without trailing zeros.
+    h.doc.find(hill).?.w = 7.499;
+    h.doc.find(hill).?.h = 3.14159;
+    t.settle(0.2);
+    try testing.expect(t.hasText("7.5") and !t.hasText("7.50"));
+    try testing.expect(t.hasText("3.14"));
 }
 
 test "dragging a field's label scrubs its value, ten times faster with Shift" {
