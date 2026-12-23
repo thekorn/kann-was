@@ -346,6 +346,20 @@ test "arcs become cubic curves through the same end points" {
     try testing.expectEqual(Point{ .x = 20, .y = 10 }, last);
     // The middle point is the circle's top, (10, 0).
     try testing.expectApproxEqAbs(@as(f32, 0), top, 1e-4);
+
+    // Radii too small to reach the end grow until they do, as SVG says:
+    // radius 1 between points 20 apart is the same half circle, and
+    // sweep 0 takes it under instead of over.
+    for ([_]struct { []const u8, f32 }{ .{ "M0 10A1 1 0 0 1 20 10", 0 }, .{ "M0 10A1 1 0 0 0 20 10", 20 } }) |case| {
+        var q: Parser = .init(case[0]);
+        _ = try q.next();
+        const first = (try q.next()).?.cubic;
+        const second = (try q.next()).?.cubic;
+        try testing.expectEqual(@as(?Segment, null), try q.next());
+        try testing.expectApproxEqAbs(@as(f32, 10), first.p.x, 1e-4);
+        try testing.expectApproxEqAbs(case[1], first.p.y, 1e-4);
+        try testing.expectEqual(Point{ .x = 20, .y = 10 }, second.p);
+    }
 }
 
 test "malformed path data is refused" {

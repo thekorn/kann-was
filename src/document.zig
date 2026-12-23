@@ -1648,6 +1648,54 @@ fn firstIds(comptime n: usize, d: *const Document) [n]Id {
     return out;
 }
 
+test "nested clipping frames cut to where both clip, with the corners of the one that bounds it" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    _ = try d.insert(.{ .id = 1, .kind = .rect, .name = "Outer", .x = 0, .y = 0, .w = 100, .h = 100, .clip = true, .corner_radius = 10 });
+    // Sticks out of the outer frame: only the shared square clips.
+    _ = try d.insert(.{ .id = 2, .kind = .rect, .name = "Across", .x = 50, .y = 50, .w = 100, .h = 100, .clip = true, .corner_radius = 4, .parent = 1 });
+    _ = try d.insert(.{ .id = 3, .kind = .rect, .name = "In across", .x = 60, .y = 60, .w = 10, .h = 10, .parent = 2 });
+    // Inside it: its own rounded corners clip.
+    _ = try d.insert(.{ .id = 4, .kind = .rect, .name = "Inside", .x = 20, .y = 20, .w = 30, .h = 30, .clip = true, .corner_radius = 6, .parent = 1 });
+    _ = try d.insert(.{ .id = 5, .kind = .rect, .name = "In inside", .x = 25, .y = 25, .w = 5, .h = 5, .parent = 4 });
+    // A frame that doesn't clip passes the outer clip on.
+    _ = try d.insert(.{ .id = 6, .kind = .rect, .name = "Open", .x = 50, .y = 50, .w = 200, .h = 200, .parent = 1 });
+    _ = try d.insert(.{ .id = 7, .kind = .rect, .name = "In open", .x = 60, .y = 60, .w = 10, .h = 10, .parent = 6 });
+    // Wholly outside: nothing of it shows.
+    _ = try d.insert(.{ .id = 8, .kind = .rect, .name = "Outside", .x = 200, .y = 200, .w = 10, .h = 10, .clip = true, .parent = 1 });
+    _ = try d.insert(.{ .id = 9, .kind = .rect, .name = "In outside", .x = 200, .y = 200, .w = 5, .h = 5, .parent = 8 });
+
+    const Clip = Document.Clip;
+    const clips = try d.clips(testing.allocator);
+    defer testing.allocator.free(clips);
+    try testing.expectEqual([9]Id{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, firstIds(9, &d));
+    const outer: Clip = .{ .x = 0, .y = 0, .w = 100, .h = 100, .radius = 10 };
+    try testing.expectEqual(@as(?Clip, null), clips[0]);
+    try testing.expectEqual(@as(?Clip, outer), clips[1]);
+    try testing.expectEqual(@as(?Clip, .{ .x = 50, .y = 50, .w = 50, .h = 50, .radius = 0 }), clips[2]);
+    try testing.expectEqual(@as(?Clip, .{ .x = 20, .y = 20, .w = 30, .h = 30, .radius = 6 }), clips[4]);
+    try testing.expectEqual(@as(?Clip, outer), clips[6]);
+    try testing.expectEqual(@as(f32, 0), clips[8].?.w);
+    try testing.expectEqual(@as(f32, 0), clips[8].?.h);
+}
+
+test "a text's inline mark is the inline layer of that name in its frame" {
+    var d = Document.init(testing.allocator);
+    defer d.deinit();
+    _ = try d.insert(.{ .id = 1, .kind = .rect, .name = "Card", .x = 0, .y = 0, .w = 100, .h = 100 });
+    _ = try d.insert(.{ .id = 2, .kind = .rect, .name = "Other card", .x = 0, .y = 0, .w = 100, .h = 100 });
+    _ = try d.insert(.{ .id = 3, .kind = .text, .name = "Label", .x = 0, .y = 0, .w = 50, .h = 20, .parent = 1 });
+    _ = try d.insert(.{ .id = 4, .kind = .ellipse, .name = "dot", .x = 0, .y = 0, .w = 8, .h = 8, .parent = 2, .@"inline" = true });
+    _ = try d.insert(.{ .id = 5, .kind = .rect, .name = "dot", .x = 0, .y = 0, .w = 8, .h = 8, .parent = 1 });
+    _ = try d.insert(.{ .id = 6, .kind = .text, .name = "dot", .x = 0, .y = 0, .w = 8, .h = 8, .parent = 1, .@"inline" = true });
+    const label = d.find(3).?.*;
+    // In another frame, not inline, or text: none of them is the mark.
+    try testing.expectEqual(@as(?*const Shape, null), d.inlineMark(label, "dot"));
+    _ = try d.insert(.{ .id = 7, .kind = .ellipse, .name = "dot", .x = 0, .y = 0, .w = 12, .h = 8, .parent = 1, .@"inline" = true });
+    try testing.expectEqual(@as(Id, 7), d.inlineMark(label, "dot").?.id);
+    try testing.expectEqual(@as(?*const Shape, null), d.inlineMark(label, "Dot"));
+}
+
 test "selection set operations" {
     var d = Document.init(testing.allocator);
     defer d.deinit();

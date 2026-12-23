@@ -417,7 +417,36 @@ test "radial gradients take sizes, extents and positions, layered first on top" 
     try testing.expectApproxEqAbs(@as(f32, 60), layers[1].ry, 1e-3);
     try testing.expectApproxEqAbs(@as(f32, 105), layers[1].cy, 1e-3);
 
+    // Extents measure from the center to the box's sides and corners: at
+    // (20, 30) in 200 × 100 those are 20 and 180 across, 30 and 70 down.
+    const at = " at 20px 30, #000, #fff)";
+    const Radii = struct { f32, f32 };
+    const cases = [_]struct { []const u8, Radii }{
+        .{ "radial-gradient(farthest-side" ++ at, .{ 180, 70 } },
+        .{ "radial-gradient(circle farthest-side" ++ at, .{ 180, 180 } },
+        .{ "radial-gradient(circle closest-side" ++ at, .{ 20, 20 } },
+        .{ "radial-gradient(closest-corner" ++ at, .{ 20 * std.math.sqrt2, 30 * std.math.sqrt2 } },
+        .{ "radial-gradient(circle closest-corner" ++ at, .{ @sqrt(20.0 * 20 + 30 * 30), @sqrt(20.0 * 20 + 30 * 30) } },
+        .{ "radial-gradient(circle farthest-corner" ++ at, .{ @sqrt(180.0 * 180 + 70 * 70), @sqrt(180.0 * 180 + 70 * 70) } },
+        .{ "radial-gradient(ellipse" ++ at, .{ 180 * std.math.sqrt2, 70 * std.math.sqrt2 } },
+        // One length is a circle; a second percentage is of the height.
+        .{ "radial-gradient(40px at left bottom, #000, #fff)", .{ 40, 40 } },
+        .{ "radial-gradient(10% 10%, #000, #fff)", .{ 20, 10 } },
+    };
+    for (cases) |case| {
+        const g = (try parse(a, case[0], 200, 100))[0];
+        errdefer std.debug.print("{s}: rx {d}, ry {d}\n", .{ case[0], g.rx, g.ry });
+        try testing.expectApproxEqAbs(case[1][0], g.rx, 1e-3);
+        try testing.expectApproxEqAbs(case[1][1], g.ry, 1e-3);
+    }
+    const corner = (try parse(a, "radial-gradient(40px at left bottom, #000, #fff)", 200, 100))[0];
+    try testing.expectEqual(@as(f32, 0), corner.cx);
+    try testing.expectEqual(@as(f32, 100), corner.cy);
+
     try testing.expect(valid(""));
+    try testing.expect(!valid("radial-gradient(1px 2px 3px, #000, #fff)"));
+    try testing.expect(!valid("radial-gradient(circle at 1 2 3, #000, #fff)"));
+    try testing.expect(!valid("radial-gradient(closest-side at 0 0, #000, #fff)"));
     try testing.expect(valid("linear-gradient(123deg, #fff2ed 5%, #e9ecff 92%)"));
     try testing.expect(!valid("linear-gradient(#fff)"));
     try testing.expect(!valid("conic-gradient(#fff, #000)"));
