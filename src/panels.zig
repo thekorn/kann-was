@@ -1283,7 +1283,7 @@ fn toggleIcon(c: *ui.Context, name: []const u8, on: bool, row_hovered: bool, tip
     return hit.clicked;
 }
 
-fn kindIcon(kind: document.Kind) []const u8 {
+pub fn kindIcon(kind: document.Kind) []const u8 {
     return switch (kind) {
         .rect => "square",
         .ellipse => "circle",

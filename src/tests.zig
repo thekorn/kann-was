@@ -18,6 +18,7 @@ test {
     _ = @import("reflow.zig");
     _ = @import("gradient.zig");
     _ = @import("panels.zig");
+    _ = @import("search.zig");
     _ = @import("wasm.zig");
     _ = @import("lsp.zig");
     _ = @import("mcp_tool.zig");
@@ -56,7 +57,7 @@ test "the editor opens on the editable example" {
     try std.testing.expect(!state.dirty());
 }
 
-test "find a layer, inspect it and close both panels without changing the design" {
+test "search for a layer, inspect it and close both panels without changing the design" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();
     var t: ui.Tester = undefined;
@@ -66,7 +67,7 @@ test "find a layer, inspect it and close both panels without changing the design
     try std.testing.expect(!t.hasText("Inspector"));
     const initial = state.cv.zoom;
 
-    try t.clickText("Find a layer…");
+    try t.clickText("Search all pages…");
     t.typeText("sUn");
     t.settle(0.1);
     try std.testing.expect(t.hasText("Sun"));
@@ -77,12 +78,13 @@ test "find a layer, inspect it and close both panels without changing the design
     t.settle(0.4);
     try std.testing.expect(t.hasText("Ellipse"));
     try std.testing.expect(t.hasText("760"));
-    try std.testing.expect(state.cv.zoom < initial);
+    // Going to the layer centered it at the same zoom.
+    try std.testing.expectEqual(initial, state.cv.zoom);
 
     const pan = state.cv.pan;
-    t.move(95, 380);
-    t.scroll(95, 380, 2);
-    t.click(95, 380); // blank space inside Layers, over the canvas
+    t.move(95, 600);
+    t.scroll(95, 600, 2);
+    t.click(95, 600); // blank space inside Layers, over the canvas
     try std.testing.expectEqual(pan, state.cv.pan);
     try std.testing.expectEqualStrings("Sun", state.doc.primarySelected().?.name);
     t.typeText("S"); // GTK can deliver shifted keys as text
@@ -352,6 +354,100 @@ test "pages switch from Layers, keep their own edits and undo, and save and reop
     try std.testing.expectEqualStrings("Components", state.doc.pageName(state.doc.page));
     try std.testing.expectError(error.LastPage, state.deletePage(state.doc.pageId(0)));
     try std.testing.expectEqual(@as(usize, 1), state.doc.pageCount());
+}
+
+test "⌘K finds a layer on any page and goes there without touching the design or undo" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    state.openPath("examples/pages.kw");
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const revision = state.doc.revision;
+    const shapes = state.doc.shapes.items.len;
+    try std.testing.expect(!state.layers_open);
+
+    // Three layers are called "label": the button's own on Components and
+    // one in each instance of it, told apart by page and frame.
+    _ = t.shortcut(.{ .key = 'k', .cmd = true });
+    t.settle(0.1);
+    try std.testing.expect(state.search.open);
+    t.typeText("label");
+    t.settle(0.1);
+    for ([_][]const u8{ "in button", "in submit", "in start", "Components", "Sign in", "Welcome" }) |text| try std.testing.expect(t.hasText(text));
+    t.key(.down);
+    t.key(.down);
+    t.key(.enter);
+    t.settle(0.4);
+    try std.testing.expect(!state.search.open);
+    try std.testing.expectEqual(@as(usize, 1), state.doc.page);
+    const label = state.doc.primarySelected().?;
+    try std.testing.expectEqualStrings("label", label.name);
+    try std.testing.expectEqualStrings("start", state.doc.find(label.parent.?).?.name);
+    try std.testing.expectEqual(@as(usize, 1), state.doc.selection.items.len);
+    // Centered between the panels, with its row shown in Layers.
+    try std.testing.expect(state.layers_open);
+    const r = onScreen(&state, label.id);
+    try std.testing.expectApproxEqAbs(state.workspace.x + state.workspace.w / 2, r.x + r.w / 2, 0.5);
+    try std.testing.expectApproxEqAbs(state.workspace.h / 2, r.y + r.h / 2, 0.5);
+    const row = t.findText("label").?;
+    try std.testing.expect(row.x < @import("theme.zig").layers_width);
+    try std.testing.expectEqual(revision, state.doc.revision);
+    try std.testing.expect(!state.doc.canUndo());
+    try std.testing.expectEqual(@as(usize, 0), state.doc.pages.items[0].parked.undo_stack.items.len);
+
+    // Escape, or a click outside, closes the search and changes nothing.
+    const pan = state.cv.pan;
+    _ = t.shortcut(.{ .key = 'k', .cmd = true });
+    t.typeText("hint");
+    t.settle(0.1);
+    t.key(.escape);
+    t.settle(0.1);
+    try std.testing.expect(!state.search.open);
+    try std.testing.expectEqual(label.id, state.doc.primarySelected().?.id);
+    try t.clickText("Search all pages…");
+    t.typeText("hint");
+    t.settle(0.1);
+    t.click(state.workspace.x + 200, 600);
+    t.settle(0.1);
+    try std.testing.expect(!state.search.open);
+    try std.testing.expectEqual(@as(usize, 1), state.doc.page);
+    try std.testing.expectEqual(label.id, state.doc.primarySelected().?.id);
+    try std.testing.expectEqual(pan, state.cv.pan);
+
+    // The two "hint"s on Sign in name the field each is in; the top one
+    // comes first, and Return goes back to Sign in for it.
+    _ = t.shortcut(.{ .key = 'k', .cmd = true });
+    t.typeText("hint");
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("in password") and t.hasText("in email"));
+    t.key(.enter);
+    t.settle(0.4);
+    try std.testing.expectEqual(@as(usize, 0), state.doc.page);
+    const hint = state.doc.primarySelected().?;
+    try std.testing.expectEqualStrings("hint", hint.name);
+    try std.testing.expectEqualStrings("password", state.doc.find(hint.parent.?).?.name);
+    try std.testing.expectEqual(revision, state.doc.revision);
+    try std.testing.expectEqual(shapes, state.doc.shapes.items.len);
+    try std.testing.expect(!state.doc.canUndo());
+    try std.testing.expect(!state.dirty());
+}
+
+test "the search names instances of imported components nested in a frame" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    state.openPath("examples/dialog.kw");
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    _ = t.shortcut(.{ .key = 'k', .cmd = true });
+    t.typeText("Button.button");
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Instance of Button.button"));
+    try std.testing.expect(t.hasText("in dialog"));
+    t.key(.enter);
+    t.settle(0.3);
+    try std.testing.expectEqual(try named(&state, "discard"), state.doc.primarySelected().?.id);
 }
 
 test "a design that imports files opens and switches modes in the editor" {
@@ -827,7 +923,7 @@ test "in a narrow window opening one side panel closes the other" {
     _ = t.shortcut(.{ .key = 's', .shift = true });
     t.settle(0.4);
     try std.testing.expect(state.layers_open and !state.inspector_open);
-    try std.testing.expect(t.hasText("Find a layer…") or t.hasText("Sun"));
+    try std.testing.expect(t.hasText("Search all pages…") or t.hasText("Sun"));
 }
 
 test "shift-click in the layer list selects a range; the add key toggles one" {
@@ -878,7 +974,7 @@ test "the home button and the zoom percentage fit the artboard again" {
     try std.testing.expectApproxEqAbs(fit, state.cv.zoom, 1e-4);
 }
 
-test "clicking a status message clears it and opens the layer search" {
+test "clicking a status message clears it and opens the search" {
     var state = try App.init(gpa, std.testing.io);
     defer state.deinit();
     var t: ui.Tester = undefined;
@@ -899,7 +995,7 @@ test "clicking a status message clears it and opens the layer search" {
     t.click(r.x + 4, r.y + r.h / 2);
     t.settle(0.2);
     try std.testing.expectEqual(0, state.status_len);
-    try std.testing.expect(state.layers_open);
+    try std.testing.expect(state.search.open);
     t.typeText("moon"); // the search has the keyboard
     t.settle(0.2);
     try std.testing.expect(t.hasText("Moon"));
