@@ -267,7 +267,7 @@ fn deletePage(app: *App, arena: Allocator, args: json.Value) Allocator.Error!Res
     const title = try arena.print("Delete the page \u{201C}{s}\u{201D}?", .{app.doc.pageName(i)});
     app.modal = true;
     // The safe answer comes first: a dialog that can't show returns it.
-    const answer = nanoui.dialog.message(.{
+    const answer = app.dialogs.message(.{
         .title = title,
         .detail = "An agent wants to delete this page. Its layers and comments go with it, and this can't be undone.",
         .kind = .warning,
@@ -390,7 +390,7 @@ fn mayDiscard(app: *App, arena: Allocator, args: json.Value, what: []const u8) A
     app.modal = true;
     defer app.modal = false;
     // The safe answer comes first: a dialog that can't show returns it.
-    const answer = nanoui.dialog.message(.{
+    const answer = app.dialogs.message(.{
         .title = "Discard unsaved changes?",
         .detail = detail,
         .kind = .warning,

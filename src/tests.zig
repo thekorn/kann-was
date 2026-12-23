@@ -1241,6 +1241,189 @@ test "Changes says why a design can't be committed and offers to track a folder 
     try std.testing.expect(t.hasText("Couldn't commit: .gitignore excludes this design"));
 }
 
+// ---- file actions -------------------------------------------------------------
+
+const nanoui = @import("nanoui");
+
+/// answers the system dialogs in place of the user: the path the next
+/// open and save dialogs choose (null cancels), the button every message
+/// box gets, and what the app asked.
+const answers = struct {
+    var open_path: ?[]const u8 = null;
+    var save_path: ?[]const u8 = null;
+    var button: usize = 0;
+    var messages: usize = 0;
+    var saves: usize = 0;
+    var title_buf: [200]u8 = undefined;
+    var title: []const u8 = "";
+    var name_buf: [200]u8 = undefined;
+    var name: []const u8 = "";
+
+    const dialogs: @import("app.zig").Dialogs = .{ .open = openPicked, .save = saveAt, .message = answer };
+
+    fn reset() void {
+        open_path = null;
+        save_path = null;
+        button = 0;
+        messages = 0;
+        saves = 0;
+        title = "";
+        name = "";
+    }
+
+    fn Ret(comptime f: anytype) type {
+        return @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+    }
+
+    fn openPicked(a: std.mem.Allocator, _: nanoui.dialog.OpenOptions) Ret(nanoui.dialog.open) {
+        const p = open_path orelse return null;
+        const list = a.alloc([]u8, 1) catch @panic("OOM");
+        list[0] = a.dupe(u8, p) catch @panic("OOM");
+        return list;
+    }
+
+    fn saveAt(a: std.mem.Allocator, opts: nanoui.dialog.SaveOptions) Ret(nanoui.dialog.save) {
+        saves += 1;
+        name = std.mem.print(&name_buf, "{s}", .{opts.name}) catch unreachable;
+        const p = save_path orelse return null;
+        return a.dupe(u8, p) catch @panic("OOM");
+    }
+
+    fn answer(opts: nanoui.dialog.MessageOptions) nanoui.dialog.MessageResult {
+        messages += 1;
+        title = std.mem.print(&title_buf, "{s}", .{opts.title}) catch unreachable;
+        return .{ .button = button };
+    }
+};
+
+fn status(state: *const App) []const u8 {
+    return state.status_buf[0..state.status_len];
+}
+
+test "file actions ask through the system dialogs and do what the user answered" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bufs: [4][256]u8 = undefined;
+    const design = try std.mem.print(&bufs[0], ".zig-cache/tmp/{s}/poster.kw", .{tmp.sub_path});
+    const svg_path = try std.mem.print(&bufs[1], ".zig-cache/tmp/{s}/poster.svg", .{tmp.sub_path});
+    const legacy = try std.mem.print(&bufs[2], ".zig-cache/tmp/{s}/old.kannwas", .{tmp.sub_path});
+
+    var state = try App.init(gpa, io);
+    defer state.deinit();
+    state.dialogs = answers.dialogs;
+    answers.reset();
+
+    // Save without a file asks where, suggesting the design's name.
+    answers.save_path = design;
+    state.perform(.save);
+    try std.testing.expectEqualStrings("Untitled.kw", answers.name);
+    try std.testing.expectEqualStrings(design, state.path.?);
+    try std.testing.expect(!state.dirty());
+    // With a file, Save writes it without asking; cancelling Save As keeps it.
+    _ = try state.doc.addShape(.rect, 1, 2, 3, 4);
+    state.perform(.save);
+    try std.testing.expectEqual(@as(usize, 1), answers.saves);
+    try std.testing.expect(!state.dirty());
+    answers.save_path = null;
+    state.perform(.save_as);
+    try std.testing.expectEqualStrings("poster.kw", answers.name);
+    try std.testing.expectEqualStrings(design, state.path.?);
+
+    // Export SVG suggests the design's name with .svg and writes there.
+    answers.save_path = svg_path;
+    state.perform(.export_svg);
+    try std.testing.expectEqualStrings("poster.svg", answers.name);
+    try std.testing.expectEqualStrings("Exported poster.svg", status(&state));
+    const svg_text = try tmp.dir.readFileAlloc(io, "poster.svg", gpa, .unlimited);
+    defer gpa.free(svg_text);
+    try std.testing.expect(std.mem.startsWith(u8, svg_text, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg "));
+
+    // New with unsaved edits asks first; Cancel keeps them, Discard doesn't.
+    _ = try state.doc.addShape(.ellipse, 5, 6, 7, 8);
+    const shapes = state.doc.shapes.items.len;
+    answers.button = 1;
+    state.perform(.new);
+    try std.testing.expectEqualStrings("Discard unsaved changes?", answers.title);
+    try std.testing.expectEqual(shapes, state.doc.shapes.items.len);
+    try std.testing.expect(state.dirty());
+    answers.button = 0;
+    state.perform(.new);
+    try std.testing.expectEqualStrings("New design", status(&state));
+    try std.testing.expectEqual(@as(?[]const u8, null), state.path);
+    try std.testing.expectEqual(@as(usize, 0), state.doc.shapes.items.len);
+
+    // Open reads what the user picks; cancelling changes nothing.
+    const asked = answers.messages;
+    state.perform(.open);
+    try std.testing.expectEqual(@as(?[]const u8, null), state.path);
+    try std.testing.expectEqual(asked, answers.messages); // nothing unsaved to ask about
+    answers.open_path = design;
+    state.perform(.open);
+    try std.testing.expectEqualStrings(design, state.path.?);
+    try std.testing.expectEqual(shapes - 1, state.doc.shapes.items.len);
+
+    // A design saved as .kannwas keeps that extension when saved again.
+    state.saveTo(legacy);
+    answers.save_path = null;
+    state.perform(.save_as);
+    try std.testing.expectEqualStrings("old.kannwas", answers.name);
+
+    // A Figma file imports with its notes in a dialog, and saves under its name.
+    answers.open_path = "examples/figma-sample.fig";
+    state.perform(.open);
+    try std.testing.expectEqualStrings("Imported figma-sample.fig", answers.title);
+    try std.testing.expect(std.mem.startsWith(u8, status(&state), "Imported figma-sample.fig."));
+    state.perform(.save_as);
+    try std.testing.expectEqualStrings("figma-sample.kw", answers.name);
+
+    // Deleting a page asks, naming it; Cancel keeps it.
+    answers.button = 0;
+    answers.open_path = "examples/pages.kw";
+    state.perform(.open); // the import is unsaved: Discard
+    try std.testing.expectEqual(@as(usize, 3), state.doc.pageCount());
+    state.page_to_remove = state.doc.pageId(1);
+    answers.button = 1;
+    state.perform(.remove_page);
+    try std.testing.expectEqualStrings("Delete the page “Welcome”?", answers.title);
+    try std.testing.expectEqual(@as(usize, 3), state.doc.pageCount());
+    answers.button = 0;
+    state.perform(.remove_page);
+    try std.testing.expectEqual(@as(usize, 2), state.doc.pageCount());
+    try std.testing.expectEqualStrings("Deleted Welcome", status(&state));
+}
+
+test "start tracking asks before it makes a repository for the design's folder" {
+    const io = std.testing.io;
+    var state = try App.init(gpa, io);
+    defer state.deinit();
+    state.dialogs = answers.dialogs;
+    answers.reset();
+    // Without a file there's no folder to track.
+    state.perform(.start_tracking);
+    try std.testing.expectEqual(@as(usize, 0), answers.messages);
+
+    var bytes: [8]u8 = undefined;
+    io.random(&bytes);
+    var root_buf: [64]u8 = undefined;
+    const root = try std.mem.print(&root_buf, "/tmp/kann-was-track-{s}", .{&std.fmt.bytesToHex(bytes, .lower)});
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var buf: [128]u8 = undefined;
+    state.saveTo(try std.mem.print(&buf, "{s}/poster.kw", .{root}));
+    if (state.changes.status.?.state == .no_git) return error.SkipZigTest;
+    try std.testing.expectEqual(.outside_repo, state.changes.status.?.state);
+
+    answers.button = 0; // Cancel
+    state.perform(.start_tracking);
+    try std.testing.expectEqualStrings("Start tracking this folder with git?", answers.title);
+    try std.testing.expectEqual(.outside_repo, state.changes.status.?.state);
+    answers.button = 1;
+    state.perform(.start_tracking);
+    try std.testing.expectEqual(.untracked, state.changes.status.?.state);
+    try std.testing.expect(std.mem.startsWith(u8, status(&state), "Tracking kann-was-track-"));
+}
+
 // ---- AI chat ------------------------------------------------------------------
 
 const openai = @import("openai.zig");

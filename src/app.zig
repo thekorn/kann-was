@@ -28,6 +28,14 @@ const Vec2 = canvas.Vec2;
 /// between frames.
 pub const Action = enum { new, open, save, save_as, export_svg, commit, start_tracking, remove_page };
 
+/// The system dialogs that ask the user: those of nanoui, unless a test answers
+/// for the user.
+pub const Dialogs = struct {
+    open: *const @TypeOf(nanoui.dialog.open) = nanoui.dialog.open,
+    save: *const @TypeOf(nanoui.dialog.save) = nanoui.dialog.save,
+    message: *const @TypeOf(nanoui.dialog.message) = nanoui.dialog.message,
+};
+
 pub const App = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -35,6 +43,7 @@ pub const App = struct {
     /// precompiled runtime on macOS, `io` can't read a child process's output.
     git_io: std.Io,
     window: ?*nanoui.Window = null,
+    dialogs: Dialogs = .{},
 
     doc: Document,
     /// The authored structure of the design, which saving writes back.
@@ -866,7 +875,7 @@ pub const App = struct {
         const i = s.doc.pageIndex(id) orelse return;
         if (s.doc.pageCount() < 2) return;
         var title_buf: [160]u8 = undefined;
-        const r = nanoui.dialog.message(.{
+        const r = s.dialogs.message(.{
             .title = std.mem.print(&title_buf, "Delete the page “{s}”?", .{s.doc.pageName(i)}) catch "Delete this page?",
             .detail = "Its layers and comments go with it, and this can't be undone. The file keeps it until you save.",
             .kind = .warning,
@@ -937,7 +946,9 @@ pub const App = struct {
         s.setStatus("Showing {s}", .{if (name.len == 0) "the default mode" else name});
     }
 
-    fn perform(s: *App, a: Action) void {
+    /// Runs the file action `a` now, dialogs and all; `request` runs it
+    /// after the frame.
+    pub fn perform(s: *App, a: Action) void {
         switch (a) {
 
             .new => {
@@ -948,7 +959,7 @@ pub const App = struct {
             },
             .open => {
                 if (!s.confirmDiscard()) return;
-                const paths = nanoui.dialog.open(s.gpa, .{
+                const paths = s.dialogs.open(s.gpa, .{
                     .title = "Open Design",
                     .filters = &.{
                         .{ .name = "Designs", .extensions = &(storage.dialog_extensions ++ .{fig_import.extension[1..]}) },
@@ -970,7 +981,7 @@ pub const App = struct {
                 // A design saved as .kannwas keeps that extension; others get .kw.
                 const ext = if (s.path != null and std.mem.endsWith(u8, s.path.?, storage.legacy_extension)) storage.legacy_extension else storage.extension;
                 const name = std.mem.print(&name_buf, "{s}{s}", .{ stem(s.fileName()), ext }) catch "Untitled" ++ storage.extension;
-                const path = (nanoui.dialog.save(s.gpa, .{
+                const path = (s.dialogs.save(s.gpa, .{
                     .title = "Save Design",
                     .name = name,
                     .filters = &.{.{ .name = "kann-was design", .extensions = &storage.dialog_extensions }},
@@ -981,7 +992,7 @@ pub const App = struct {
             .export_svg => {
                 var name_buf: [128]u8 = undefined;
                 const name = std.mem.print(&name_buf, "{s}.svg", .{stem(s.fileName())}) catch "Untitled.svg";
-                const path = (nanoui.dialog.save(s.gpa, .{
+                const path = (s.dialogs.save(s.gpa, .{
                     .title = "Export SVG",
                     .name = name,
                     .filters = &.{.{ .name = "SVG image", .extensions = &.{"svg"} }},
@@ -995,7 +1006,7 @@ pub const App = struct {
                 const path = s.path orelse return;
                 const folder = std.Io.Dir.path.dirname(path) orelse ".";
                 var detail_buf: [400]u8 = undefined;
-                const r = nanoui.dialog.message(.{
+                const r = s.dialogs.message(.{
                     .title = "Start tracking this folder with git?",
                     .detail = std.mem.print(&detail_buf, "kann-was creates a git repository in {s}. Nothing is added or committed until you commit.", .{folder}) catch "kann-was creates a git repository in the design's folder.",
                     .buttons = &.{ "Cancel", "Start Tracking" },
@@ -1030,7 +1041,7 @@ pub const App = struct {
 
     fn confirmDiscard(s: *App) bool {
         if (!s.dirty()) return true;
-        const r = nanoui.dialog.message(.{
+        const r = s.dialogs.message(.{
             .title = "Discard unsaved changes?",
             .detail = "Your changes to this design will be lost.",
             .kind = .warning,
@@ -1137,7 +1148,7 @@ pub const App = struct {
         detail.writer.writeAll(" Save it as a kann-was design; the Figma file stays unchanged.\n\n") catch return;
         im.report.writeNotes(&detail.writer) catch return;
         var title_buf: [160]u8 = undefined;
-        _ = nanoui.dialog.message(.{
+        _ = s.dialogs.message(.{
             .title = std.mem.print(&title_buf, "Imported {s}", .{name}) catch "Imported a Figma file",
             .detail = std.mem.trimEnd(u8, detail.written(), "\n"),
         });
