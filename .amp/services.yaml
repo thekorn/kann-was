@@ -3,7 +3,7 @@
 # on each start, as `just run-web` does.
 services:
   web:
-    command: zig build web && python3 -m http.server "$PORT" -d zig-out/web
+    command: zig build web && python3 tools/serve-web.py "$PORT" zig-out/web
     portal:
       title: Web editor
       description: Open a .kw with the folder button; Shift+S shows pages and layers.

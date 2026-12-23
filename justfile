@@ -36,7 +36,7 @@ bench design *args:
 # Build the web editor and serve it at http://localhost:<port>
 run-web port="8000":
     zig build web
-    python3 -m http.server {{ port }} -d zig-out/web
+    python3 tools/serve-web.py {{ port }} zig-out/web
 
 # Build the Zed extension and stage it for "zed: install dev extension", by default in zig-out/zed-kannwas
 zed-extension dir="":
