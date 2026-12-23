@@ -6,7 +6,8 @@
 //! and times the whole frame (the view built, laid out and painted into
 //! GPU instances) and, with `--render`, drawing it to pixels too;
 //! `zoom-rest` times only the first frames after each short zoom, once
-//! the canvas rests and is painted exactly. It
+//! the canvas rests and is painted exactly; `zoom-in` only zooms in, and
+//! its `--snap` shows the frame while it still moves, not once it rests. It
 //! prints the median, 95th percentile and worst frame per scenario, and
 //! with `--json FILE` writes them for a later `--compare FILE` to set the
 //! new numbers beside.
@@ -28,7 +29,8 @@ const usage =
     \\  --render         also draw each frame to pixels (GPU or CPU)
     \\  --only NAME      run only the scenarios whose names contain NAME
     \\  --json FILE      write the results as JSON
-    \\  --snap DIR       write each scenario's last frame to DIR/NAME.png
+    \\  --snap DIR       write each scenario's last frame to DIR/NAME.png,
+    \\                   once the canvas rests (zoom-in: while it zooms)
     \\  --compare FILE   print these results beside an earlier --json run
     \\
 ;
@@ -59,6 +61,9 @@ const Scenario = struct {
     /// comes to rest, not the frames that move it: `step` is then a
     /// gesture's frame, and is called until the canvas rests.
     rest: bool = false,
+    /// `--snap` shows the last frame as it was drawn while moving, not
+    /// painted again once the canvas rests.
+    snap_moving: bool = false,
 };
 
 const scenarios = [_]Scenario{
@@ -68,6 +73,7 @@ const scenarios = [_]Scenario{
     .{ .name = "pan-100", .about = "pan at 100%", .zoom = 1, .step = pan },
     .{ .name = "pan-300", .about = "pan at 300%", .zoom = 3, .step = pan },
     .{ .name = "zoom-rest", .about = "first frames once a short zoom rests", .zoom = null, .step = zoomGesture, .rest = true },
+    .{ .name = "zoom-in", .about = "zoom in 4x from fit, snapped while moving", .zoom = null, .step = zoomIn, .snap_moving = true },
 };
 
 /// Frames timed after each gesture of a `rest` scenario: the first, which
@@ -88,6 +94,11 @@ fn pan(cv: *canvas.Canvas, _: canvas.Vec2, i: usize, _: usize) void {
 /// In by 4% a frame for the first half, then back out.
 fn zoomInOut(cv: *canvas.Canvas, center: canvas.Vec2, i: usize, n: usize) void {
     cv.zoomAt(center, if (i < n / 2) 1.04 else 1.0 / 1.04);
+}
+
+/// In to 4 times the zoom it starts at, evenly over the `n` frames.
+fn zoomIn(cv: *canvas.Canvas, center: canvas.Vec2, _: usize, n: usize) void {
+    cv.zoomAt(center, std.math.pow(f32, 4, 1 / @as(f32, @floatFromInt(n))));
 }
 
 /// A gesture of 5 frames, 2% each: in for the first half of the gestures,
@@ -238,8 +249,8 @@ pub fn main(init: std.process.Init) !void {
         };
         try results.append(arena, r);
         if (opts.snap) |dir| {
-            // As it rests: painted exactly.
-            t.advance(0.3);
+            // As it rests, painted exactly, unless it shows the moving frame.
+            if (!sc.snap_moving) t.advance(0.3);
             std.Io.Dir.cwd().createDirPath(io, dir) catch {};
             try t.screenshot(try arena.print("{s}/{s}.png", .{ dir, sc.name }));
         }
