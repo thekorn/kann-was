@@ -176,6 +176,11 @@ pub const Shape = struct {
     visible: bool = true,
     /// Locked shapes are drawn but not hit, so the canvas cannot grab them.
     locked: bool = false,
+    /// For a layer read from a v2 file that places a component: the
+    /// component it shows, as the file names it, such as "danger" or
+    /// "Button.danger"; "" otherwise. Switching an instance to another
+    /// variant changes it, so undo and redo carry the switch along.
+    component: []const u8 = "",
     /// The frame or instance this shape belongs to, or null at the top
     /// level. Positions stay absolute; `moveBy` and `moveSelectionBy` carry
     /// descendants along with their parent.
@@ -227,7 +232,7 @@ pub const Shape = struct {
     }
 
     /// The strings a shape owns. `image` is shared (`Document.images`).
-    pub const strings = [_][]const u8{ "name", "text", "font_family", "path", "gradient" };
+    pub const strings = [_][]const u8{ "name", "text", "font_family", "path", "gradient", "component" };
 
     fn clone(s: Shape, gpa: Allocator) Allocator.Error!Shape {
         var c = s;
@@ -1062,6 +1067,22 @@ pub const Document = struct {
         if (d.indexOf(id) == null) return error.UnknownShape;
         try d.record();
         return d.find(id).?;
+    }
+
+    /// Replaces every field of shape `id` with `template`'s, keeping its id
+    /// and parent. Strings are copied.
+    pub fn replace(d: *Document, id: Id, template: Shape) Error!void {
+        if (d.indexOf(id) == null) return error.UnknownShape;
+        var s = template;
+        s.image = try d.internImage(s.image);
+        s = try s.clone(d.gpa);
+        errdefer s.deinit(d.gpa);
+        try d.record();
+        const slot = d.find(id).?;
+        s.id = id;
+        s.parent = slot.parent;
+        slot.deinit(d.gpa);
+        slot.* = s;
     }
 
     pub fn setName(d: *Document, id: Id, name: []const u8) Error!void {

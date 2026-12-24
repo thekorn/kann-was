@@ -900,7 +900,9 @@ fn expectSameVisible(a: *const Document, b: *const Document) !void {
     try testing.expectEqual(lists[0].items.len, lists[1].items.len);
     for (lists[0].items, lists[1].items) |x, y| {
         errdefer std.debug.print("layer \"{s}\" differs\n", .{x.name});
-        inline for (document.Shape.strings ++ .{"image"}) |f| try testing.expectEqualStrings(@field(x, f), @field(y, f));
+        // A copy of an instance still names its component until it is
+        // read back as the plain layer it saves as; that draws nothing.
+        inline for (document.Shape.strings ++ .{"image"}) |f| if (comptime !std.mem.eql(u8, f, "component")) try testing.expectEqualStrings(@field(x, f), @field(y, f));
         try testing.expectApproxEqAbs(x.x, y.x, 1e-2);
         try testing.expectApproxEqAbs(x.y, y.y, 1e-2);
         var xs = x;

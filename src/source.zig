@@ -1446,9 +1446,25 @@ const Resolver = struct {
         }
         try r.checkThreads(head, kind);
 
-        // Children: the deepest base's declarations first, then each more
-        // specific node's overrides in front of the chain they override.
-        const Child = struct { name: []const u8, chain: std.ArrayList(*Node) };
+        const kids = try r.kidChains(chain);
+        const e = try r.a.create(Entry);
+        e.* = .{ .head = head, .chain = chain, .kind = kind.?, .top = top };
+        head.entry = e;
+        const children = try r.a.alloc(*Entry, kids.len);
+        for (kids, children) |*k, *c| c.* = try r.expand(k.chain.items, top);
+        e.children = children;
+        return e;
+    }
+
+    const Child = struct { name: []const u8, chain: std.ArrayList(*Node) };
+
+    /// The chains of the children of the layer `chain` draws: the deepest
+    /// base's declarations first, then each more specific node's overrides
+    /// in front of the chain they override. Creates an empty override node
+    /// in the head for each child that has none, so each has a node for
+    /// its edits.
+    fn kidChains(r: *Resolver, chain: []*Node) (Error || Allocator.Error)![]Child {
+        const head = chain[0];
         var kids: std.ArrayList(Child) = .empty;
         var i = chain.len;
         while (i > 0) {
@@ -1475,14 +1491,30 @@ const Resolver = struct {
             try k.chain.insert(r.a, 0, o);
         };
         for (kids.items) |*k| try r.withVariant(&k.chain);
+        return kids.items;
+    }
 
-        const e = try r.a.create(Entry);
-        e.* = .{ .head = head, .chain = chain, .kind = kind.?, .top = top };
-        head.entry = e;
-        const children = try r.a.alloc(*Entry, kids.items.len);
-        for (kids.items, children) |*k, *c| c.* = try r.expand(k.chain.items, top);
-        e.children = children;
-        return e;
+    /// Rebuilds the chains of `e` and the layers inside it from `chain`,
+    /// after a layer changed what it builds on, and remakes the baseline
+    /// of each layer whose chain changed. Adds those layers to `changed`
+    /// with their baselines from before.
+    fn rebuild(r: *Resolver, e: *Entry, chain: []*Node, px: f32, py: f32, changed: *std.ArrayList(Rebased)) (Error || Allocator.Error)!void {
+        if (!std.mem.eql(*Node, e.chain, chain)) {
+            e.chain = chain;
+            const old = e.base;
+            var s = shapeOf(e, px, py);
+            s.id = old.id;
+            s.parent = old.parent;
+            s.x = old.x;
+            s.y = old.y;
+            s.component = try shownComponent(r.a, e);
+            e.base = try keepStrings(r.a, old, s);
+            try changed.append(r.a, .{ .entry = e, .old = old });
+        }
+        for (try r.kidChains(chain)) |k| for (e.children) |c| if (c.head == k.chain.items[0]) {
+            try r.rebuild(c, k.chain.items, e.base.x, e.base.y, changed);
+            break;
+        };
     }
 
     /// Applies the most specific `@with-variant` among the overrides in
@@ -1685,6 +1717,7 @@ pub fn isImageUrl(s: []const u8) bool {
 
 fn addShapes(r: *Resolver, doc: *Document, e: *Entry, parent: ?Id, px: f32, py: f32) (Error || Allocator.Error)!void {
     var s = shapeOf(e, px, py);
+    s.component = try shownComponent(r.a, e);
     // Frames carry their children and instances their parts when moved.
     s.parent = parent;
     try checkShape(r, e, s);
@@ -2466,6 +2499,11 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
     for (shapes.items, 0..) |s, i| m.at.putAssumeCapacity(s.id, i);
 
     try m.syncPages();
+    // Undo or redo may have taken a variant switch back or brought it again.
+    bindShown(src, shapes.items) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => unreachable, // the layers it binds were read
+    };
     for (shapes.items) |s| try m.addLayer(s);
     if (m.pages.len == 0) {
         const have = src.artboard();
@@ -2748,6 +2786,203 @@ fn printBody(w: *Io.Writer, n: *Node, o: ?*Out, indent: usize, header: []const u
     try printComments(w, n.trailing, indent + 2);
     try w.splatByteAll(' ', indent);
     try w.writeAll("}\n");
+}
+
+// ---- switching variants ------------------------------------------------
+
+/// A layer whose chain changed, with its baseline from before.
+const Rebased = struct { entry: *Entry, old: Shape };
+
+/// Where the declaration sits in `e`'s chain, after the overrides of the
+/// instances it is part of.
+fn declAt(e: *const Entry) usize {
+    for (e.chain, 0..) |n, i| if (n.kind != null) return i;
+    unreachable;
+}
+
+/// The component `e` shows, as its head's file names it: the one its
+/// declaration builds on, or the variant an override picks instead; ""
+/// for none, or one that file cannot name.
+fn shownComponent(a: Allocator, e: *const Entry) Allocator.Error![]const u8 {
+    const at = declAt(e);
+    if (at + 1 >= e.chain.len) return "";
+    return try nameIn(a, e.head.file, e.chain[at + 1]) orelse "";
+}
+
+/// How file `f` names layer `n`: by its own name in its own file, else as
+/// `Alias.name` or `name` through an import of `n`'s file; null when `f`
+/// cannot name it.
+fn nameIn(a: Allocator, f: *File, n: *Node) Allocator.Error!?[]const u8 {
+    if (n.file == f) return n.name;
+    if (!shared(n)) return null;
+    for (f.items.items) |it| if (it == .import and it.import.file == n.file) {
+        if (it.import.alias.len == 0) return n.name;
+        return try std.mem.concat(a, u8, &.{ it.import.alias, ".", n.name });
+    };
+    return null;
+}
+
+/// The members of `n`'s variant family: its base first, then each
+/// variant after the layer that lists it, in the order listed.
+fn family(a: Allocator, n: *Node) Allocator.Error![]*Node {
+    var out: std.ArrayList(*Node) = .empty;
+    try out.append(a, familyRoot(n));
+    var i: usize = 0;
+    while (i < out.items.len) : (i += 1) {
+        const m = out.items[i];
+        var at = i + 1;
+        for (m.variants) |name| {
+            const v = m.file.findTop(name).?.layer;
+            try out.insert(a, at, v);
+            at += 1;
+        }
+    }
+    return out.items;
+}
+
+/// Makes `e` show `target`, which its head's file names `name`: an
+/// instance builds on it, and a part of an instance picks it with
+/// `@with-variant`, which goes again when it picks what the part's
+/// declaration builds on anyway.
+fn rebind(e: *Entry, target: *Node, name: []const u8) void {
+    const head = e.head;
+    if (head.kind != null) {
+        head.base = name;
+        head.base_node = target;
+        return;
+    }
+    const at = declAt(e);
+    const picked = for (e.chain[1..at]) |n| {
+        if (n.with_variant != null) break true;
+    } else false;
+    if (e.chain[at].base_node == target and !picked) {
+        head.with_variant = null;
+        head.with_variant_node = null;
+    } else {
+        head.with_variant = name;
+        head.with_variant_node = target;
+    }
+}
+
+/// Rebuilds every chain of the design's own layers after `rebind`, and
+/// returns the layers whose chain changed.
+fn rebuildChains(src: *Source) (Error || Allocator.Error)![]Rebased {
+    var r: Resolver = .{ .src = src, .a = src.arena(), .diag = null, .file = &src.root };
+    var changed: std.ArrayList(Rebased) = .empty;
+    for (src.root.items.items) |it| if (it == .layer) if (it.layer.entry) |e| {
+        var chain: std.ArrayList(*Node) = .empty;
+        try r.chainOf(it.layer, &chain);
+        try r.rebuild(e, chain.items, 0, 0, &changed);
+    };
+    return changed.items;
+}
+
+/// Binds each layer to the component its shape in `shapes` shows, where
+/// undo or redo took a switch back or brought it again since the source
+/// last saw it.
+fn bindShown(src: *Source, shapes: []const Shape) (Error || Allocator.Error)!void {
+    var any = false;
+    for (shapes) |s| {
+        const e = src.entries.get(s.id) orelse continue;
+        if (s.component.len == 0 or std.mem.eql(u8, s.component, e.base.component)) continue;
+        const target = e.head.file.layer(s.component) orelse continue;
+        rebind(e, target, try src.arena().dupe(u8, s.component));
+        any = true;
+    }
+    if (any) _ = try rebuildChains(src);
+}
+
+/// The variants instance `id` can show, by how the design names them, and
+/// the one it shows; null when it is no instance, or a variant's own
+/// layer, or its component has no variants.
+pub const Variants = struct { names: []const []const u8, current: ?usize };
+
+pub fn variantChoices(src: *Source, a: Allocator, id: Id) Allocator.Error!?Variants {
+    const e = src.entries.get(id) orelse return null;
+    const head = e.head;
+    if (head.file != &src.root or head.variant_of != null) return null;
+    const at = declAt(e);
+    if (at + 1 >= e.chain.len) return null;
+    const shown = e.chain[at + 1];
+    const members = try family(a, shown);
+    if (members.len < 2) return null;
+    var names: std.ArrayList([]const u8) = .empty;
+    var current: ?usize = null;
+    for (members) |m| {
+        const name = try nameIn(a, head.file, m) orelse continue;
+        if (m == shown) current = names.items.len;
+        try names.append(a, name);
+    }
+    if (names.items.len < 2) return null;
+    return .{ .names = names.items, .current = current };
+}
+
+/// Switches instance `id` to `name`, one of its `variantChoices`, as one
+/// undo step. The instance and its parts, and the layers on the page shown
+/// that build on them, take the variant's values, except those the user
+/// changed since the last save. Returns false when `name` is not a choice.
+pub fn switchVariant(src: *Source, doc: *Document, id: Id, name: []const u8) (Error || Allocator.Error)!bool {
+    var tmp_state: std.heap.ArenaAllocator = .init(src.arena_state.child_allocator);
+    defer tmp_state.deinit();
+    const tmp = tmp_state.allocator();
+    const choices = try variantChoices(src, tmp, id) orelse return false;
+    for (choices.names) |n| {
+        if (std.mem.eql(u8, n, name)) break;
+    } else return false;
+
+    var all: std.ArrayList(Shape) = .empty;
+    for (0..doc.pageCount()) |i| try all.appendSlice(tmp, doc.pageCanvas(i).shapes);
+    try bindShown(src, all.items);
+
+    const e = src.entries.get(id).?;
+    rebind(e, e.head.file.layer(name).?, try src.arena().dupe(u8, name));
+    const changed = try rebuildChains(src);
+
+    var t = try doc.begin();
+    errdefer doc.abort(&t);
+    for (changed) |c| {
+        const s = (doc.find(c.entry.id) orelse continue).*;
+        const now = c.entry.base;
+        var out = s;
+        // The shape as the design places it, to compare with the baseline.
+        var placed = s;
+        placed.y -= s.flow_y;
+        placed.h -= s.flow_h;
+        for (Key.fields(c.entry.kind)) |key| {
+            if (key == .left or key == .top) continue;
+            if (!shapeValue(placed, key, 0, 0).equals(shapeValue(c.old, key, 0, 0), key)) continue;
+            copyField(&out, now, key);
+        }
+        out.h += if (shapeValue(placed, .height, 0, 0).equals(shapeValue(c.old, .height, 0, 0), .height)) s.flow_h else 0;
+        out.component = now.component;
+        doc.replace(c.entry.id, out) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnknownShape => unreachable, // found above
+        };
+    }
+    _ = doc.commit(&t);
+    return true;
+}
+
+/// The Shape field that holds `key`'s value.
+fn shapeField(comptime key: Key) []const u8 {
+    return switch (key) {
+        .left => "x",
+        .top => "y",
+        .width => "w",
+        .height => "h",
+        .contents => "text",
+        .@"align" => "text_align",
+        .text_wrap_style => "wrap_style",
+        else => @tagName(key),
+    };
+}
+
+fn copyField(to: *Shape, from: Shape, key: Key) void {
+    switch (key) {
+        .background, .mode => unreachable,
+        inline else => |k| @field(to, shapeField(k)) = @field(from, shapeField(k)),
+    }
 }
 
 // ---- inspection --------------------------------------------------------
@@ -4711,4 +4946,106 @@ test "an imported component's variants are used without being exported" {
     try testing.expectEqualStrings("Lib.other", diag.subject());
     // An unqualified import brings variants in by their own names, too.
     try testing.expectError(error.Conflict, variant_library.open("kannwas 2\nimport \"lib.kw\"\ndanger = frame {}\n", &diag));
+}
+
+const switchable =
+    \\kannwas 2
+    \\
+    \\@variants(danger, loading)
+    \\button = frame {
+    \\  width: 100,
+    \\  height: 40,
+    \\  fill: #0078FF
+    \\
+    \\  glyph = frame {width: 16, height: 16, fill: #FFFFFF}
+    \\
+    \\  label = text {left: 20, width: 80, height: 20, contents: "Save"}
+    \\}
+    \\
+    \\danger = frame : button {fill: #D92D20}
+    \\
+    \\loading = frame : button {
+    \\  glyph {visible: false}
+    \\  label {contents: "Saving"}
+    \\}
+    \\
+    \\submit = frame : button {top: 100}
+    \\
+    \\again = frame : submit {top: 200}
+    \\
+;
+
+test "an instance switches to another variant as one undo step, keeping what the user changed" {
+    var l = try Loaded.open(switchable, null);
+    defer l.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const choices = (try variantChoices(l.src, a, l.id("submit", 0))).?;
+    try testing.expectEqual(3, choices.names.len);
+    for (choices.names, [_][]const u8{ "button", "danger", "loading" }) |got, want| try testing.expectEqualStrings(want, got);
+    try testing.expectEqual(0, choices.current.?);
+    // Not on the component, a variant's own layer or a plain part.
+    try testing.expect(try variantChoices(l.src, a, l.id("button", 0)) == null);
+    try testing.expect(try variantChoices(l.src, a, l.id("danger", 0)) == null);
+    try testing.expect(try variantChoices(l.src, a, l.id("glyph", 3)) == null);
+    try testing.expect(!try switchVariant(l.src, &l.doc, l.id("submit", 0), "again"));
+
+    try l.doc.setText(l.id("label", 3), "Send");
+    try testing.expect(try switchVariant(l.src, &l.doc, l.id("submit", 0), "loading"));
+    try testing.expect(!l.shape("glyph", 3).visible);
+    try testing.expectEqualStrings("Send", l.shape("label", 3).text);
+    try testing.expectEqualStrings("loading", l.shape("submit", 0).component);
+    // What builds on the instance follows it.
+    try testing.expect(!l.shape("glyph", 4).visible);
+    try testing.expectEqual(@as(f32, 100), l.shape("submit", 0).y);
+    try testing.expectEqual(2, (try variantChoices(l.src, a, l.id("submit", 0))).?.current.?);
+
+    // One undo takes the whole switch back, and a save then writes no trace of it.
+    try testing.expect(try l.doc.undo());
+    try testing.expect(l.shape("glyph", 3).visible and l.shape("glyph", 4).visible);
+    try testing.expectEqualStrings("Send", l.shape("label", 3).text);
+    const undone = try l.save();
+    defer testing.allocator.free(undone);
+    try expectContains(undone, "submit = frame : button {\n  top: 100\n  label {contents: \"Send\"}\n}\n");
+    try testing.expectEqual(1, std.mem.count(u8, undone, "visible"));
+
+    // Redo brings it back, also after that save.
+    try testing.expect(try l.doc.redo());
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes, "submit = frame : loading {\n  top: 100\n  label {contents: \"Send\"}\n}\n");
+    try testing.expectEqual(1, std.mem.count(u8, bytes, "visible"));
+    try testing.expect(!r.shape("glyph", 3).visible and !r.shape("glyph", 4).visible);
+    // The layer built on it saves as it was shown.
+    try testing.expectEqualStrings("Saving", r.shape("label", 4).text);
+}
+
+test "a part of an instance switches with @with-variant, which goes when it is not needed" {
+    var l = try Loaded.open(variant_family, null);
+    defer l.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const choices = (try variantChoices(l.src, arena.allocator(), l.id("discard", 1))).?;
+    for (choices.names, [_][]const u8{ "button", "danger", "pressed-danger", "loading" }) |got, want| try testing.expectEqualStrings(want, got);
+    try testing.expectEqual(3, choices.current.?);
+
+    // The button in the alert picks the toolbar's own over what the dialog
+    // picks, so it says so.
+    try testing.expect(try switchVariant(l.src, &l.doc, l.id("discard", 2), "button"));
+    try testing.expect(l.shape("glyph", 6).visible);
+    // The button in the dialog goes back to what the toolbar declares.
+    try testing.expect(try switchVariant(l.src, &l.doc, l.id("discard", 1), "button"));
+    try testing.expect(l.shape("glyph", 5).visible);
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try testing.expect(std.mem.find(u8, bytes, "@with-variant(loading)") == null);
+    try expectContains(bytes, "  // Busy while it discards.\n  discard {fill: #00FF00}\n");
+    try expectContains(bytes, "  @with-variant(button)\n  discard {}\n");
+    try testing.expect(r.shape("glyph", 5).visible and r.shape("glyph", 6).visible);
 }
