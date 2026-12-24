@@ -11,8 +11,8 @@
   # server for editors, and `codebook-lsp lint` checks files from the shell.
   # just runs the recipes in the justfile, and python3 serves the web editor.
   # tree-sitter, with Node for grammar.js, generates and tests the grammar in
-  # tree-sitter-kannwas.
-  packages = [ pkgs.codebook pkgs.just pkgs.python3 pkgs.tree-sitter pkgs.nodejs ];
+  # tree-sitter-kannwas. git-lfs stores the videos in video/.
+  packages = [ pkgs.codebook pkgs.just pkgs.python3 pkgs.tree-sitter pkgs.nodejs pkgs.git-lfs ];
 
   # On Linux, NanoUI loads these with dlopen when the window opens, as in
   # nix/package.nix. `just run-app` puts them on LD_LIBRARY_PATH for the editor

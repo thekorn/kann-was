@@ -81,6 +81,7 @@ words = [
     "launchd",
     "lcov",
     "ldflags",
+    "lfs",
     "libobjc",
     "libx",
     "linecap",
