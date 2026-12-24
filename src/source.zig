@@ -37,6 +37,13 @@
 //! values in a mode, such as dark, and `mode: "name"` on the artboard draws
 //! the design in it. `//` comments are kept with the item they precede.
 //!
+//! `@variants(danger, loading)` above a top-level layer registers its
+//! variants: top-level instances of it in the same file, which may have
+//! variants of their own. Files that can use the base can use its
+//! variants, exported or not. `@with-variant(danger)` above an override
+//! block makes a nested instance show another member of its component's
+//! variant family, under the overrides it already has.
+//!
 //! `import "library/button.kw" as Button` reads another file, by its
 //! path relative to this one, and makes what it exports available as
 //! `Button.button` and `Button.colors.ink`; without `as`, under their own
@@ -69,10 +76,14 @@ pub const version: u32 = 2;
 pub const Error = error{
     /// The text does not follow the grammar, or names a layer twice.
     Malformed,
-    /// Valid Elyx-style syntax this version cannot keep, such as
-    /// `@variants` or a property it does not know, or an `import` read
-    /// without access to files.
+    /// Valid Elyx-style syntax this version cannot keep, such as a
+    /// variant in another file or a property it does not know, or an
+    /// `import` read without access to files.
     Unsupported,
+    /// `@variants` listing a layer that is no instance of the layer it is
+    /// written above, or `@with-variant` naming a layer outside the nested
+    /// instance's variant family.
+    NotVariant,
     /// A token, base component or overridden child that does not exist.
     UnknownReference,
     /// Tokens or components that refer to themselves.
@@ -340,6 +351,19 @@ const Node = struct {
     /// Comments before the closing brace.
     trailing: []const []const u8 = &.{},
     line: usize = 0,
+    /// `@variants(a, b)` above a top-level layer: the top-level layers of
+    /// the same file that are variants of this one, as written.
+    variants: []const []const u8 = &.{},
+    variants_line: usize = 0,
+    /// The layer whose `@variants` lists this one.
+    variant_of: ?*Node = null,
+    /// `@with-variant(name)` above an override block: the member of the
+    /// nested instance's variant family it shows instead of its component,
+    /// as written in the override's file.
+    with_variant: ?[]const u8 = null,
+    with_variant_line: usize = 0,
+    /// The layer `with_variant` names, set when the design is read.
+    with_variant_node: ?*Node = null,
     /// The layer this node draws; every node in a layer tree has one.
     entry: ?*Entry = null,
 
@@ -471,7 +495,7 @@ const File = struct {
 
     fn exportedLayer(f: *const File, name: []const u8) ?*Node {
         const it = f.findTop(name) orelse return null;
-        return if (it == .layer and it.layer.exported) it.layer else null;
+        return if (it == .layer and shared(it.layer)) it.layer else null;
     }
 
     /// The token group `name` names in this file, as `layer` finds layers.
@@ -518,6 +542,22 @@ const File = struct {
         return null;
     }
 };
+
+/// Whether files that import `n`'s file can use it: it is exported, or a
+/// variant of a layer they can use.
+fn shared(n: *const Node) bool {
+    var cur = n;
+    while (!cur.exported) cur = cur.variant_of orelse return false;
+    return true;
+}
+
+/// The base of `n`'s variant family: the layer that lists it, or the one
+/// that lists that, up to a layer no `@variants` lists.
+fn familyRoot(n: *Node) *Node {
+    var cur = n;
+    while (cur.variant_of) |up| cur = up;
+    return cur;
+}
 
 /// One drawn layer: a document shape and the nodes that describe it.
 const Entry = struct {
@@ -648,7 +688,7 @@ pub const Source = struct {
 
 // ---- parsing -----------------------------------------------------------
 
-const Tag = enum { ident, number, string, color, enum_literal, l_brace, r_brace, l_bracket, colon, comma, equals, at, eof };
+const Tag = enum { ident, number, string, color, enum_literal, l_brace, r_brace, l_bracket, r_paren, colon, comma, equals, at, eof };
 
 const Token = struct {
     tag: Tag,
@@ -721,6 +761,7 @@ const Parser = struct {
             '{' => .l_brace,
             '}' => .r_brace,
             '[', '(' => .l_bracket,
+            ')' => .r_paren,
             ':' => .colon,
             ',' => .comma,
             '=' => .equals,
@@ -764,6 +805,19 @@ const Parser = struct {
         try p.parseItems(null);
         f.trailing = try p.takeComments();
 
+        // Each layer `@variants` lists is a top-level layer of this file,
+        // listed once and by one layer.
+        for (f.items.items) |it| if (it == .layer) {
+            const n = it.layer;
+            for (n.variants, 0..) |name, i| {
+                for (n.variants[0..i]) |before| if (std.mem.eql(u8, before, name)) return p.fail(error.Malformed, n.variants_line, name);
+                const v = f.findTop(name) orelse return p.fail(error.UnknownReference, n.variants_line, name);
+                if (v != .layer) return p.fail(error.UnknownReference, n.variants_line, name);
+                if (v.layer.variant_of != null) return p.fail(error.Conflict, n.variants_line, name);
+                v.layer.variant_of = n;
+            }
+        };
+
         // A file with pages keeps its layers in them; at the top level, an
         // artboard only sets the mode every page is drawn in.
         var first_page: ?*Page = null;
@@ -792,6 +846,18 @@ const Parser = struct {
         var has_artboard = false;
         while (true) {
             var t = try p.next();
+            // `@variants(a, b)` registers variants of the layer that follows.
+            var variants: []const []const u8 = &.{};
+            var variants_line: usize = 0;
+            if (t.tag == .at) {
+                const what = try p.next();
+                if (what.tag != .ident or !std.mem.eql(u8, what.text, variants_word)) return p.fail(error.Unsupported, what.line, what.text);
+                variants_line = t.line;
+                variants = try p.annotation(t);
+                for (variants) |v| if (std.mem.findScalar(u8, v, '.') != null) return p.fail(error.Unsupported, t.line, "variants in other files");
+                t = try p.next();
+                if (t.tag != .ident) return p.fail(error.Malformed, variants_line, "@" ++ variants_word);
+            }
             if (t.tag == .eof) {
                 if (page) |pg| return p.fail(error.Malformed, pg.line, page_word);
                 break;
@@ -800,6 +866,9 @@ const Parser = struct {
             if (t.tag == .at) return p.fail(error.Unsupported, t.line, (try p.peek()).text);
             if (t.tag != .ident) return p.fail(error.Malformed, t.line, t.text);
             const comments = try p.takeComments();
+            const annotated = variants.len > 0;
+            if (annotated and (std.mem.eql(u8, t.text, page_word) or std.mem.eql(u8, t.text, "import") or std.mem.eql(u8, t.text, "artboard")) and
+                (try p.peek()).tag != .equals) return p.fail(error.Malformed, variants_line, "@" ++ variants_word);
             if (std.mem.eql(u8, t.text, page_word) and (try p.peek()).tag == .string) {
                 if (page != null) return p.fail(error.Malformed, t.line, page_word);
                 const title = std.mem.trim(u8, try p.unescape(try p.next()), " ");
@@ -852,6 +921,7 @@ const Parser = struct {
             const kind_token = try p.expect(.ident);
             const is_mode = std.mem.eql(u8, kind_token.text, "mode");
             if (std.mem.eql(u8, kind_token.text, "tokens") or is_mode) {
+                if (annotated) return p.fail(error.Malformed, variants_line, "@" ++ variants_word);
                 // Tokens and modes are the whole file's.
                 if (page != null) return p.fail(error.InsidePage, t.line, name);
                 _ = try p.expect(.l_brace);
@@ -864,6 +934,8 @@ const Parser = struct {
                 n.exported = exported;
                 n.top_level = true;
                 n.page = page;
+                n.variants = variants;
+                n.variants_line = variants_line;
                 try f.items.append(p.a, .{ .layer = n });
             }
         }
@@ -879,6 +951,24 @@ const Parser = struct {
     fn base(p: *Parser, t: Token) Error![]const u8 {
         if (t.tag != .ident or !(dotted(t.text, 0) or dotted(t.text, 1))) return p.fail(error.Malformed, t.line, t.text);
         return t.text;
+    }
+
+    /// The names in `(a, B.b)` after `@variants` or `@with-variant`, at
+    /// least one.
+    fn annotation(p: *Parser, at: Token) (Error || Allocator.Error)![]const []const u8 {
+        const open = try p.next();
+        if (open.tag != .l_bracket or open.text[0] != '(') return p.fail(error.Malformed, open.line, open.text);
+        var names: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            const t = try p.next();
+            switch (t.tag) {
+                .r_paren => break,
+                .comma => continue,
+                else => try names.append(p.a, try p.base(t)),
+            }
+        }
+        if (names.items.len == 0) return p.fail(error.Malformed, at.line, "@");
+        return names.items;
     }
 
     fn identifier(p: *Parser, t: Token) Error![]const u8 {
@@ -908,17 +998,31 @@ const Parser = struct {
     fn parseBody(p: *Parser, n: *Node, body: Body, depth: usize) (Error || Allocator.Error)!void {
         if (depth > max_depth) return p.fail(error.Unsupported, n.line, "nesting too deep");
         var threads: std.ArrayList(ThreadNode) = .empty;
+        // `@with-variant(name)` before the override block it applies to.
+        var with: ?[]const u8 = null;
+        var with_line: usize = 0;
         while (true) {
             const t = try p.next();
+            if (with != null and t.tag != .ident) return p.fail(error.Malformed, with_line, "@" ++ with_variant_word);
             switch (t.tag) {
                 .r_brace => break,
                 .comma => continue,
-                .at => return p.fail(error.Unsupported, t.line, (try p.peek()).text),
+                .at => {
+                    const what = try p.next();
+                    if (what.tag != .ident or !std.mem.eql(u8, what.text, with_variant_word)) return p.fail(error.Unsupported, what.line, what.text);
+                    if (with != null or (body != .instance and body != .override)) return p.fail(error.Malformed, t.line, "@" ++ with_variant_word);
+                    const names = try p.annotation(t);
+                    if (names.len != 1) return p.fail(error.Malformed, t.line, "@" ++ with_variant_word);
+                    with = names[0];
+                    with_line = t.line;
+                    continue;
+                },
                 .ident => {},
                 else => return p.fail(error.Malformed, t.line, t.text),
             }
             const comments = try p.takeComments();
             const after = try p.next();
+            if (with != null and after.tag != .l_brace) return p.fail(error.Malformed, with_line, "@" ++ with_variant_word);
             // `thread { … }` or `thread fill { … }`.
             if (std.mem.eql(u8, t.text, thread_word) and after.tag != .colon and after.tag != .equals) {
                 var property: []const u8 = "";
@@ -957,7 +1061,8 @@ const Parser = struct {
                     if (body == .artboard or body == .layer) return p.fail(error.UnknownReference, t.line, name);
                     if (n.child(name) != null) return p.fail(error.Malformed, t.line, name);
                     const o = try p.a.create(Node);
-                    o.* = .{ .name = name, .comments = comments, .line = t.line, .file = p.file };
+                    o.* = .{ .name = name, .comments = comments, .line = t.line, .file = p.file, .with_variant = with, .with_variant_line = with_line };
+                    with = null;
                     try p.parseBody(o, .override, depth + 1);
                     try n.children.append(p.a, o);
                 },
@@ -1119,6 +1224,10 @@ const Parser = struct {
 
 /// Opens a comment thread in a body, so no child layer may have it as name.
 const thread_word = "thread";
+
+const variants_word = "variants";
+
+const with_variant_word = "with-variant";
 /// Opens a page at the top level when a title follows: `page "Home" {`.
 const page_word = "page";
 
@@ -1280,6 +1389,7 @@ const Resolver = struct {
     /// Sets `base_node` on `n` and everything inside it.
     fn bindBases(r: *Resolver, n: *Node) Error!void {
         if (n.base) |b| n.base_node = r.file.layer(b) orelse return r.fail(error.UnknownReference, n.line, b);
+        if (n.with_variant) |v| n.with_variant_node = r.file.layer(v) orelse return r.fail(error.UnknownReference, n.with_variant_line, v);
         for (n.children.items) |c| try r.bindBases(c);
     }
 
@@ -1315,6 +1425,7 @@ const Resolver = struct {
 
     fn visitBases(r: *Resolver, n: *Node, state: *std.AutoHashMapUnmanaged(*Node, bool), out: *std.ArrayList(*Node)) (Error || Allocator.Error)!void {
         if (n.base_node) |b| if (b.file == r.file) try r.visit(b, state, out);
+        if (n.with_variant_node) |v| if (v.file == r.file) try r.visit(v, state, out);
         for (n.children.items) |c| try r.visitBases(c, state, out);
     }
 
@@ -1363,6 +1474,7 @@ const Resolver = struct {
             try head.children.append(r.a, o);
             try k.chain.insert(r.a, 0, o);
         };
+        for (kids.items) |*k| try r.withVariant(&k.chain);
 
         const e = try r.a.create(Entry);
         e.* = .{ .head = head, .chain = chain, .kind = kind.?, .top = top };
@@ -1371,6 +1483,27 @@ const Resolver = struct {
         for (kids.items, children) |*k, *c| c.* = try r.expand(k.chain.items, top);
         e.children = children;
         return e;
+    }
+
+    /// Applies the most specific `@with-variant` among the overrides in
+    /// front of the declaration in `chain`: the declaration then builds on
+    /// that member of its component's variant family instead.
+    fn withVariant(r: *Resolver, chain: *std.ArrayList(*Node)) (Error || Allocator.Error)!void {
+        var pick: ?*Node = null;
+        const at = for (chain.items, 0..) |n, i| {
+            if (n.kind != null) break i;
+            if (pick == null and n.with_variant_node != null) pick = n;
+        } else unreachable;
+        const o = pick orelse return;
+        const decl = chain.items[at];
+        const target = o.with_variant_node.?;
+        const component = decl.base_node orelse return r.failIn(o.file, error.NotVariant, o.with_variant_line, o.with_variant.?);
+        if (familyRoot(target) != familyRoot(component)) return r.failIn(o.file, error.NotVariant, o.with_variant_line, o.with_variant.?);
+        if (target.kind != decl.kind) return r.failIn(o.file, error.TypeMismatch, o.with_variant_line, o.with_variant.?);
+        chain.shrinkRetainingCapacity(at + 1);
+        var sub: std.ArrayList(*Node) = .empty;
+        try r.chainOf(target, &sub);
+        try chain.appendSlice(r.a, sub.items);
     }
 };
 
@@ -1636,6 +1769,10 @@ pub fn readFiles(gpa: Allocator, text: []const u8, first_line: usize, files: ?Fi
             .layer => |n| try r.bindBases(n),
             .artboard, .import, .page => {},
         };
+        // A variant is an instance of the layer that lists it.
+        for (f.items.items) |it| if (it == .layer) if (it.layer.variant_of) |base| {
+            if (it.layer.base_node != base) return r.fail(error.NotVariant, base.variants_line, it.layer.name);
+        };
     }
 
     r.file = &src.root;
@@ -1766,7 +1903,7 @@ fn checkScope(r: *Resolver, f: *File) (Error || Allocator.Error)!void {
         for (imp.file.items.items) |x| {
             const name = switch (x) {
                 .group => |g| if (g.exported and !g.mode) g.name else continue,
-                .layer => |n| if (n.exported) n.name else continue,
+                .layer => |n| if (shared(n)) n.name else continue,
                 .artboard, .import, .page => continue,
             };
             if ((try names.getOrPut(r.a, name)).found_existing) return r.fail(error.Conflict, imp.line, name);
@@ -1847,6 +1984,9 @@ const Out = struct {
     moved: bool = false,
     /// The page a top-level layer is written on, in a file with pages.
     page: ?*Page = null,
+    /// The variants a top-level layer's `@variants` lists that are still
+    /// written.
+    variants: []const []const u8 = &.{},
 };
 
 const Merge = struct {
@@ -1950,12 +2090,13 @@ const Merge = struct {
 
     fn markNeeded(m: *Merge, e: *Entry, keep: bool) Allocator.Error!bool {
         var changed = false;
-        if (e.head.kind != null and (keep or m.shape(e) != null)) if (e.head.base_node) |base| {
-            if (!m.needed.contains(base)) {
+        if (keep or m.shape(e) != null) {
+            const uses = [_]?*Node{ if (e.head.kind != null) e.head.base_node else null, e.head.with_variant_node };
+            for (uses) |use| if (use) |base| if (!m.needed.contains(base)) {
                 try m.needed.put(m.tmp, base, {});
                 changed = true;
-            }
-        };
+            };
+        }
         for (e.children) |c| changed = try m.markNeeded(c, keep) or changed;
         return changed;
     }
@@ -2363,6 +2504,17 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
         try layers.appendSlice(m.tmp, outs.get(it.layer).?.items);
     };
     try m.arrange(&layers, true);
+    // A deleted variant leaves its base's list.
+    for (layers.items) |o| if (o.node.variants.len > 0) {
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (o.node.variants) |name| for (layers.items) |v| {
+            if (v.node.variant_of == o.node and std.mem.eql(u8, v.node.name, name)) {
+                try kept.append(m.tmp, name);
+                break;
+            }
+        };
+        o.variants = kept.items;
+    };
 
     try w.print("kannwas {d}\n", .{version});
     var next: usize = 0;
@@ -2431,7 +2583,7 @@ fn sameStart(a: document.Thread, b: document.Thread) bool {
 
 fn isEmpty(o: *Out) bool {
     const n = o.node;
-    if (n.kind != null or n.props.items.len > 0 or n.comments.len > 0 or n.threads.len > 0 or n.trailing.len > 0) return false;
+    if (n.kind != null or n.with_variant != null or n.props.items.len > 0 or n.comments.len > 0 or n.threads.len > 0 or n.trailing.len > 0) return false;
     for (o.children.items) |c| if (!isEmpty(c)) return false;
     return true;
 }
@@ -2486,6 +2638,16 @@ fn printGroup(w: *Io.Writer, g: *Group) Io.Writer.Error!void {
 /// Writes `n` with the children in `o`, or none for the artboard.
 fn printNode(w: *Io.Writer, n: *Node, o: ?*Out, indent: usize) Io.Writer.Error!void {
     try printComments(w, n.comments, indent);
+    if (o) |x| if (x.variants.len > 0) {
+        try w.splatByteAll(' ', indent);
+        try w.writeAll("@" ++ variants_word ++ "(");
+        for (x.variants, 0..) |v, i| try w.print("{s}{s}", .{ if (i > 0) ", " else "", v });
+        try w.writeAll(")\n");
+    };
+    if (n.with_variant) |v| {
+        try w.splatByteAll(' ', indent);
+        try w.print("@" ++ with_variant_word ++ "({s})\n", .{v});
+    }
     try w.splatByteAll(' ', indent);
     var header_buf: [max_line]u8 = undefined;
     var hw: Io.Writer = .fixed(&header_buf);
@@ -2600,12 +2762,17 @@ pub const LayerInfo = struct {
     /// Its identifier among its siblings, such as "label".
     name: []const u8,
     kind: Kind,
-    /// The component this layer is an instance of, for `name = frame : base`.
+    /// The component this layer is an instance of, for `name = frame : base`,
+    /// or the variant an override's `@with-variant` shows instead.
     component: ?[]const u8 = null,
     /// Copied from a component into an instance rather than written here.
     part: bool = false,
     exported: bool = false,
     top_level: bool = false,
+    /// The component whose `@variants` lists this top-level layer.
+    variant_of: ?[]const u8 = null,
+    /// The variants this top-level layer's `@variants` lists.
+    variants: []const []const u8 = &.{},
 };
 
 /// Where a layer's value for a key comes from.
@@ -2636,13 +2803,19 @@ pub fn layerInfo(src: *Source, id: Id) ?LayerInfo {
         if (n.kind != null) break n;
     } else e.head;
     const head = e.head;
+    const with = for (e.chain) |n| {
+        if (n == decl) break null;
+        if (n.with_variant) |v| break v;
+    } else null;
     return .{
         .name = head.name,
         .kind = e.kind,
-        .component = decl.base,
+        .component = with orelse decl.base,
         .part = head.kind == null,
         .exported = decl.exported and decl.top_level,
         .top_level = head.top_level,
+        .variant_of = if (head.variant_of) |b| b.name else null,
+        .variants = head.variants,
     };
 }
 
@@ -2804,6 +2977,10 @@ pub const ComponentInfo = struct {
     exported: bool,
     /// The component this one is itself an instance of.
     component: ?[]const u8,
+    /// The component whose `@variants` lists this one.
+    variant_of: ?[]const u8 = null,
+    /// The variants its `@variants` lists.
+    variants: []const []const u8 = &.{},
     /// The document layer that draws it, unless it was never drawn.
     id: ?Id,
     comments: []const []const u8,
@@ -2819,6 +2996,8 @@ pub fn components(src: *Source, a: Allocator) Allocator.Error![]ComponentInfo {
             .kind = n.kind.?,
             .exported = n.exported,
             .component = n.base,
+            .variant_of = if (n.variant_of) |b| b.name else null,
+            .variants = n.variants,
             .id = if (n.entry) |e| (if (e.id != 0) e.id else null) else null,
             .comments = n.comments,
         });
@@ -2881,6 +3060,8 @@ const Cloner = struct {
         x.file = c.to;
         if (n.page) |pg| x.page = try c.page(pg);
         if (n.base_node) |b| x.base_node = try c.node(b);
+        if (n.variant_of) |v| x.variant_of = try c.node(v);
+        if (n.with_variant_node) |v| x.with_variant_node = try c.node(v);
         x.props = .empty;
         try x.props.appendSlice(c.a, n.props.items);
         x.children = .empty;
@@ -3744,7 +3925,24 @@ test "invalid references and unsupported constructs name their line" {
         .{ .src = head ++ "x = asset {}\n", .err = error.Unsupported, .line = 4, .subject = "asset" },
         .{ .src = head ++ "b = frame {}\n", .err = error.Malformed, .line = 4, .subject = "b" },
         .{ .src = head ++ "import \"tokens/colors.kw\" as Colors\n", .err = error.Unsupported, .line = 4, .subject = "import" },
-        .{ .src = head ++ "@variants(x)\nx = frame {}\n", .err = error.Unsupported, .line = 4, .subject = "variants" },
+        .{ .src = head ++ "@variant\nx = frame : b {}\n", .err = error.Unsupported, .line = 4, .subject = "variant" },
+        .{ .src = head ++ "@variants(x)\nx = frame {}\n", .err = error.NotVariant, .line = 4, .subject = "x" },
+        .{ .src = head ++ "x = frame {}\n@variants(c)\ny = frame {}\nc = frame : x {}\n", .err = error.NotVariant, .line = 5, .subject = "c" },
+        .{ .src = head ++ "@variants(nope)\nx = frame {}\n", .err = error.UnknownReference, .line = 4, .subject = "nope" },
+        .{ .src = head ++ "@variants(sizes)\nx = frame {}\n", .err = error.UnknownReference, .line = 4, .subject = "sizes" },
+        .{ .src = head ++ "@variants(c, c)\nx = frame {}\nc = frame : x {}\n", .err = error.Malformed, .line = 4, .subject = "c" },
+        .{ .src = head ++ "@variants(c)\nx = frame {}\n@variants(c)\ny = frame {}\nc = frame : x {}\n", .err = error.Conflict, .line = 6, .subject = "c" },
+        .{ .src = head ++ "@variants(B.c)\nx = frame {}\n", .err = error.Unsupported, .line = 4, .subject = "variants in other files" },
+        .{ .src = head ++ "@variants()\nx = frame {}\n", .err = error.Malformed, .line = 4, .subject = "@" },
+        .{ .src = head ++ "@variants(c)\nt = tokens {a: 1}\n", .err = error.Malformed, .line = 4, .subject = "@variants" },
+        .{ .src = head ++ "@variants(c)\nartboard {width: 10}\n", .err = error.Malformed, .line = 4, .subject = "@variants" },
+        .{ .src = head ++ "@variants(c)\n", .err = error.Malformed, .line = 4, .subject = "@variants" },
+        .{ .src = head ++ "x = frame : b {\n  @with-variant(b)\n  label {}\n}\n", .err = error.NotVariant, .line = 5, .subject = "b" },
+        .{ .src = head ++ "c = frame {}\nd = frame {k = frame : b {}}\nx = frame : d {\n  @with-variant(c)\n  k {}\n}\n", .err = error.NotVariant, .line = 7, .subject = "c" },
+        .{ .src = head ++ "d = frame {k = frame : b {}}\nx = frame : d {\n  @with-variant(nope)\n  k {}\n}\n", .err = error.UnknownReference, .line = 6, .subject = "nope" },
+        .{ .src = head ++ "x = frame {\n  @with-variant(b)\n}\n", .err = error.Malformed, .line = 5, .subject = "@with-variant" },
+        .{ .src = head ++ "x = frame : b {\n  @with-variant(b)\n  fill: #FFFFFF\n}\n", .err = error.Malformed, .line = 5, .subject = "@with-variant" },
+        .{ .src = head ++ "x = frame : b {\n  @with-variant(b)\n}\n", .err = error.Malformed, .line = 5, .subject = "@with-variant" },
         .{ .src = head ++ "x = frame {\n  border: {color: #FFF}\n}\n", .err = error.Unsupported, .line = 5, .subject = "border" },
         .{ .src = head ++ "x = frame {\n", .err = error.Malformed, .line = 5, .subject = "" },
     };
@@ -4340,4 +4538,177 @@ test "missing files, cycles and clashes between files name the file and line" {
         try testing.expectEqual(c.line, diag.line);
         try testing.expectEqualStrings(c.subject, diag.subject());
     }
+}
+
+const variant_family =
+    \\kannwas 2
+    \\
+    \\// Buttons. Each variant lists only what differs.
+    \\@variants(danger, loading)
+    \\export button = frame {
+    \\  width: 100,
+    \\  height: 40,
+    \\  fill: #0078FF
+    \\
+    \\  glyph = frame {width: 16, height: 16, fill: #FFFFFF}
+    \\
+    \\  label = text {left: 20, width: 80, height: 20, contents: "Save"}
+    \\}
+    \\
+    \\@variants(pressed-danger)
+    \\danger = frame : button {top: 80, fill: #D92D20}
+    \\
+    \\pressed-danger = frame : danger {top: 160, fill: #A01010}
+    \\
+    \\loading = frame : button {
+    \\  top: 240
+    \\  glyph {visible: false}
+    \\  label {contents: "Saving"}
+    \\}
+    \\
+    \\toolbar = frame {
+    \\  top: 400,
+    \\  width: 300,
+    \\  height: 60
+    \\
+    \\  discard = frame : button {
+    \\    left: 10
+    \\    label {contents: "Discard"}
+    \\  }
+    \\}
+    \\
+    \\dialog = frame : toolbar {
+    \\  left: 400
+    \\  // Busy while it discards.
+    \\  @with-variant(loading)
+    \\  discard {fill: #00FF00}
+    \\}
+    \\
+    \\// An instance of the dialog picks another variant again.
+    \\alert = frame : dialog {
+    \\  top: 500
+    \\  @with-variant(danger)
+    \\  discard {}
+    \\}
+    \\
+;
+
+test "variants draw as instances of their base, and a nested instance shows the variant it picks" {
+    var l = try Loaded.open(variant_family, null);
+    defer l.deinit();
+    // A variant of a variant inherits along the chain.
+    try testing.expectEqual(Color.hex(0xA01010), l.shape("pressed-danger", 0).fill.?);
+    try testing.expectEqualStrings("Save", l.shape("label", 2).text);
+    try testing.expect(!l.shape("glyph", 3).visible);
+
+    // The toolbar's own button stays the base.
+    try testing.expectEqual(Color.hex(0x0078FF), l.shape("discard", 0).fill.?);
+    try testing.expect(l.shape("glyph", 4).visible);
+    // The button in the dialog shows `loading`: its hidden glyph, under the
+    // label the toolbar gives it and the fill the dialog does. Positions
+    // stay the toolbar's, not the variant's.
+    const discard = l.shape("discard", 1);
+    try testing.expectEqual(Color.hex(0x00FF00), discard.fill.?);
+    try testing.expectEqual(@as(f32, 410), discard.x);
+    try testing.expectEqual(@as(f32, 0), discard.y);
+    try testing.expect(!l.shape("glyph", 5).visible);
+    try testing.expectEqualStrings("Discard", l.shape("label", 5).text);
+
+    // The most specific pick wins, and the fill the dialog sets still applies.
+    try testing.expect(l.shape("glyph", 6).visible);
+    try testing.expectEqual(Color.hex(0x00FF00), l.shape("discard", 2).fill.?);
+    try testing.expectEqualStrings("danger", layerInfo(l.src, l.id("discard", 2)).?.component.?);
+
+    const info = layerInfo(l.src, l.id("discard", 1)).?;
+    try testing.expectEqualStrings("loading", info.component.?);
+    try testing.expectEqualStrings("button", layerInfo(l.src, l.id("discard", 0)).?.component.?);
+    try testing.expectEqualStrings("danger", layerInfo(l.src, l.id("pressed-danger", 0)).?.variant_of.?);
+    try testing.expectEqual(@as(usize, 2), layerInfo(l.src, l.id("button", 0)).?.variants.len);
+
+    // Saving unchanged writes the file as it was.
+    const bytes = try l.save();
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(variant_family, bytes);
+}
+
+test "saving keeps variants, and a deleted variant leaves its base's list" {
+    var l = try Loaded.open(variant_family, null);
+    defer l.deinit();
+    try l.doc.setText(l.id("label", 5), "Discarding");
+    for ([_][]const u8{ "pressed-danger", "glyph", "label" }, [_]usize{ 0, 2, 2 }) |name, nth| try l.doc.remove(l.id(name, nth));
+    // The dialog still picks `loading`, so it stays, hidden.
+    for ([_][]const u8{ "loading", "glyph", "label" }, [_]usize{ 0, 2, 2 }) |name, nth| try l.doc.remove(l.id(name, nth));
+
+    var r: Loaded = undefined;
+    const bytes = try saveAndReopen(&l, &r);
+    defer testing.allocator.free(bytes);
+    defer r.deinit();
+    try expectContains(bytes, "danger = frame : button {top: 80, fill: #D92D20}\n");
+    try testing.expect(std.mem.find(u8, bytes, "@variants(pressed-danger)") == null);
+    try testing.expect(std.mem.find(u8, bytes, "pressed-danger") == null);
+    try expectContains(bytes, "@variants(danger, loading)\nexport button");
+    // Hiding the variant does not hide what the user sees through it.
+    try expectContains(bytes, "  // Busy while it discards.\n  @with-variant(loading)\n  discard {\n    fill: #00FF00,\n    visible: true\n    label {contents: \"Discarding\", visible: true}\n  }\n");
+    try testing.expect(!r.shape("loading", 0).visible);
+    try testing.expectEqualStrings("Discarding", r.shape("label", 4).text);
+    try testing.expect(!r.shape("glyph", 4).visible);
+}
+
+const variant_library: TestFiles = .{ .files = &.{
+    .{ "lib.kw",
+    \\kannwas 2
+    \\
+    \\@variants(danger)
+    \\export button = frame {
+    \\  width: 100,
+    \\  height: 40,
+    \\  fill: #0078FF
+    \\
+    \\  label = text {width: 100, height: 20, contents: "Save"}
+    \\}
+    \\
+    \\@variants(pressed)
+    \\danger = frame : button {fill: #D92D20}
+    \\
+    \\pressed = frame : danger {fill: #A01010}
+    \\
+    \\export toolbar = frame {
+    \\  width: 300,
+    \\  height: 60
+    \\
+    \\  discard = frame : button {left: 10}
+    \\}
+    \\
+    \\other = frame {width: 1, height: 1}
+    \\
+    },
+} };
+
+test "an imported component's variants are used without being exported" {
+    var l = try variant_library.open(
+        \\kannwas 2
+        \\import "lib.kw" as Lib
+        \\
+        \\stop = frame : Lib.pressed {}
+        \\
+        \\dialog = frame : Lib.toolbar {
+        \\  @with-variant(Lib.danger)
+        \\  discard {}
+        \\}
+        \\
+    , null);
+    defer l.deinit();
+    try testing.expectEqual(Color.hex(0xA01010), l.shape("stop", 0).fill.?);
+    try testing.expectEqual(Color.hex(0xD92D20), l.shape("discard", 0).fill.?);
+    try testing.expectEqual(@as(f32, 10), l.shape("discard", 0).x);
+    const bytes = try l.save();
+    defer testing.allocator.free(bytes);
+    try expectContains(bytes, "  @with-variant(Lib.danger)\n  discard {}\n");
+
+    // A private layer that is no variant stays private.
+    var diag: Diagnostics = .{};
+    try testing.expectError(error.UnknownReference, variant_library.open("kannwas 2\nimport \"lib.kw\" as Lib\nx = frame : Lib.other {}\n", &diag));
+    try testing.expectEqualStrings("Lib.other", diag.subject());
+    // An unqualified import brings variants in by their own names, too.
+    try testing.expectError(error.Conflict, variant_library.open("kannwas 2\nimport \"lib.kw\"\ndanger = frame {}\n", &diag));
 }

@@ -142,6 +142,7 @@ pub fn printReason(w: *Io.Writer, err: anyerror, diag: *const Diagnostics) Io.Wr
             try w.writeAll("uses something this version can't keep"),
         error.UnknownReference => try w.print("refers to unknown {s}", .{what}),
         error.CircularReference => try w.print("{s} refers to itself", .{what}),
+        error.NotVariant => try w.print("names {s} as a variant, though it isn't one of that component", .{what}),
         error.TypeMismatch => try w.print("{s} has the wrong kind of value", .{what}),
         error.MissingFile => try w.print("imports {s}, which is missing", .{what}),
         error.ImportCycle => try w.print("imports {s}, which imports it back", .{what}),
