@@ -12,7 +12,8 @@
   # just runs the recipes in the justfile, and python3 serves the web editor.
   # tree-sitter, with Node for grammar.js, generates and tests the grammar in
   # tree-sitter-kannwas. pnpm installs the workspace packages, video/ and
-  # webpage/. git-lfs stores the videos in video/.
+  # webpage/, and the oxlint and oxfmt that check them. git-lfs stores the
+  # videos in video/.
   packages = [ pkgs.codebook pkgs.just pkgs.python3 pkgs.tree-sitter pkgs.nodejs pkgs.pnpm pkgs.git-lfs ];
 
   # On Linux, NanoUI loads these with dlopen when the window opens, as in

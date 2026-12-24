@@ -390,7 +390,7 @@ The Zig build steps work there too: `zig build` builds into `zig-out/`, `zig bui
 
 To run a single command without entering the shell, put it after `--`, such as `devenv shell -- just run-app`.
 
-`just test` checks the whole project in one step: it confirms Zig is 0.17, builds the app, runs the tests, runs the linter, spell checks the project, and runs the parsing and highlighting tests of the Tree-sitter grammar in `tree-sitter-kannwas/`. It stops at the first check that fails and exits non-zero. `devenv test` runs `just test`, so run either before you push, and add new checks to the `test` recipe in the `justfile`.
+`just test` checks the whole project in one step: it confirms Zig is 0.17, builds the app, runs the tests, runs the linter, lints and checks the format of `video/` and `webpage/`, spell checks the project, and runs the parsing and highlighting tests of the Tree-sitter grammar in `tree-sitter-kannwas/`. It stops at the first check that fails and exits non-zero. `devenv test` runs `just test`, so run either before you push, and add new checks to the `test` recipe in the `justfile`.
 
 With [direnv](https://direnv.net), the included `.envrc` loads the environment when you enter the directory; run `direnv allow` once.
 
@@ -449,6 +449,14 @@ zig build lint -- --fix                        # apply automatic fixes
 ```
 
 Findings are warnings and do not fail the build. To fail on them, add `-- --max-warnings 0`.
+
+[Oxlint](https://oxc.rs/docs/guide/usage/linter.html) lints the JavaScript in `video/` and `webpage/`, and [Oxfmt](https://oxc.rs/docs/guide/usage/formatter.html) formats both packages, with their HTML, CSS, Astro, JSON and Markdown. The `package.json` at the root pins them, and `.oxlintrc.json` holds the lint settings. `devenv test` fails on any lint warning and on any file Oxfmt would change. To fix what they find, run them from the root:
+
+```sh
+pnpm install
+pnpm exec oxlint --fix video webpage     # lint, and apply the safe fixes
+pnpm exec oxfmt video webpage            # format
+```
 
 ## Spell checking
 
