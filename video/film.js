@@ -1,38 +1,5 @@
-// The film as one paused GSAP timeline; window.seek(t) draws the frame at t.
+// The "Coming soon" film as one paused GSAP timeline; window.seek(t) draws the frame at t.
 // 96 BPM: a beat is 0.625 s, a bar 2.5 s, the film 8 bars.
-gsap.config({ force3D: false });
-const $ = (s, r = document) => r.querySelector(s);
-const $$ = (s, r = document) => [...r.querySelectorAll(s)];
-const el = (html) => { const d = document.createElement("div"); d.innerHTML = html.trim(); return d.firstElementChild; };
-// The film has two layouts on one timeline: P(16:9 value, 9:16 value).
-const V = document.body.className === "v";
-const P = (h, v) => (V ? v : h);
-const W = P(1920, 1080), H = P(1080, 1920);
-const tl = gsap.timeline({ paused: true });
-const seen = new Set();
-// fromTo whose target sits in its first `from` state until the tween starts.
-function ft(targets, from, to, at) {
-  const list = gsap.utils.toArray(targets);
-  for (const x of list) if (!seen.has(x)) { seen.add(x); gsap.set(x, from); }
-  tl.fromTo(targets, from, { immediateRender: false, ...to }, at);
-}
-const show = (s, a, b) => { tl.set(s, { visibility: "visible" }, a); if (b) tl.set(s, { visibility: "hidden" }, b); };
-const rnd = (i) => { const x = Math.sin(i * 127.1 + 11.7) * 43758.5453; return x - Math.floor(x); };
-
-const icon = (d, extra = "") => `<svg class="ic" ${extra} viewBox="0 0 24 24">${d}</svg>`;
-const I = {
-  home: '<path d="M4 10L12 3l8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/>', plus: '<path d="M12 5v14M5 12h14"/>', minus: '<path d="M5 12h14"/>',
-  open: '<path d="M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z"/>', layers: '<path d="M2 9l10-6 10 6-10 6zM6 12l-4 3 10 6 10-6-4-3"/>',
-  undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>', redo: '<path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>',
-  out: '<path d="M6 18L18 6M7 6h11v11"/>', side: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M16 7v10"/>',
-  sel: '<path d="M5 3l14 8-6.5 1.5L10 19z"/>', rect: '<rect x="4" y="5" width="16" height="14" rx="2"/>', text: '<path d="M5 6V4h14v2M12 4v16M9 20h6"/>', oval: '<circle cx="12" cy="12" r="8"/>',
-  hand: '<path d="M7 12V5a1.6 1.6 0 0 1 3.2 0v6-7.5a1.6 1.6 0 0 1 3.2 0V11 5a1.6 1.6 0 0 1 3.2 0v7-4a1.6 1.6 0 0 1 3.2 0v6a7 7 0 0 1-13 4L3 12a1.7 1.7 0 0 1 2.7-2z"/>',
-  find: '<circle cx="10" cy="10" r="6.5"/><path d="M15 15l5 5"/>', branch: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-7 3-11 6"/>',
-  sparkle: '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/>',
-  close: '<path d="M6 6l12 12M18 6L6 18"/>', send: '<path d="M12 19V5M6 11l6-6 6 6"/>',
-};
-const cursorSvg = '<svg viewBox="0 0 26 26" width="26" height="26"><path d="M3 2l18.5 9.6-8 2.1-4.4 7.4z" fill="#000" stroke="#fff" stroke-width="1.8" stroke-linejoin="round"/></svg>';
-
 // ---- the poster from examples/poster.kw -----------------------------------
 function board() {
   return el(`<div class="board"><div class="b-card"></div>
@@ -51,7 +18,7 @@ const CAM0 = P({ x: 800, y: 300, z: 3.4 }, { x: 432, y: 545, z: 2.9 }), FULL = P
 const cam = { ...CAM0 };
 const cur = { x: ax(SX), y: ay(SY), s: 0 };
 const dot = { x: 0, y: 0, r: 0 };
-const st = { type: 0, sent: 0, turn: 0, msg: 0, agent: 0, selOn: 0, press: 1, shake: 0, press4: 1 };
+const st = { type: 0, sent: 0, turn: 0, msg: 0, agent: 0, selOn: 0, press: 1, press4: 1 };
 const PROMPT = "Make the sun amber and bigger", MSG = "Warmer sun", AGENT = "make every button taller";
 
 // ---- 1 · hook, 0 to 2.5 ---------------------------------------------------
@@ -107,7 +74,7 @@ const work = el(`<div id="work"><b></b>AI is working…</div>`);
 const burst = el(`<div style="position:absolute;left:${ax(SX + 160)}px;top:${ay(SY + 160)}px;transform:scale(${P(1, 1.5)})"></div>`);
 camEl.append(burst, selEl, work);
 const chat = isl("", "", `<div class="head">${icon(I.sparkle)}AI edits<span style="flex:1"></span>${icon(I.close, 'style="width:16px;height:16px;color:var(--muted)"')}</div>
-  <div id="turn"><div id="asked">${PROMPT}<small>About “Sun”</small></div><div id="answer"><div id="a1" style="color:var(--muted);font-size:12px"><span class="dot" style="background:var(--blue)"></span>Working…</div><div id="a2"><span class="dot" style="background:#1a7f37"></span><span style="color:#1a7f37;font-size:12px">Applied as one undo step</span><br><span style="line-height:1.7">Made the sun amber and 25% bigger.</span></div></div></div>
+  <div id="turn"><div class="asked">${PROMPT}<small>About “Sun”</small></div><div class="answer"><div id="a1" style="color:var(--muted);font-size:12px"><span class="dot" style="background:var(--blue)"></span>Working…</div><div id="a2"><span class="dot" style="background:#1a7f37"></span><span style="color:#1a7f37;font-size:12px">Applied as one undo step</span><br><span style="line-height:1.7">Made the sun amber and 25% bigger.</span></div></div></div>
   <div id="composer"><span id="typed"></span><span class="caret"></span><span id="ph" style="color:var(--muted)">Describe a change…</span><small>About “Sun”</small><div id="send">${icon(I.send)}</div></div>`);
 chat.id = "chat";
 const ring = el('<div class="ring"></div>'), curEl = el(`<div class="cursor">${cursorSvg}</div>`);
@@ -152,7 +119,7 @@ tl.to(cur, { x: P(880, 640), y: P(700, 1522), duration: 0.5, ease: "power2.inOut
 tl.to(st, { type: 1, duration: 0.86, ease: "none" }, 7.2);
 tl.fromTo("#send", { scale: 1 }, { scale: 0.75, duration: 0.08, immediateRender: false }, 8.08).to("#send", { scale: 1, duration: 0.4, ease: "back.out(3)" }, 8.16);
 tl.set(st, { sent: 1 }, 8.125).to(st, { turn: 1, duration: 0.35, ease: "back.out(1.3)" }, 8.125);
-ft("#asked", { scale: 0.8, y: 60, transformOrigin: "0 100%" }, { scale: 1, y: 0, duration: 0.4, ease: "back.out(1.6)" }, 8.125);
+ft(".asked", { scale: 0.8, y: 60, transformOrigin: "0 100%" }, { scale: 1, y: 0, duration: 0.4, ease: "back.out(1.6)" }, 8.125);
 ft(work, { scale: 0, xPercent: -50, yPercent: -50 }, { scale: 1, duration: 0.35, ease: "back.out(2)" }, 8.25);
 tl.to(work, { scale: 0, duration: 0.14, ease: "back.in(2)" }, 8.62);
 tl.to(cam, { ...P({ x: 745, y: 395, z: 2.25 }, { x: 432, y: 950, z: 1.35 }), duration: 0.62, ease: "power3.inOut" }, 8.14);
@@ -262,63 +229,17 @@ tl.to(".zz", { strokeDashoffset: 0, duration: 0.5, ease: "power3.inOut" }, 14.8)
 T.forEach((e, i) => tl.to(e, { scale: 0, rotation: i % 2 ? -14 : 14, x: (W / 2 - (e.offsetLeft + e.offsetWidth / 2)) * 0.7, y: (H / 2 - (e.offsetTop + e.offsetHeight / 2)) * 0.7, duration: 0.36, ease: "back.in(1.5)" }, 15.72 + i * 0.025));
 
 // ---- stickers -------------------------------------------------------------
-function sticker(text, x, y, rot, size, a, b) {
-  const e = el(`<div class="sticker" style="left:${x}px;top:${y}px;font-size:${size}px"><span style="visibility:hidden">${text}</span><svg style="position:absolute;left:0;top:0" width="10" height="10" stroke-linejoin="round"><g font-family="Gabarito" font-weight="900" font-size="${size}" letter-spacing="${-0.02 * size}">
-    <text y="${size * 0.82}" fill="#fff" stroke="#fff" stroke-width="${size * 0.33}">${text}</text><text y="${size * 0.82}" fill="#ffc83d" stroke="#000" stroke-width="${size * 0.19}" paint-order="stroke">${text}</text></g></svg></div>`);
-  $("#stickers").append(e);
-  tl.set(e, { visibility: "visible" }, a - 0.16);
-  ft(e, { scale: 2.6, rotation: rot + 16, opacity: 0 }, { scale: 0.9, rotation: rot, opacity: 1, duration: 0.16, ease: "power3.in" }, a - 0.16);
-  tl.to(e, { scale: 1, duration: 0.55, ease: "elastic.out(1.3,.4)" }, a);
-  tl.to(e, { rotation: rot + 2, duration: b - a - 0.5, ease: "sine.inOut" }, a + 0.4);
-  tl.to(e, { scale: 0, rotation: rot - 20, duration: 0.24, ease: "back.in(2)" }, b);
-  tl.set(e, { visibility: "hidden" }, b + 0.25);
-}
 sticker("Draw it.", ...P([110, 790, -6, 210], [90, 1356, -6, 190]), 5.0, 6.05);
 sticker("Or just ask.", ...P([90, 770, -5, 210], [90, 1338, -5, 170]), 9.375, 10.02);
 sticker("It’s just text.", ...P([1112, 806, -4, 128], [165, 592, -4, 134]), 11.25, 12.85);
 
 // ---- 6 · logo, 16.25 to 20 -----------------------------------------------
-const reveal = { r: 0 };
-show("#s6", 15.9);
-tl.to(reveal, { r: 1150, duration: 0.4, ease: "expo.in" }, 15.87);
-$("#rays").innerHTML = Array.from({ length: 14 }, (_, i) => { const a = (i / 14) * Math.PI * 2, b = a + Math.PI / 14; return `<path fill="#ffd566" d="M0 0L${1700 * Math.cos(a)} ${1700 * Math.sin(a)}L${1700 * Math.cos(b)} ${1700 * Math.sin(b)}Z"/>`; }).join("");
-ft("#rays", { scale: 0, rotation: 0, transformOrigin: "0 0" }, { scale: 1, duration: 0.5, ease: "power3.out" }, 16.25);
-tl.to("#rays", { rotation: 22, duration: 3.75, ease: "none" }, 16.25);
-const mark = $("#mark");
-const MX = W / 2 - 320, big = P(1.12, 1.35), end = P(0.63, 0.9);
-ft(mark, { x: MX, y: P(210, 610), scale: 0, rotation: -25 }, { scale: big, rotation: 0, duration: 0.6, ease: "elastic.out(1.1,.5)" }, 16.25);
-gsap.set("#m-hook", { strokeDasharray: "1 2", strokeDashoffset: 1, opacity: 0 });
-tl.set("#m-hook", { opacity: 1 }, 16.42).to("#m-hook", { strokeDashoffset: 0, duration: 0.26, ease: "power2.inOut" }, 16.42);
-ft("#m-dot", { scale: 0, transformOrigin: "50% 50%" }, { scale: 1, duration: 0.35, ease: "back.out(3)" }, 16.62);
-ft("#m-pencil", { y: -1500, rotation: 40, transformOrigin: "50% 50%" }, { y: 0, rotation: 0, duration: 0.27, ease: "power2.in" }, 16.605);
-tl.to(mark, { scaleY: P(0.96, 1.16), scaleX: P(1.2, 1.44), y: P(235, 638), duration: 0.06 }, 16.875).to(mark, { x: MX, y: P(-33, 300), scaleX: end, scaleY: end, duration: 0.5, ease: "back.out(1.5)" }, 16.95);
-tl.fromTo(st, { shake: 1 }, { shake: 0, duration: 0.4, ease: "power2.out", immediateRender: false }, 16.875);
-$("#word").innerHTML = WORDMARK; // assets/wordmark-mono.svg, from render.mjs
-const letters = [...$("#word .wordmark").children];
-ft(letters, { y: 420, scaleY: 0.2, opacity: 0, transformOrigin: "50% 100%" }, { y: 0, scaleY: 1, duration: 0.5, ease: "back.out(2)", stagger: 0.045 }, 17.03);
-letters.forEach((l, i) => tl.set(l, { opacity: 1 }, 17.03 + i * 0.045));
-const soon = $("#soon");
-soon.innerHTML = [..."Coming soon"].map((c) => `<span>${c}</span>`).join("");
-ft(soon, { xPercent: -50, scale: 3.2, rotation: 9, opacity: 0 }, { scale: 0.92, rotation: -3, opacity: 1, duration: 0.17, ease: "power3.in" }, 17.33);
-tl.to(soon, { scale: 1, duration: 0.7, ease: "elastic.out(1.3,.4)" }, 17.5);
-tl.fromTo(st, { shake: 1.3 }, { shake: 0, duration: 0.45, ease: "power2.out", immediateRender: false }, 17.5);
-[18.75, 19.375].forEach((at) => $$("span", soon).forEach((s, i) => tl.to(s, { y: -20, duration: 0.11, ease: "power2.out" }, at + i * 0.028).to(s, { y: 0, duration: 0.32, ease: "bounce.out" }, at + i * 0.028 + 0.11)));
-tl.to("#m-pencil", { rotation: 10, duration: 0.12, ease: "power2.out" }, 18.75).to("#m-pencil", { rotation: 0, duration: 0.5, ease: "elastic.out(1.2,.35)" }, 18.87);
-for (let i = 0; i < 46; i++) {
-  const s = 26 + rnd(i + 7) * 44, k = i % 4;
-  const c = el(`<div class="conf" style="width:${k === 1 ? s * 1.8 : s}px;height:${k === 1 ? s * 0.45 : s}px;border-radius:${k === 0 ? "50%" : k === 1 ? "20px" : "6px"};background:${["#ff6b4a", "#000", "#fff", "#2d4a3e", "#3b82f6"][i % 5]}"></div>`);
-  $("#confetti").append(c); gsap.set(c, { opacity: 0 });
-  tl.set(c, { opacity: 1 }, 17.5);
-  // Beside the logo and text, not over them; above and below them in 9:16.
-  const x = P((i % 2 ? 1 : -1) * (590 + rnd(i + 21) * 420), -500 + rnd(i + 21) * 1000), y = P(-480 + rnd(i + 55) * 900, i % 2 ? -900 + rnd(i + 55) * 260 : 520 + rnd(i + 55) * 360);
-  tl.fromTo(c, { x: 0, y: 330, rotation: 0, scale: 0.3 }, { x, rotation: 200 + rnd(i + 3) * 500, scale: 1, duration: 2.4, ease: "expo.out", immediateRender: false }, 17.5);
-  tl.fromTo(c, { y: 330 }, { y: y - 60, duration: 0.75, ease: "expo.out", immediateRender: false }, 17.5).to(c, { y: y + P(1100, 2300), duration: 1.75, ease: "power1.in" }, 18.2);
-}
+logo(16.25);
 tl.set({}, {}, 20);
 
 // ---- drawing what isn't a plain tween --------------------------------------
 const suns = [$(".b-sun", b2), $(".b-sun", b4)], mix = gsap.utils.interpolate("#ff6b4a", "#f2a541");
-const typed = $("#typed"), ph = $("#ph"), caret = $(".caret"), turn = $("#turn"), agent = $("#agent"), msgText = $("#msg-text"), dotEl = $("#dot"), s6 = $("#s6");
+const typed = $("#typed"), ph = $("#ph"), caret = $(".caret"), turn = $("#turn"), agent = $("#agent"), msgText = $("#msg-text"), dotEl = $("#dot");
 function apply(t) {
   camEl.style.transform = `translate(${W / 2 - cam.x * cam.z}px, ${H / 2 - cam.y * cam.z}px) scale(${cam.z})`;
   for (const s of suns) { s.style.left = sun.x + "px"; s.style.top = sun.y + "px"; s.style.width = s.style.height = sun.d + "px"; s.style.background = mix(sun.c); }
@@ -338,8 +259,6 @@ function apply(t) {
   turn.style.height = st.turn * 96 + "px"; turn.style.marginTop = (st.turn - 1) * 10 + "px";
   agent.textContent = AGENT.slice(0, Math.round(st.agent * AGENT.length));
   msgText.textContent = MSG.slice(0, Math.round(st.msg * MSG.length)) + (t > 11.7 && t < 12.5 ? "|" : "");
-  s6.style.clipPath = reveal.r < 1149 ? `circle(${reveal.r}px at ${W / 2}px ${H / 2}px)` : "none";
-  s6.style.transform = st.shake > 0.001 ? `translate(${Math.sin(t * 95) * 16 * st.shake}px, ${Math.cos(t * 120) * 20 * st.shake}px)` : "none";
 }
-window.seek = (t) => { tl.seek(t, true); apply(t); };
+window.seek = (t) => { tl.seek(t, true); apply(t); applyLogo(t); };
 seek(0);

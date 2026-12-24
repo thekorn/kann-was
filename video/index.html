@@ -3,129 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>kann-was teaser</title>
-<style>
-@font-face { font-family: Inter; src: url(node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2); font-weight: 100 900; }
-@font-face { font-family: Gabarito; src: url(node_modules/@fontsource-variable/gabarito/files/gabarito-latin-wght-normal.woff2); font-weight: 400 900; }
-@font-face { font-family: Mono; src: url(node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2); font-weight: 100 800; }
-:root {
-  --yellow: #ffc83d; --black: #000; --night: #15120e; --paper: #f5f1ea; --coral: #ff6b4a; --amber: #f2a541; --green: #2d4a3e; --blue: #3b82f6;
-  --border: #dfe2e4; --text: #3d4d5e; --muted: #687580; --soft: #e4edfe; --input: #f1f3f4;
-  --shadows: 0 8px 22px rgba(0,0,0,.07), 0 1px 4px rgba(0,0,0,.04);
-}
-* { box-sizing: border-box; }
-html, body { margin: 0; background: #000; }
-#film { position: relative; width: 1920px; height: 1080px; overflow: hidden; background: var(--yellow); font-family: Inter; color: var(--text); }
-.scene { position: absolute; inset: 0; overflow: hidden; visibility: hidden; }
-svg { overflow: visible; display: block; }
-.ic { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; width: 20px; height: 20px; flex: none; }
-
-/* 1 · hook */
-#s1 { background: var(--yellow); color: #000; }
-#hook { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; }
-#hook .w { position: absolute; font: 800 196px/1 Gabarito; letter-spacing: -.03em; white-space: nowrap; }
-#hook svg { position: absolute; }
-
-/* 2, 3 · editor. Laid out at 1280 × 720 like the app and scaled by the camera */
-#s2 { background: linear-gradient(#f6f6f6, #ededed); }
-.cam { position: absolute; left: 0; top: 0; width: 1280px; height: 720px; transform-origin: 0 0; }
-.island { position: absolute; background: #fff; border-radius: 16px; box-shadow: inset 0 0 0 1px var(--border), var(--shadows); font-size: 13px; }
-.bar { height: 44px; display: flex; align-items: center; gap: 3px; padding: 0 6px; }
-.ib { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; color: var(--muted); flex: none; }
-.ib.on { background: var(--input); color: var(--text); }
-.ib.off { color: rgba(104,117,128,.4); }
-.chip { height: 32px; padding: 0 10px; display: flex; align-items: center; gap: 7px; border-radius: 9px; background: var(--input); font-weight: 500; white-space: nowrap; }
-.chip.dark { background: var(--text); color: #fff; gap: 4px; border-radius: 8px; }
-.tab { flex: 1; height: 32px; display: flex; align-items: center; justify-content: center; border-radius: 10px; box-shadow: inset 0 0 0 1px var(--border), 0 1px 2px rgba(0,0,0,.08); color: #ad6900; font-weight: 500; }
-.board-label { position: absolute; font-size: 13px; color: var(--muted); }
-.board { position: absolute; width: 1280px; height: 800px; background: var(--paper); transform-origin: 0 0; box-shadow: 0 10px 40px rgba(0,0,0,.09); }
-.board > * { position: absolute; }
-.b-card { left: 80px; top: 80px; width: 1120px; height: 640px; background: #fff; border: 1px solid #e4ded3; border-radius: 32px; }
-.b-halo { left: 700px; top: 120px; width: 440px; height: 440px; }
-.b-sun { border-radius: 50%; background: var(--coral); }
-.b-hill { left: 700px; top: 420px; width: 440px; height: 220px; background: var(--green); border-radius: 24px; }
-.b-moon { left: 1060px; top: 150px; width: 56px; height: 56px; background: #f2c14e; border-radius: 50%; }
-.b-eyebrow { left: 160px; top: 200px; font-size: 16px; color: var(--coral); white-space: nowrap; letter-spacing: .02em; font-weight: 500; }
-.b-title { left: 160px; top: 236px; font-size: 64px; line-height: 84px; color: #1f1b16; white-space: nowrap; letter-spacing: -.035em; font-weight: 500; }
-.b-title span { display: inline-block; white-space: pre; }
-.b-body { left: 160px; top: 344px; font-size: 20px; line-height: 1.3; color: #6b645a; white-space: pre; }
-.b-button { left: 160px; top: 460px; width: 220px; height: 64px; border-radius: 32px; background: #1f1b16; color: #fff; font-size: 20px; display: grid; place-items: center; }
-.b-foot { left: 160px; top: 640px; font-size: 14px; color: #a39b8f; }
-#sel { position: absolute; border: 1.5px solid var(--blue); }
-#sel i { position: absolute; width: 8px; height: 8px; margin: -4px; border-radius: 50%; background: #fff; border: 1.2px solid var(--blue); }
-#work { position: absolute; height: 28px; padding: 0 12px; border-radius: 14px; background: rgba(61,77,94,.92); color: #fff; font: 500 12px Inter; display: flex; align-items: center; gap: 7px; white-space: nowrap; }
-#work b { width: 8px; height: 8px; border-radius: 50%; background: #fff; }
-#chat { left: 420px; bottom: 64px; width: 440px; padding: 12px; display: flex; flex-direction: column; gap: 10px; transform-origin: 85% 100%; }
-#chat .head { display: flex; align-items: center; gap: 8px; font: 600 14px Inter; height: 28px; }
-#chat .head svg:first-child { width: 18px; height: 18px; color: var(--blue); }
-#turn { overflow: hidden; display: flex; flex-direction: column; gap: 6px; }
-#asked { background: var(--soft); border-radius: 10px; padding: 8px 10px; font-size: 13px; line-height: 1.3; }
-#asked small, #composer small { display: block; font-size: 11px; color: var(--muted); margin-top: 3px; }
-#answer { position: relative; height: 40px; font-size: 13px; }
-#answer > div { position: absolute; left: 2px; top: 0; }
-#answer .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; vertical-align: 1px; }
-#composer { position: relative; background: var(--input); border: 1px solid var(--blue); border-radius: 12px; padding: 12px 10px 9px; font-size: 13px; height: 62px; }
-#send { position: absolute; right: 9px; top: 9px; width: 28px; height: 28px; border-radius: 50%; background: var(--text); color: #fff; display: grid; place-items: center; }
-#send svg { width: 16px; height: 16px; }
-.caret { display: inline-block; width: 1.5px; height: 15px; background: var(--blue); vertical-align: -3px; margin-left: 1px; }
-.cursor { position: absolute; left: 0; top: 0; width: 26px; height: 26px; filter: drop-shadow(0 2px 3px rgba(0,0,0,.3)); }
-.ring { position: absolute; width: 60px; height: 60px; margin: -30px; border-radius: 50%; border: 3px solid var(--blue); opacity: 0; }
-
-/* 4 · text */
-#s4 { visibility: hidden; }
-#dark4 { position: absolute; inset: 0; background: var(--night); }
-#stage { position: absolute; inset: 0; perspective: 2200px; }
-#code { position: absolute; left: 110px; top: 128px; width: 940px; height: 824px; background: #1f1b16; border-radius: 28px; box-shadow: inset 0 0 0 2px #3a342d, 0 40px 90px rgba(0,0,0,.5); color: #f5f1ea; overflow: hidden; }
-#code .top { height: 76px; border-bottom: 2px solid #3a342d; display: flex; align-items: center; padding: 0 34px; font: 600 26px Inter; gap: 14px; color: #f5f1ea; }
-#code .top em { margin-left: auto; font: 500 24px Mono; }
-#lines { padding: 26px 0; font: 500 32px/1 Mono; }
-.ln { height: 52px; display: flex; align-items: center; padding: 0 34px 0 0; white-space: pre; overflow: hidden; position: relative; }
-.ln s { width: 72px; text-align: center; text-decoration: none; flex: none; color: #6b645a; }
-.ln.del { background: rgba(255,107,74,.17); } .ln.del s { color: #ff8a70; }
-.ln.add { background: rgba(80,200,130,.17); } .ln.add s { color: #6fdc9b; }
-.k { color: #ffc83d; } .p { color: #f5b9a8; } .n { color: #9fc7ff; } .st { color: #a8d8b0; }
-.sw { display: inline-block; width: 26px; height: 26px; border-radius: 7px; margin-right: 12px; vertical-align: -4px; }
-#commit { position: absolute; left: 34px; right: 34px; bottom: 34px; height: 92px; display: flex; gap: 18px; }
-#msg { flex: 1; background: #2a2621; border-radius: 18px; display: flex; align-items: center; padding: 0 28px; font: 500 30px Inter; }
-#go { width: 250px; border-radius: 18px; background: var(--yellow); color: #000; font: 700 30px Inter; display: grid; place-items: center; position: relative; overflow: hidden; }
-#go > * { grid-area: 1/1; }
-
-/* stickers, after the wordmark: yellow letters, thick black outline */
-.sticker { position: absolute; font: 900 190px/1 Gabarito; letter-spacing: -.02em; white-space: nowrap; color: var(--yellow); filter: drop-shadow(0 10px 0 rgba(0,0,0,.22)); visibility: hidden; }
-
-/* 5 · tiles */
-#s5 { background: transparent; }
-.tile { position: absolute; border-radius: 40px; overflow: hidden; color: #000; }
-.tile h3 { position: absolute; left: 38px; bottom: 34px; margin: 0; font: 800 62px/.98 Gabarito; letter-spacing: -.02em; }
-.tile .art { position: absolute; left: 0; top: 0; right: 0; bottom: 130px; }
-.tile .art > * { position: absolute; }
-
-/* 6 · logo */
-#s6 { background: var(--yellow); }
-#rays { position: absolute; left: 960px; top: 475px; width: 1px; height: 1px; }
-#mark { position: absolute; left: 0; top: 0; width: 640px; height: 640px; transform-origin: 50% 50%; }
-#word { position: absolute; left: 460px; top: 491px; width: 1000px; }
-#soon { position: absolute; left: 960px; top: 773px; font: 900 124px/1 Gabarito; letter-spacing: -.02em; white-space: nowrap; background: #000; color: var(--yellow); padding: 24px 58px 34px; border-radius: 100px; }
-#soon span { display: inline-block; white-space: pre; }
-.conf { position: absolute; left: 960px; top: 540px; }
-#dot { position: absolute; border-radius: 50%; background: #000; visibility: hidden; }
-
-/* The 9:16 film, index.html?vertical. Text stays between y 270 and 1540, clear of what the apps lay over a video. */
-.v #film { width: 1080px; height: 1920px; }
-.v #hook { width: 1080px; height: 1920px; }
-.v .cam { width: 864px; height: 1536px; }
-.v .board { width: 800px; height: 1080px; }
-.v .b-card { left: 48px; top: 48px; width: 704px; height: 984px; }
-.v .b-halo { left: 180px; top: 70px; } .v .b-hill { left: 180px; top: 370px; } .v .b-moon { left: 540px; top: 100px; }
-.v .b-eyebrow { left: 104px; top: 640px; font-size: 22px; } .v .b-title { left: 104px; top: 664px; font-size: 82px; line-height: 100px; }
-.v .b-body { left: 104px; top: 774px; font-size: 26px; } .v .b-button { left: 104px; top: 862px; width: 250px; height: 72px; border-radius: 36px; font-size: 24px; }
-.v .b-foot { left: 104px; top: 972px; font-size: 18px; }
-.v #chat { left: 212px; }
-.v #code { left: 70px; top: 745px; height: 800px; } .v #lines { padding: 14px 0; font-size: 35px; }
-.v .tile .art { right: auto; width: 438px; height: 350px; transform-origin: 0 0; }
-.v #rays { left: 540px; top: 870px; } .v .conf { left: 540px; top: 960px; }
-.v #word { left: 115px; top: 905px; width: 850px; }
-.v #soon { left: 540px; top: 1160px; font-size: 122px; }
-</style>
+<link rel="stylesheet" href="film.css">
 </head>
 <body>
 <script>if (new URLSearchParams(location.search).has("vertical")) document.body.className = "v";</script>
@@ -155,28 +33,10 @@ svg { overflow: visible; display: block; }
   </div>
   <div class="scene" id="s5"></div>
   <div id="stickers"></div>
-  <div class="scene" id="s6">
-    <svg id="rays"></svg>
-    <div id="confetti"></div>
-    <div id="mark"><svg viewBox="0 0 1024 1024" width="640" height="640">
-      <g id="bubble"><g fill="#000" stroke="#000" stroke-width="60" stroke-linejoin="round"><ellipse cx="512" cy="468" rx="412" ry="372"/><path d="M232 720C226 800 196 868 150 930C246 916 334 878 398 818Z"/></g><g fill="#fff"><ellipse cx="512" cy="468" rx="412" ry="372"/><path d="M232 720C226 800 196 868 150 930C246 916 334 878 398 818Z"/></g></g>
-      <g><path id="m-hook" pathLength="1" d="M262 372C262 236 544 210 548 362C551 462 424 470 424 584" fill="none" stroke="#000" stroke-width="114" stroke-linecap="round" stroke-linejoin="round"/><circle id="m-dot" cx="424" cy="718" r="66"/></g>
-      <g id="m-pencil"><g transform="translate(688 508) rotate(12)"><path d="M-56 100V-236Q-56 -272 -20 -272H20Q56 -272 56 -236V100Z"/><path d="M18 -214V62" stroke="#fff" stroke-width="16" stroke-linecap="round"/><path d="M-56 100H56L0 242Z" fill="#FFE3A8" stroke="#000" stroke-width="24" stroke-linejoin="round"/><path d="M-22 186H22L0 242Z" stroke="#000" stroke-width="24" stroke-linejoin="round"/></g></g>
-    </svg></div>
-    <div id="word"></div>
-    <div id="soon"></div>
-  </div>
+  <div class="scene" id="s6"></div>
 </div>
 <script src="node_modules/gsap/dist/gsap.min.js"></script>
-<script>
-// film.js measures text as it lays out the opening, so it runs once the fonts are in.
-window.ready = Promise.all(["800 100px Gabarito", "500 20px Inter", "500 20px Mono"].map((f) => document.fonts.load(f))).then((faces) => {
-  if (faces.some((f) => !f.length)) throw new Error("a font is missing; run npm ci");
-  return new Promise((resolve, reject) => {
-    const film = Object.assign(document.createElement("script"), { src: "film.js", onload: resolve, onerror: reject });
-    document.body.append(film);
-  });
-});
-</script>
+<script src="kit.js"></script>
+<script>window.ready = loadFilm("film.js");</script>
 </body>
 </html>

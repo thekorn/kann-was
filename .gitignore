@@ -30,6 +30,7 @@ editors/zed/grammars/
 
 coverage.html
 
-# Teaser video: dependencies and rendered frames
+# Films: dependencies and rendered frames
 video/node_modules/
 video/out/
+video/__pycache__/
