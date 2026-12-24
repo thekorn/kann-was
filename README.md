@@ -195,7 +195,50 @@ A frame with `reflow: true` has auto layout: its content flows as in CSS. A wrap
 
 The editor still works on a flat list of layers, so saving merges your edits back into that structure. A field you change is written where it belongs: on the instance when you edit an instance, or on the component, which every instance that doesn't override the field follows on reopen. Fields you don't touch keep their token references. A deleted layer that instances still need is kept hidden instead of removed. A deleted frame passes its children up, and a deleted instance turns its remaining parts into plain layers. New layers go inside their frame, or at the top level.
 
-The editor refuses any file it couldn't save without losing something, and names the line and the reason. That includes unknown or circular references, values of the wrong type, and Elyx constructs it can't keep yet, such as `@variants` or `padding`. It also refuses a file whose first line names another format version, and keeps the open design. New, blank and example designs save in the same format.
+The editor refuses any file it couldn't save without losing something, and names the line and the reason. That includes unknown or circular references, values of the wrong type, and Elyx constructs it can't keep yet, such as `padding` or a variant in another file. It also refuses a file whose first line names another format version, and keeps the open design. New, blank and example designs save in the same format.
+
+### Variants
+
+Variants group versions of one component, such as a danger and a loading state of a button, as in [Elyx](https://elyx.design/docs/design-system/variants). A variant is an instance of its base that the base lists in `@variants(...)`, so it holds only what differs, and a change to the base reaches every variant:
+
+```text
+@variants(danger, loading)
+export button = frame {
+  width: 160,
+  height: 48,
+  fill: colors.accent
+
+  glyph = frame {left: 16, top: 16, width: 16, height: 16, fill: colors.paper}
+  label = text {left: 40, top: 14, width: 104, height: 20, contents: "Save"}
+}
+
+@variants(pressed-danger)
+danger = frame : button {left: 200, fill: colors.danger}
+
+pressed-danger = frame : danger {left: 400, fill: colors.danger-dark}
+
+loading = frame : button {
+  left: 600
+  glyph {visible: false}
+  label {contents: "Saving…"}
+}
+```
+
+- **Where variants live:** in the base's file, as its top-level layers. Each layer lists only its direct variants, so `pressed-danger`, a variant of `danger`, builds on `danger` and through it on `button`. A layer is a variant of one layer at most.
+- **Using them:** an instance names a variant as it names any component, `stop = frame : danger {}`. A file that imports the base can use its variants too, exported or not: `frame : Button.danger`. Only the base needs `export`.
+- **A nested instance:** `@with-variant(...)` above an override block switches an instance inside a component to another member of its variant family, the base or any variant of it, without touching the component. The instance keeps its own position and the overrides written for it, which apply over the variant:
+
+  ```text
+  delete-dialog = frame : toolbar {
+    @with-variant(Button.danger)
+    discard {label {contents: "Delete"}}
+  }
+  ```
+
+- **Keep the structure:** instances can't add or remove layers, so every variant has its base's layers. Hide a part a variant doesn't need with `visible: false`, as `loading` does with its glyph. When a version needs other layers, make it a component of its own.
+- **Saving** keeps `@variants` and `@with-variant`. Deleting a variant in the editor removes it from its base's list. A variant that something still uses stays in the file, hidden, as a used component does.
+
+The editor refuses `@variants` that names a layer that isn't an instance of the base, or that sits in another file, and `@with-variant` that names a layer outside the nested instance's family. Search all pages marks a variant as one and says how many variants a component has, and `list_components` tells agents the same. The editor can't create variants or switch an instance to another variant yet: write them in the file, where Zed completes their names, or ask an agent to. `examples/library/button.kw` registers its quiet button as a variant, and `examples/dialog.kw` uses it.
 
 ### Pages
 
@@ -299,7 +342,7 @@ What the editor can't keep yet is listed in the comments at the top of the desig
 
 ## Editing designs in Zed
 
-`editors/zed` is a [Zed](https://zed.dev) extension for version 2 `.kw` files, and `.kannwas` files from before. It highlights them with the Tree-sitter grammar in `tree-sitter-kannwas`, lists imports, token groups and nested layers in the outline (⌘⇧O or Ctrl-Shift-O), matches and indents braces, and toggles `//` comments. With the language server `kannwas-lsp` it also shows a swatch next to every color, including token references such as `colors.accent`, previews colors in hovers and completions, completes properties, tokens, components and override blocks as you type, finds definitions and references, and reports the same errors the editor would refuse a file for. It reads the files a design imports, so tokens and components from them get the same swatches, hovers, completions and errors as the design's own, going to a definition opens the file that declares it, and an import's path opens that file. Imported files you have open count as they are in the editor, unsaved changes included.
+`editors/zed` is a [Zed](https://zed.dev) extension for version 2 `.kw` files, and `.kannwas` files from before. It highlights them with the Tree-sitter grammar in `tree-sitter-kannwas`, lists imports, token groups and nested layers in the outline (⌘⇧O or Ctrl-Shift-O), matches and indents braces, and toggles `//` comments. With the language server `kannwas-lsp` it also shows a swatch next to every color, including token references such as `colors.accent`, previews colors in hovers and completions, completes properties, tokens, components, variants and override blocks as you type, finds definitions and references, and reports the same errors the editor would refuse a file for. It reads the files a design imports, so tokens and components from them get the same swatches, hovers, completions and errors as the design's own, going to a definition opens the file that declares it, and an import's path opens that file. Imported files you have open count as they are in the editor, unsaved changes included.
 
 The extension isn't in Zed's registry, so install it from your checkout as a dev extension. Zed doesn't need Rust for it:
 

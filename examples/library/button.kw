@@ -6,6 +6,7 @@ import "tokens.kw"
 artboard {width: 400, height: 96, background: colors.paper}
 
 // A pill button. Other files place it as `name = frame : Button.button`.
+@variants(quiet)
 export button = frame {
   left: 24,
   top: 24,
@@ -25,8 +26,9 @@ export button = frame {
   }
 }
 
-// The quiet variant is an instance of the button in the same file.
-export quiet = frame : button {
+// The quiet variant lists only what differs from the button. The button's
+// `@variants` lets files that import this one use it without `export`.
+quiet = frame : button {
   left: 216,
   fill: none,
   stroke: colors.muted,
