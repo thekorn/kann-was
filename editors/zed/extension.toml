@@ -11,7 +11,7 @@ repository = "https://github.com/thekorn/kann-was"
 # instead, so a dev install works without access to the private repository.
 [grammars.kannwas]
 repository = "https://github.com/thekorn/kann-was"
-rev = "08ecb534ee286808b9bcf3e4d3a5a7c4e78f6624"
+rev = "bf906750d248a0fd2f9f6f36e2d2936cdf7e0b4d"
 path = "tree-sitter-kannwas"
 
 [language_servers.kannwas-lsp]
