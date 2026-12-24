@@ -188,12 +188,17 @@ pub const Imported = struct {
 pub fn importBytes(gpa: Allocator, bytes: []const u8) Error!Imported {
     var file = try fig.decode(gpa, bytes, .{});
     defer file.deinit();
+    return importDecoded(gpa, &file);
+}
+
+/// Imports a decoded `.fig` file, which may be freed on return.
+fn importDecoded(gpa: Allocator, file: *const fig.File) Error!Imported {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     var report: Report = .{};
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    convert(arena.allocator(), &file, &report, &out.writer) catch |e| switch (e) {
+    convert(arena.allocator(), file, &report, &out.writer) catch |e| switch (e) {
         error.WriteFailed => return error.OutOfMemory,
         else => |e2| return e2,
     };
@@ -1716,6 +1721,7 @@ fn kindText(k: Kind) []const u8 {
 // ---- tests ---------------------------------------------------------------
 
 const testing = std.testing;
+const source = @import("source.zig");
 const Document = document.Document;
 const Shape = document.Shape;
 
@@ -1736,6 +1742,328 @@ fn reopen(gpa: Allocator, opened: *storage.Opened) !storage.Opened {
     defer out.deinit();
     try storage.save(&opened.doc, opened.source, &out.writer);
     return storage.open(gpa, out.written(), null);
+}
+
+/// The decoder's value for parsed JSON.
+fn figValue(a: Allocator, v: std.json.Value) Allocator.Error!Value {
+    return switch (v) {
+        .null => .null,
+        .bool => |b| .{ .bool = b },
+        .integer => |i| .{ .int = i },
+        .float => |f| .{ .float = f },
+        .number_string, .string => |s| .{ .string = s },
+        .array => |arr| blk: {
+            const out = try a.alloc(Value, arr.items.len);
+            for (arr.items, out) |x, *o| o.* = try figValue(a, x);
+            break :blk .{ .array = out };
+        },
+        .object => |obj| blk: {
+            const out = try a.alloc(fig.Field, obj.count());
+            for (obj.keys(), obj.values(), out) |k, x, *o| o.* = .{ .name = k, .value = try figValue(a, x) };
+            break :blk .{ .object = .{ .type_name = "", .fields = out } };
+        },
+    };
+}
+
+/// Imports a file of hand-written nodes as `importBytes` imports a decoded
+/// one. `nodes` is a JSON array of nodes with Figma's field names: the
+/// first is the document, every other one names its parent's id in
+/// `parent`, and siblings come bottom first. A GUID is written
+/// `{"sessionID":0,"localID":id}`, and geometry's `commandsBlob` is an
+/// index into `blobs`.
+fn importNodes(gpa: Allocator, nodes: []const u8, blobs: []const []const u8) !Imported {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, nodes, .{});
+    const list = try a.alloc(fig.Node, parsed.array.items.len);
+    for (parsed.array.items, list) |n, *node| {
+        const o = n.object;
+        node.* = .{
+            .guid = .{ .session_id = 0, .local_id = @intCast(o.get("id").?.integer) },
+            .parent = if (o.get("parent")) |p| .{ .session_id = 0, .local_id = @intCast(p.integer) } else null,
+            .position = "",
+            .type = o.get("type").?.string,
+            .name = if (o.get("name")) |s| s.string else "",
+            .visible = true,
+            .opacity = 1,
+            .size = null,
+            .transform = null,
+            .fields = try figValue(a, n),
+        };
+    }
+    var kids: std.AutoArrayHashMapUnmanaged(Guid, std.ArrayList(*const fig.Node)) = .empty;
+    for (list) |*node| if (node.parent) |p| {
+        const gop = try kids.getOrPut(a, p);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(a, node);
+    };
+    const blob_values = try a.alloc(Value, blobs.len);
+    for (blobs, blob_values) |b, *v| v.* = .{ .object = .{ .type_name = "", .fields = try a.dupe(fig.Field, &.{.{ .name = "bytes", .value = .{ .bytes = b } }}) } };
+    var file: fig.File = .{
+        .budget = undefined,
+        .arena = undefined,
+        .kind = .design,
+        .version = 0,
+        .message = .{ .object = .{ .type_name = "", .fields = try a.dupe(fig.Field, &.{.{ .name = "blobs", .value = .{ .array = blob_values } }}) } },
+        .nodes = list,
+        .images = &.{},
+        .meta_json = null,
+        .root_index = 0,
+        .child_map = .empty,
+    };
+    for (kids.keys(), kids.values()) |p, l| try file.child_map.put(a, p, l.items);
+    return importDecoded(gpa, &file);
+}
+
+/// A Figma path blob: a closed outline through `points`.
+fn outlineBlob(a: Allocator, points: []const [2]f32) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (points, 0..) |p, i| {
+        try out.append(a, if (i == 0) 1 else 2);
+        for (p) |v| {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, @bitCast(v), .little);
+            try out.appendSlice(a, &b);
+        }
+    }
+    try out.append(a, 0);
+    return out.items;
+}
+
+/// The token layer `id`'s `key` refers to in the file, as "group.name",
+/// or "" for none.
+fn tokenOf(a: Allocator, im: *Imported, id: document.Id, key: source.Key) ![]const u8 {
+    const p = source.propInfo(im.opened.source, id, key).?;
+    if (p.token_name.len == 0) return "";
+    return a.print("{s}.{s}", .{ p.token_group, p.token_name });
+}
+
+/// The design as it saves.
+fn savedText(a: Allocator, im: *Imported) ![]const u8 {
+    var out: Io.Writer.Allocating = .init(a);
+    try storage.save(&im.opened.doc, im.opened.source, &out.writer);
+    return out.written();
+}
+
+test "solid color styles become colors tokens that fills and strokes keep using" {
+    const gpa = testing.allocator;
+    var im = try importNodes(gpa,
+        \\[{"id":1,"type":"DOCUMENT"},
+        \\ {"id":2,"parent":1,"type":"CANVAS","name":"Page"},
+        \\ {"id":3,"parent":2,"type":"RECTANGLE","name":"Card","size":{"x":100,"y":50},
+        \\  "fillPaints":[{"type":"SOLID","color":{"r":0,"g":0,"b":0,"a":1}}],"styleIdForFill":{"guid":{"sessionID":0,"localID":11}}},
+        \\ {"id":4,"parent":2,"type":"RECTANGLE","name":"Edited","size":{"x":10,"y":10},"transform":{"m02":200},
+        \\  "fillPaints":[{"type":"SOLID","color":{"r":1,"g":0,"b":0,"a":1}}],"styleIdForFill":{"guid":{"sessionID":0,"localID":11}}},
+        \\ {"id":5,"parent":2,"type":"ELLIPSE","name":"Ring","size":{"x":10,"y":10},"transform":{"m02":300},"strokeWeight":2,
+        \\  "strokePaints":[{"type":"SOLID","color":{"r":1,"g":1,"b":1,"a":1}}],"styleIdForStrokeFill":{"assetRef":{"key":"lib-paper"}}},
+        \\ {"id":6,"parent":2,"type":"RECTANGLE","name":"Inherits","size":{"x":10,"y":10},"transform":{"m02":400},
+        \\  "fillPaints":[{"type":"SOLID","color":{"r":0,"g":0,"b":0,"a":1}}],"inheritFillStyleID":{"sessionID":0,"localID":11}},
+        \\ {"id":7,"parent":2,"type":"RECTANGLE","name":"Fade","size":{"x":10,"y":10},"transform":{"m02":500},
+        \\  "fillPaints":[{"type":"SOLID","color":{"r":0,"g":1,"b":0,"a":1}}],"styleIdForFill":{"guid":{"sessionID":0,"localID":13}}},
+        \\ {"id":10,"parent":1,"type":"CANVAS","name":"Styles","internalOnly":true},
+        \\ {"id":11,"parent":10,"type":"RECTANGLE","name":"Brand / Ink","fillPaints":[{"type":"SOLID","color":{"r":0,"g":0,"b":0,"a":1}}]},
+        \\ {"id":12,"parent":10,"type":"RECTANGLE","name":"Paper","key":"lib-paper","fillPaints":[{"type":"SOLID","color":{"r":1,"g":1,"b":1,"a":1}}]},
+        \\ {"id":13,"parent":10,"type":"RECTANGLE","name":"Two greens","fillPaints":[{"type":"SOLID","color":{"r":0,"g":1,"b":0,"a":1}},{"type":"SOLID","color":{"r":0,"g":0.5,"b":0,"a":1}}]}]
+    , &.{});
+    defer im.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const text = try savedText(arena.allocator(), &im);
+
+    // One token per style used with its own color; a style of several
+    // paints is no token, and its user keeps a plain color.
+    try testing.expectEqual(@as(u32, 2), im.report.tokens);
+    try testing.expect(std.mem.find(u8, text, "// 2 color styles became colors tokens.\n") != null);
+    try testing.expect(std.mem.find(u8, text, "colors = tokens {\n  Brand-Ink: #000000,\n  Paper: #FFFFFF\n}\n") != null);
+    const doc = &im.opened.doc;
+    const a = arena.allocator();
+    for ([_][]const u8{ "Card", "Inherits" }) |name|
+        try testing.expectEqualStrings("colors.Brand-Ink", try tokenOf(a, &im, (try shapeIn(doc, null, name)).id, .fill));
+    try testing.expectEqualStrings("colors.Paper", try tokenOf(a, &im, (try shapeIn(doc, null, "Ring")).id, .stroke));
+    // A fill changed away from its style keeps the color it shows.
+    const edited = try shapeIn(doc, null, "Edited");
+    try testing.expectEqual(Color.hex(0xFF0000), edited.fill.?);
+    try testing.expectEqualStrings("", try tokenOf(a, &im, edited.id, .fill));
+    try testing.expectEqualStrings("", try tokenOf(a, &im, (try shapeIn(doc, null, "Fade")).id, .fill));
+}
+
+test "the report counts what the editor can't keep, and pages without layers are left out" {
+    const gpa = testing.allocator;
+    var im = try importNodes(gpa,
+        \\[{"id":1,"type":"DOCUMENT"},
+        \\ {"id":2,"parent":1,"type":"CANVAS","name":"Empty"},
+        \\ {"id":3,"parent":1,"type":"CANVAS","name":"Only a slice"},
+        \\ {"id":4,"parent":3,"type":"SLICE","name":"Export area","size":{"x":50,"y":50}},
+        \\ {"id":5,"parent":1,"type":"CANVAS","name":"Losses"},
+        \\ {"id":6,"parent":5,"type":"RECTANGLE","name":"Sky","size":{"x":100,"y":50},
+        \\  "fillPaints":[{"type":"GRADIENT_LINEAR","stops":[{"color":{"r":0,"g":0,"b":1,"a":1},"position":0},{"color":{"r":1,"g":1,"b":1,"a":1},"position":1}]}],
+        \\  "rectangleCornerRadiiIndependent":true,"cornerRadius":4,"rectangleTopLeftCornerRadius":12,"rectangleBottomRightCornerRadius":0},
+        \\ {"id":7,"parent":5,"type":"TEXT","name":"Headline","size":{"x":200,"y":30},"transform":{"m12":100},
+        \\  "fontSize":24,"fontName":{"family":"Inter","style":"Bold Italic"},"textData":{"characters":"Mixed","characterStyleIDs":[0,0,1]}},
+        \\ {"id":8,"parent":5,"type":"TEXT","name":"Caption","size":{"x":200,"y":20},"transform":{"m12":150},
+        \\  "fontName":{"family":"Inter","style":"Bold Italic"},"textData":{"characters":"Same font"}},
+        \\ {"id":9,"parent":5,"type":"WIDGET","name":"Poll","size":{"x":10,"y":10}},
+        \\ {"id":10,"parent":5,"type":"SLICE","name":"Crop marks","size":{"x":1000,"y":1000},"transform":{"m02":-500}}]
+    , &.{});
+    defer im.deinit();
+    const r = &im.report;
+    try testing.expectEqual(@as(u32, 2), r.empty_pages);
+    try testing.expectEqual(@as(usize, 1), r.pages.items.len);
+    const doc = &im.opened.doc;
+    try testing.expectEqual(@as(usize, 1), doc.pageCount());
+    // The slice marks an export area and widens nothing.
+    try testing.expectEqual(@as(f32, 200 + 2 * margin), doc.width);
+    try testing.expectEqual(@as(f32, 170 + 2 * margin), doc.height);
+
+    // A gradient shows its first stop; differing corners their largest.
+    const sky = try shapeIn(doc, null, "Sky");
+    try testing.expectEqual(Color.hex(0x0000FF), sky.fill.?);
+    try testing.expectEqual(@as(f32, 12), sky.corner_radius);
+    // Italic text keeps its weight; the font is noted once for both texts.
+    const headline = try shapeIn(doc, null, "Headline");
+    try testing.expectEqual(@as(f32, 700), headline.font_weight);
+    try testing.expectEqual(@as(f32, 24), headline.font_size);
+    try testing.expectEqual(@as(f32, 12), (try shapeIn(doc, null, "Caption")).font_size);
+    try testing.expectError(error.TestShapeMissing, shapeIn(doc, null, "Poll"));
+
+    const expected = [_]struct { Loss, u32, []const u8 }{
+        .{ .gradients, 1, "Sky" },
+        .{ .corner_radii, 1, "Sky" },
+        .{ .fonts, 1, "Inter Bold Italic" },
+        .{ .mixed_text, 1, "Headline" },
+        .{ .other_layers, 1, "Poll" },
+    };
+    for (expected) |e| {
+        try testing.expectEqual(e[1], r.counts.get(e[0]));
+        try testing.expectEqualStrings(e[2], r.examples.get(e[0]).items[0]);
+    }
+    try testing.expectEqual(expected.len, r.lossCount());
+    var notes: Io.Writer.Allocating = .init(gpa);
+    defer notes.deinit();
+    try r.writeNotes(&notes.writer);
+    try testing.expect(std.mem.startsWith(u8, notes.written(), "2 empty pages were left out.\n"));
+}
+
+test "lines, outlines and shapes Figma draws as paths become vectors with their strokes" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const square = try outlineBlob(a, &.{ .{ 0, 0 }, .{ 10, 0 }, .{ 10, 10 }, .{ 0, 10 } });
+    const triangle = try outlineBlob(a, &.{ .{ 0, 0 }, .{ 20, 0 }, .{ 10, 20 } });
+    var im = try importNodes(gpa,
+        \\[{"id":1,"type":"DOCUMENT"},
+        \\ {"id":2,"parent":1,"type":"CANVAS","name":"Page"},
+        \\ {"id":3,"parent":2,"type":"LINE","name":"Divider","size":{"x":100,"y":0},"strokeWeight":4,
+        \\  "strokePaints":[{"type":"SOLID","color":{"r":0,"g":0,"b":0,"a":1}}],"transform":{"m00":0,"m01":-1,"m10":1,"m11":0,"m02":50}},
+        \\ {"id":4,"parent":2,"type":"VECTOR","name":"Tick","size":{"x":10,"y":10},"transform":{"m02":100},"strokeWeight":2,"dashPattern":[3,3],
+        \\  "strokePaints":[{"type":"SOLID","color":{"r":1,"g":0,"b":0,"a":1}}],"strokeGeometry":[{"commandsBlob":0}]},
+        \\ {"id":5,"parent":2,"type":"VECTOR","name":"Arrow","size":{"x":20,"y":20},"transform":{"m02":200},"strokeWeight":1.5,"dashPattern":[6,4],
+        \\  "fillPaints":[{"type":"SOLID","color":{"r":0,"g":0,"b":1,"a":1}}],"strokePaints":[{"type":"SOLID","color":{"r":0,"g":0,"b":0,"a":1}}],
+        \\  "fillGeometry":[{"commandsBlob":1}]},
+        \\ {"id":6,"parent":2,"type":"ROUNDED_RECTANGLE","name":"Tab","size":{"x":10,"y":10},"transform":{"m02":300},
+        \\  "fillPaints":[{"type":"SOLID","color":{"r":0,"g":1,"b":0,"a":1}}],"rectangleCornerRadiiIndependent":true,"rectangleTopLeftCornerRadius":5,
+        \\  "fillGeometry":[{"commandsBlob":0}]},
+        \\ {"id":7,"parent":2,"type":"STAR","name":"Ghost","size":{"x":10,"y":10},"transform":{"m02":400},
+        \\  "fillPaints":[{"type":"SOLID","color":{"r":0,"g":1,"b":0,"a":1}}]}]
+    , &.{ square, triangle });
+    defer im.deinit();
+    const doc = &im.opened.doc;
+
+    // A vertical line gets room across it for its stroke.
+    const divider = try shapeIn(doc, null, "Divider");
+    try testing.expectEqual(Kind.vector, divider.kind);
+    try testing.expectEqual(@as(f32, 4), divider.w);
+    try testing.expectEqual(@as(f32, 100), divider.h);
+    try testing.expectEqualStrings("M0.5 0L0.5 1", divider.path);
+    try testing.expectEqual(Color.hex(0x000000), divider.stroke.?);
+    try testing.expectEqual(@as(f32, 4), divider.stroke_width);
+
+    // A stroke alone is Figma's outline of it, filled, dashes included.
+    const tick = try shapeIn(doc, null, "Tick");
+    try testing.expectEqualStrings("M0 0L1 0L1 1L0 1Z", tick.path);
+    try testing.expectEqual(Color.hex(0xFF0000), tick.fill.?);
+    try testing.expectEqual(@as(?Color, null), tick.stroke);
+    try testing.expectEqual(@as(f32, 0), tick.stroke_dash);
+
+    // A fill keeps the stroke over it, with its dashes.
+    const arrow = try shapeIn(doc, null, "Arrow");
+    try testing.expectEqualStrings("M0 0L1 0L0.5 1Z", arrow.path);
+    try testing.expectEqual(Color.hex(0x0000FF), arrow.fill.?);
+    try testing.expectEqual(Color.hex(0x000000), arrow.stroke.?);
+    try testing.expectEqual(@as(f32, 1.5), arrow.stroke_width);
+    try testing.expectEqual(@as(f32, 6), arrow.stroke_dash);
+    try testing.expectEqual(@as(f32, 4), arrow.stroke_gap);
+
+    // Corners that differ need the outline Figma stores.
+    const tab = try shapeIn(doc, null, "Tab");
+    try testing.expectEqual(Kind.vector, tab.kind);
+    try testing.expectEqualStrings("M0 0L1 0L1 1L0 1Z", tab.path);
+    try testing.expectEqual(@as(u32, 0), im.report.counts.get(.corner_radii));
+
+    // A shape without an outline in the file draws nothing and is noted.
+    try testing.expectEqualStrings("", (try shapeIn(doc, null, "Ghost")).path);
+    try testing.expectEqual(@as(u32, 1), im.report.counts.get(.vectors));
+    try testing.expectEqualStrings("Ghost", im.report.examples.get(.vectors).items[0]);
+}
+
+test "instances take component properties and overrides, and library components get the Components page" {
+    const gpa = testing.allocator;
+    var im = try importNodes(gpa,
+        \\[{"id":1,"type":"DOCUMENT"},
+        \\ {"id":2,"parent":1,"type":"CANVAS","name":"Page"},
+        \\ {"id":3,"parent":2,"type":"SYMBOL","name":"Button","size":{"x":100,"y":40},
+        \\  "fillPaints":[{"type":"SOLID","color":{"r":0.8,"g":0.8,"b":0.8,"a":1}}]},
+        \\ {"id":4,"parent":3,"type":"TEXT","name":"Label","size":{"x":80,"y":20},"transform":{"m02":10,"m12":10},"fontSize":14,
+        \\  "textData":{"characters":"Button"},"componentPropRefs":[
+        \\   {"defID":{"sessionID":0,"localID":91},"componentPropNodeField":"TEXT_DATA","isDeleted":true},
+        \\   {"defID":{"sessionID":0,"localID":90},"componentPropNodeField":"TEXT_DATA"}]},
+        \\ {"id":5,"parent":3,"type":"RECTANGLE","name":"Outline","size":{"x":100,"y":40}},
+        \\ {"id":6,"parent":2,"type":"INSTANCE","name":"Buy","size":{"x":100,"y":40},"transform":{"m12":100},
+        \\  "fillPaints":[{"type":"SOLID","color":{"r":0.8,"g":0.8,"b":0.8,"a":1}}],
+        \\  "symbolData":{"symbolID":{"sessionID":0,"localID":3},"symbolOverrides":[
+        \\   {"guidPath":{"guids":[{"sessionID":0,"localID":5}]},"strokePaints":[{"type":"SOLID","color":{"r":1,"g":0,"b":0,"a":1}}],"strokeWeight":3},
+        \\   {"guidPath":{"guids":[{"sessionID":0,"localID":4}]},"fontSize":18}]},
+        \\  "componentPropAssignments":[
+        \\   {"defID":{"sessionID":0,"localID":91},"value":{"textValue":{"characters":"Deleted"}}},
+        \\   {"defID":{"sessionID":0,"localID":90},"value":{"textValue":{"characters":"Buy now"}}}]},
+        \\ {"id":7,"parent":2,"type":"INSTANCE","name":"Plain","size":{"x":30,"y":30},"transform":{"m12":200},
+        \\  "fillPaints":[{"type":"SOLID","color":{"r":1,"g":0,"b":0,"a":1}}],
+        \\  "symbolData":{"symbolID":{"sessionID":0,"localID":21}}},
+        \\ {"id":20,"parent":1,"type":"CANVAS","name":"Library","internalOnly":true},
+        \\ {"id":21,"parent":20,"type":"SYMBOL","name":"Badge","size":{"x":30,"y":30},
+        \\  "fillPaints":[{"type":"SOLID","color":{"r":1,"g":0,"b":0,"a":1}}]}]
+    , &.{});
+    defer im.deinit();
+    try testing.expectEqual(@as(u32, 1), im.report.library);
+    try testing.expectEqual(@as(u32, 2), im.report.instances);
+    try testing.expectEqual(@as(usize, 0), im.report.lossCount());
+
+    var again = try reopen(gpa, &im.opened);
+    defer again.deinit();
+    for ([_]*Document{ &im.opened.doc, &again.doc }) |doc| {
+        // The live property sets the text; the deleted one doesn't.
+        const label = try shapeIn(doc, "Buy", "Label");
+        try testing.expectEqualStrings("Buy now", label.text);
+        try testing.expectEqual(@as(f32, 18), label.font_size);
+        const outline = try shapeIn(doc, "Buy", "Outline");
+        try testing.expectEqual(Color.hex(0xFF0000), outline.stroke.?);
+        try testing.expectEqual(@as(f32, 3), outline.stroke_width);
+        // The component itself is unchanged.
+        try testing.expectEqualStrings("Button", (try shapeIn(doc, "Button", "Label")).text);
+        try testing.expectEqual(@as(f32, 14), (try shapeIn(doc, "Button", "Label")).font_size);
+        try testing.expectEqual(@as(?Color, null), (try shapeIn(doc, "Button", "Outline")).stroke);
+
+        // The library's Badge is drawn on the Components page, and Plain
+        // is an instance of it.
+        try testing.expectEqual(Color.hex(0xFF0000), (try shapeIn(doc, null, "Plain")).fill.?);
+        try testing.expectEqual(@as(usize, 2), doc.pageCount());
+        try testing.expectEqualStrings("Components", doc.pageName(1));
+        doc.showPage(1);
+        _ = try shapeIn(doc, null, "Badge");
+        doc.showPage(0);
+    }
 }
 
 test "component property assignments set a part's text and visibility, and swaps are noted" {
