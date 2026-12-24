@@ -20,6 +20,13 @@
 (layer base: (identifier) @type)
 (imported_name file: (identifier) @namespace)
 (imported_name name: (identifier) @type)
+; `@variants(danger)` and `@with-variant(Button.danger)` name components too.
+[
+  "@variants"
+  "@with-variant"
+] @attribute
+(variants name: (identifier) @type)
+(with_variant name: (identifier) @type)
 (import alias: (identifier) @namespace)
 
 ; Names that the file defines.
@@ -64,4 +71,6 @@
 [
   "{"
   "}"
+  "("
+  ")"
 ] @punctuation.bracket

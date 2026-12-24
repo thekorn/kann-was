@@ -514,3 +514,60 @@ page "Dialog" {
                 (identifier)
                 (string
                   (string_content))))))))))
+
+==================
+Variants and a nested instance's variant
+==================
+
+@variants(danger, loading)
+export button = frame {
+  label = text {contents: "Save"}
+}
+
+danger = frame : button {fill: #D92D20}
+
+dialog = frame : Toolbar.toolbar {
+  @with-variant(Button.danger)
+  discard {}
+}
+
+---
+
+(source_file
+  (layer
+    (variants
+      (identifier)
+      (identifier))
+    (identifier)
+    (identifier)
+    (block
+      (layer
+        (identifier)
+        (identifier)
+        (block
+          (property
+            (identifier)
+            (string
+              (string_content)))))))
+  (layer
+    (identifier)
+    (identifier)
+    (identifier)
+    (block
+      (property
+        (identifier)
+        (color))))
+  (layer
+    (identifier)
+    (identifier)
+    (imported_name
+      (identifier)
+      (identifier))
+    (block
+      (override
+        (with_variant
+          (imported_name
+            (identifier)
+            (identifier)))
+        (identifier)
+        (block)))))

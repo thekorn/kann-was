@@ -81,6 +81,7 @@ module.exports = grammar({
 
     // `name = frame { ... }`, or an instance `name = frame : base { ... }`.
     layer: $ => seq(
+      optional(field('variants', $.variants)),
       optional('export'),
       field('name', name($)),
       '=',
@@ -114,8 +115,25 @@ module.exports = grammar({
       field('value', $._value),
     ),
 
-    // `label { contents: "OK" }` inside an instance.
-    override: $ => seq(field('name', name($)), field('body', $.block)),
+    // `@variants(danger, loading)` above a component: the instances of it
+    // that are its variants.
+    variants: $ => seq('@variants', '(', commaOptional(field('name', $.identifier)), ')'),
+
+    // `label { contents: "OK" }` inside an instance; after
+    // `@with-variant(Button.danger)`, a nested instance shown as that
+    // variant of its component.
+    override: $ => seq(
+      optional(field('with_variant', $.with_variant)),
+      field('name', name($)),
+      field('body', $.block),
+    ),
+
+    with_variant: $ => seq(
+      '@with-variant',
+      '(',
+      field('name', choice($.identifier, $.imported_name)),
+      ')',
+    ),
 
     _value: $ => choice(
       $.number,
