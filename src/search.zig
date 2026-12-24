@@ -3,8 +3,8 @@
 //! instance, when the component it places does, so "button" also finds
 //! `submit = frame : button`. Each hit carries what tells repeated names
 //! apart: its page, the names of the layers it sits in, what it is in the
-//! source (a component, an instance of one, a part copied into an
-//! instance) and, when all that is alike, its place among its twins.
+//! source (a component, a variant of one, an instance of one, a part
+//! copied into an instance) and, when all that is alike, its place among its twins.
 //! Searching reads the design and changes nothing.
 const std = @import("std");
 const document = @import("document.zig");
@@ -17,6 +17,8 @@ const Id = document.Id;
 pub const Role = enum {
     /// A top-level layer that is exported or that instances place.
     component,
+    /// A top-level instance its component's `@variants` lists.
+    variant,
     /// `name = frame : base`, at any depth.
     instance,
     layer,
@@ -30,9 +32,11 @@ pub const Hit = struct {
     kind: document.Kind,
     name: []const u8,
     role: Role,
-    /// The component an instance places, as written, such as "button" or
-    /// "Button.button" for an imported one; "" for other roles.
+    /// The component an instance or variant places, as written, such as
+    /// "button" or "Button.button" for an imported one; "" for other roles.
     component: []const u8 = "",
+    /// How many variants a component's `@variants` lists.
+    variants: usize = 0,
     /// The layers it sits in, outermost first, joined by " / "; "" at the
     /// top level.
     path: []const u8 = "",
@@ -92,10 +96,11 @@ pub fn find(a: Allocator, doc: *const Document, src: ?*source.Source, query_in: 
             else
                 continue;
             const role: Role = if (info) |n|
-                (if (n.component != null) .instance else if (n.part) .part else if (n.top_level and (n.exported or placed.contains(n.name))) .component else .layer)
+                (if (n.variant_of != null) .variant else if (n.component != null) .instance else if (n.part) .part else if (n.top_level and (n.exported or placed.contains(n.name))) .component else .layer)
             else
                 .layer;
             var hit: Hit = .{ .page = p, .id = sh.id, .kind = sh.kind, .name = sh.name, .role = role, .component = component, .hidden = !sh.visible };
+            if (role == .component) hit.variants = info.?.variants.len;
             hit.path = try ancestors(a, shapes, &at, sh, &hit.hidden);
             try hits.append(a, .{ .hit = hit, .score = score, .order = shapes.len - i });
         }
@@ -247,4 +252,32 @@ test "twins in one frame are numbered, hidden frames mark their layers, and a de
     try testing.expectEqual(Role.layer, r.hits[2].role);
     try testing.expect(!r.hits[2].hidden);
     try testing.expectEqual(0, r.hits[2].of);
+}
+
+test "a component counts its variants, and a variant is found as one through its base" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var opened = try storage.open(testing.allocator,
+        \\kannwas 2
+        \\submit = frame : button {}
+        \\@variants(danger, quiet)
+        \\button = frame {width: 10, height: 10}
+        \\danger = frame : button {}
+        \\quiet = frame : button {}
+        \\
+    , null);
+    defer opened.deinit();
+    const r = try find(a, &opened.doc, opened.source, "button", 50);
+    try testing.expectEqual(4, r.total);
+    try testing.expectEqual(Role.component, r.hits[0].role);
+    try testing.expectEqual(2, r.hits[0].variants);
+    // Variants before plain instances, though `submit` is painted first.
+    for (r.hits[1..3], [_][]const u8{ "quiet", "danger" }) |h, name| {
+        try testing.expectEqual(Role.variant, h.role);
+        try testing.expectEqualStrings(name, h.name);
+        try testing.expectEqualStrings("button", h.component);
+        try testing.expectEqual(0, h.variants);
+    }
+    try testing.expectEqual(Role.instance, r.hits[3].role);
 }

@@ -1203,6 +1203,8 @@ function hitRow(h, i, pages) {
   const badge = (text, accent) => top.append(el("span", accent ? "badge accent" : "badge", text));
   if (h.of > 1) badge(`${h.nth} of ${h.of}`, false);
   if (h.role === "component") badge("Component", true);
+  if (h.variants > 0) badge(`${h.variants} variant${h.variants === 1 ? "" : "s"}`, false);
+  if (h.role === "variant") badge(`Variant of ${h.component}`, true);
   if (h.role === "instance") badge(`Instance of ${h.component}`, true);
   if (h.hidden) badge("Hidden", false);
   li.querySelector(".hit-path").textContent = h.path ? `in ${h.path}` : "Top level";

@@ -171,7 +171,11 @@ fn hitRow(c: *ui.Context, doc: *const document.Document, h: search.Hit, active: 
     ui.text(c, h.name, .{ .size = 13, .weight = .medium, .color = theme.text.alpha(dim), .truncate = .ellipsis });
     if (h.of > 1) badge(c, c.print("{d} of {d}", .{ h.nth, h.of }), false);
     switch (h.role) {
-        .component => badge(c, "Component", true),
+        .component => {
+            badge(c, "Component", true);
+            if (h.variants > 0) badge(c, c.print("{d} variant{s}", .{ h.variants, if (h.variants == 1) "" else "s" }), false);
+        },
+        .variant => badge(c, c.print("Variant of {s}", .{h.component}), true),
         .instance => badge(c, c.print("Instance of {s}", .{h.component}), true),
         .part => {},
         .layer => {},
