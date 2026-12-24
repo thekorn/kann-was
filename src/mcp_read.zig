@@ -81,7 +81,7 @@ pub const tools: []const Tool = &.{
         .name = "get_layers",
         .title = "Get layers in detail",
         .description =
-        \\Returns layers in full: hierarchy (parent, children, paint index, path), geometry (absolute x, y, width, height and left, top relative to the parent), style (fill, stroke, stroke_width, opacity, corner_radius), text (text, font_size, align), visibility, lock and selection.
+        \\Returns layers in full: hierarchy (parent, children, paint index, path), geometry (absolute x, y, width, height and left, top relative to the parent), style (fill, stroke, stroke_width, opacity, corner_radius), text (text, font_size, align), a vector's outline (outline, SVG path data in its box from 0 to 1), visibility, lock and selection.
         \\`source` explains the layer in the v2 file as of the last open or save: its identifier, the component it is an instance of, the instance it is part of, which properties come from the layer itself, an instance override, a component or a default and which token each refers to. `source` is null for a layer added since. An instance also lists its `overrides`.
         ,
         .input_schema =
@@ -328,9 +328,14 @@ fn kindName(k: Kind) []const u8 {
     };
 }
 
-/// The field name tools use for a v2 key: `contents` is `text`.
+/// The field name tools use for a v2 key: `contents` is `text`, and a
+/// vector's `path` is `outline`, apart from the layer's v2 `path`.
 fn fieldName(k: Key) []const u8 {
-    return if (k == .contents) "text" else @tagName(k);
+    return switch (k) {
+        .contents => "text",
+        .path => "outline",
+        else => @tagName(k),
+    };
 }
 
 fn writeNull(c: *Ctx) Ctx.Error!void {
@@ -1253,6 +1258,31 @@ test "tokens list their values, aliases and users; components their instances" {
     try expectInt(h.id("button"), get(button, &.{"id"}));
     try expectStr("The component.", get(button, &.{ "comments", "0" }));
     try expectStr("card/ok", get(button, &.{ "instances", "0", "path" }));
+}
+
+test "vectors read their outline and dashes, pictures their type and size without their data" {
+    var h: Harness = undefined;
+    try h.init(
+        \\kannwas 2
+        \\artboard {width: 400, height: 300}
+        \\tick = vector {width: 40, height: 40, path: "M0 0L1 1", stroke: #112233, stroke-width: 2, stroke-dash: 6, stroke-gap: 4, stroke-round: true}
+        \\photo = frame {left: 100, width: 50, height: 50, image: "data:image/png;base64,iVBORw0KGgo=", image-fit: .contain}
+        \\
+    );
+    defer h.deinit();
+    const tick = get(try h.ok("get_layers", "{\"layers\":[\"tick\"]}"), &.{ "layers", "0" });
+    try expectStr("vector", get(tick, &.{"kind"}));
+    // `path` stays the layer's v2 path; the outline has a name of its own.
+    try expectStr("tick", get(tick, &.{"path"}));
+    try expectStr("M0 0L1 1", get(tick, &.{"outline"}));
+    try expectInt(6, get(tick, &.{"stroke_dash"}));
+    try expectInt(4, get(tick, &.{"stroke_gap"}));
+    try testing.expect(get(tick, &.{"stroke_round"}).bool);
+    try testing.expect(tick.object.get("image") == null);
+
+    const photo = get(try h.ok("get_layers", "{\"layers\":[\"photo\"]}"), &.{ "layers", "0" });
+    try expectStr("data:image/png;base64,… (34 characters)", get(photo, &.{"image"}));
+    try expectStr("contain", get(photo, &.{"image_fit"}));
 }
 
 test "a layer added since the last save reads by id, without a path or source" {
