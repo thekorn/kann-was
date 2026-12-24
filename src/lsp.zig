@@ -73,6 +73,12 @@ const Node = struct {
     kind_span: ?Span = null,
     /// The component an instance names after `:`.
     base: ?Span = null,
+    /// The names in `@variants(…)` above a top-level layer.
+    variants: []const Span = &.{},
+    /// The top-level layer whose `@variants` lists this one.
+    variant_of: ?*Node = null,
+    /// The name in `@with-variant(…)` above an override block.
+    with_variant: ?Span = null,
     exported: bool = false,
     /// A group declared with `mode`: its entries name tokens of other groups.
     mode: bool = false,
@@ -256,6 +262,9 @@ pub const Analysis = struct {
         an.lexemes = try an.lex(body);
         var p: Parser = .{ .an = an };
         try p.parseTop();
+        for (an.items.items) |n| for (n.variants) |v| if (an.local(an.slice(v))) |target| {
+            if (target.variant_of == null and target != n) target.variant_of = n;
+        };
         if (an.world) |w| for (an.imports.items) |*imp| {
             imp.file = try an.load(w, imp.*);
             if (imp.file) |f| try an.add(imp.span, .{ .file = f }, false);
@@ -367,7 +376,7 @@ pub const Analysis = struct {
     fn visible(an: *const Analysis) Allocator.Error![]const Visible {
         var out: std.ArrayList(Visible) = .empty;
         for (an.items.items) |n| try out.append(an.a, .{ .n = n });
-        for (an.imports.items) |imp| if (imp.file) |f| for (f.items.items) |n| if (n.exported) try out.append(an.a, .{ .alias = imp.alias, .n = n });
+        for (an.imports.items) |imp| if (imp.file) |f| for (f.items.items) |n| if (shared(n)) try out.append(an.a, .{ .alias = imp.alias, .n = n });
         return out.items;
     }
 
@@ -380,7 +389,13 @@ pub const Analysis = struct {
     /// What this file exports as `name`. Files see only what their own
     /// imports export, so this doesn't look further.
     fn exportedTop(an: *const Analysis, name: []const u8, what: What) ?*Node {
-        for (an.items.items) |n| if (n.what == what and n.exported and std.mem.eql(u8, an.slice(n.name), name)) return n;
+        for (an.items.items) |n| if (n.what == what and shared(n) and std.mem.eql(u8, an.slice(n.name), name)) return n;
+        return null;
+    }
+
+    /// This file's own top-level layer `name`.
+    fn local(an: *const Analysis, name: []const u8) ?*Node {
+        for (an.items.items) |n| if (n.what == .layer and std.mem.eql(u8, an.slice(n.name), name)) return n;
         return null;
     }
 
@@ -557,11 +572,29 @@ pub const Analysis = struct {
                     else if (!an.imported(name))
                         try an.add(b, .{ .unknown = try an.a.print("No component named `{s}`", .{name}) }, false);
                 }
+                for (n.variants) |v| {
+                    const name = an.slice(v);
+                    if (an.local(name)) |target|
+                        try an.add(v, .{ .layer = target }, false)
+                    else if (std.mem.findScalar(u8, name, '.') != null)
+                        try an.add(v, .{ .unknown = try an.a.print("Variants live in their base's file: `{s}` is in another", .{name}) }, false)
+                    else
+                        try an.add(v, .{ .unknown = try an.a.print("No layer named `{s}` in this file", .{name}) }, false);
+                }
             },
-            .override => if (an.overridden(n, 0)) |l|
-                try an.add(n.name, .{ .layer = l }, false)
-            else if (!an.inImported(n))
-                try an.add(n.name, .{ .unknown = try an.a.print("No child layer named `{s}` to override here", .{an.slice(n.name)}) }, false),
+            .override => {
+                if (an.overridden(n, 0)) |l|
+                    try an.add(n.name, .{ .layer = l }, false)
+                else if (!an.inImported(n))
+                    try an.add(n.name, .{ .unknown = try an.a.print("No child layer named `{s}` to override here", .{an.slice(n.name)}) }, false);
+                if (n.with_variant) |v| {
+                    const name = an.slice(v);
+                    if (an.top(name, .layer)) |target|
+                        try an.add(v, .{ .layer = target }, false)
+                    else if (!an.imported(name))
+                        try an.add(v, .{ .unknown = try an.a.print("No component named `{s}`", .{name}) }, false);
+                }
+            },
         }
         for (n.props.items) |p| {
             if (n.what == .group) try an.add(p.key, .{ .entry = p }, true) else try an.add(p.key, .{ .key = p }, false);
@@ -732,6 +765,51 @@ fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
 }
 
+/// The annotation whose parentheses `pos` is in, such as "variants" for
+/// `@variants(a, |`.
+fn annotationAt(an: *const Analysis, pos: u32) ?[]const u8 {
+    var i = an.lexemes.len;
+    while (i > 0 and an.lexemes[i - 1].span.end > pos) i -= 1;
+    // Back over the names typed so far.
+    while (i > 0 and (an.lexemes[i - 1].tag == .ident or an.lexemes[i - 1].tag == .comma)) i -= 1;
+    if (i < 3) return null;
+    const open = an.lexemes[i - 1];
+    const word = an.lexemes[i - 2];
+    const at = an.lexemes[i - 3];
+    if (open.tag != .other or !std.mem.eql(u8, an.slice(open.span), "(")) return null;
+    if (word.tag != .ident or at.tag != .other or !std.mem.eql(u8, an.slice(at.span), "@")) return null;
+    return an.slice(word.span);
+}
+
+/// Whether one of `spans` holds `pos`.
+fn spanAt(spans: []const Span, pos: u32) bool {
+    for (spans) |s| if (s.contains(pos)) return true;
+    return false;
+}
+
+/// Whether files that import `n`'s file can use it: it is exported, or a
+/// variant of a layer they can use.
+fn shared(n: *const Node) bool {
+    var cur = n;
+    var hops: usize = 0;
+    while (!cur.exported) : (hops += 1) {
+        if (hops > max_hops) return false;
+        cur = cur.variant_of orelse return false;
+    }
+    return true;
+}
+
+/// The base of `n`'s variant family.
+fn familyRoot(n: *Node) *Node {
+    var cur = n;
+    var hops: usize = 0;
+    while (cur.variant_of) |up| : (hops += 1) {
+        if (hops > max_hops) break;
+        cur = up;
+    }
+    return cur;
+}
+
 /// Builds the block tree from the tokens. It skips what it does not
 /// understand instead of failing.
 const Parser = struct {
@@ -761,15 +839,45 @@ const Parser = struct {
         return ptr;
     }
 
+    /// `@word(a, B.b)` at `@`: records the word as a keyword and returns
+    /// it with the names, or null when `@` starts nothing.
+    fn annotation(p: *Parser) Allocator.Error!?struct { word: []const u8, names: []const Span } {
+        const at = p.peek(0).?;
+        if (at.tag != .other or !std.mem.eql(u8, p.text(at), "@") or !p.isTag(1, .ident)) return null;
+        const word = p.peek(1).?;
+        try p.an.add(word.span, .{ .keyword = p.text(word) }, false);
+        p.i += 2;
+        var names: std.ArrayList(Span) = .empty;
+        if (p.peek(0)) |open| if (open.tag == .other and std.mem.eql(u8, p.text(open), "(")) {
+            p.i += 1;
+            while (p.peek(0)) |t| {
+                if (t.tag == .ident) {
+                    try names.append(p.an.a, t.span);
+                } else if (t.tag != .comma) {
+                    if (t.tag == .other and std.mem.eql(u8, p.text(t), ")")) p.i += 1;
+                    break;
+                }
+                p.i += 1;
+            }
+        };
+        return .{ .word = p.text(word), .names = names.items };
+    }
+
     fn parseTop(p: *Parser) Allocator.Error!void {
         const a = p.an.a;
         // The page whose body the items are in.
         var page: ?*Node = null;
+        // `@variants(…)` waiting for the layer it is above.
+        var variants: []const Span = &.{};
         while (p.peek(0)) |t| {
             if (t.tag == .r_brace) if (page) |pg| {
                 pg.close = t.span.start;
                 page = null;
             };
+            if (try p.annotation()) |ann| {
+                if (std.mem.eql(u8, ann.word, "variants")) variants = ann.names;
+                continue;
+            }
             if (t.tag != .ident) {
                 p.i += 1;
                 continue;
@@ -839,6 +947,8 @@ const Parser = struct {
                 const n = try p.layer(name, null);
                 n.exported = exported;
                 n.page = page;
+                n.variants = variants;
+                variants = &.{};
                 try p.item(n);
             }
         }
@@ -892,11 +1002,17 @@ const Parser = struct {
         n.has_body = true;
         n.open = p.peek(0).?.span.end;
         p.i += 1;
+        // `@with-variant(…)` waiting for the override block it is above.
+        var with: ?Span = null;
         while (p.peek(0)) |t| {
             if (t.tag == .r_brace) {
                 n.close = t.span.start;
                 p.i += 1;
                 return;
+            }
+            if (try p.annotation()) |ann| {
+                if (std.mem.eql(u8, ann.word, "with-variant") and ann.names.len > 0) with = ann.names[0];
+                continue;
             }
             if (t.tag != .ident) {
                 p.i += 1;
@@ -939,7 +1055,8 @@ const Parser = struct {
                     try n.children.append(a, try p.layer(t, n));
                 },
                 .l_brace => {
-                    const o = try p.node(.{ .what = .override, .name = t.span, .parent = n });
+                    const o = try p.node(.{ .what = .override, .name = t.span, .parent = n, .with_variant = with });
+                    with = null;
                     p.i += 1;
                     try p.body(o);
                     try n.children.append(a, o);
@@ -1159,6 +1276,8 @@ fn keywordDoc(s: []const u8) ?[]const u8 {
         .{ "export", "Marks a component, token group or mode as public: files that import this one can use it." },
         .{ "import", "Brings in another `.kw` file, by its path relative to this one. With `as Alias`, use its exported names as `Alias.name`; without, by their own names." },
         .{ "as", "Names an imported file: its exports are then `Alias.component` and `Alias.group.token`." },
+        .{ "variants", "Lists the variants of the layer below: top-level instances of it in this file, which hold only what differs. Files that can use the layer can use its variants too." },
+        .{ "with-variant", "Shows another member of a nested instance's variant family, the component or one of its variants, in the override block below. The block's overrides still apply." },
         .{ "thread", "A comment thread on the layer, or with a property name, such as `thread fill`, on that property: `comment {by, at, text}` lines, oldest first, and `resolved-by` and `resolved-at` once someone resolves it." },
         .{ "none", "No color." },
         .{ "true", "Boolean true." },
@@ -1388,8 +1507,14 @@ pub const Features = struct {
         } else {
             try w.print("**{s}** · {s} in `{s}`", .{ an.slice(n.name), kind, an.slice(n.parent.?.name) });
         }
-        if (n.base) |b| try w.print(", an instance of `{s}`", .{an.slice(b)});
+        if (n.variant_of) |v| {
+            try w.print(", a variant of `{s}`", .{an.slice(v.name)});
+        } else if (n.base) |b| try w.print(", an instance of `{s}`", .{an.slice(b)});
         try f.printComments(w, n.name.start);
+        if (n.variants.len > 0) {
+            try w.writeAll("\n\nVariants:");
+            for (n.variants) |v| try w.print(" `{s}`", .{an.slice(v)});
+        }
 
         const width = if (an.lookup(n, .width)) |p| if (p.value) |v| try an.eval(v, null, null) else null else null;
         const height = if (an.lookup(n, .height)) |p| if (p.value) |v| try an.eval(v, null, null) else null else null;
@@ -1452,6 +1577,19 @@ pub const Features = struct {
         const block = an.blockAt(c.start);
         const prev = before[0];
         if (space and (prefix.len > 0 or prev == null or (prev.?.tag != .colon and prev.?.tag != .equals))) return c.out.items;
+
+        // `@|`: the annotations that may stand here.
+        if (prev != null and prev.?.tag == .other and prev.?.span.end == c.start and std.mem.eql(u8, an.slice(prev.?.span), "@")) {
+            if (block) |b| {
+                if (b.what == .override or (b.what == .layer and b.base != null))
+                    try c.snippet("with-variant", "with-variant(${1})", "show another variant of the nested instance below");
+            } else try c.snippet("variants", "variants(${1})", "list the variants of the layer below");
+            return c.out.items;
+        }
+        if (annotationAt(an, c.start)) |word| {
+            if (std.mem.eql(u8, word, "variants")) try c.variants() else if (std.mem.eql(u8, word, "with-variant")) if (block) |b| try c.family(b);
+            return c.out.items;
+        }
 
         if (prev != null and prev.?.tag == .colon) {
             const key = before[1] orelse return c.out.items;
@@ -1860,6 +1998,45 @@ const Completer = struct {
     }
 
     /// Top-level layers of `kind` that an instance can build on.
+    /// For `@variants(|`: this file's instances of the layer below that no
+    /// `@variants` lists yet.
+    fn variants(c: *Completer) (Allocator.Error || Io.Writer.Error)!void {
+        const an = c.f.an;
+        const base = for (an.items.items) |n| {
+            if (n.what == .layer and n.name.start > c.pos) break n;
+        } else return;
+        for (an.items.items) |n| if (n.what == .layer and an.baseOf(n) == base) {
+            if (n.variant_of != null and !(n.variant_of == base and spanAt(base.variants, c.start))) continue;
+            try c.component(null, n);
+        };
+    }
+
+    /// For `@with-variant(|` in block `b`: the members of the variant family
+    /// of the nested instance the next override block in `b` stands for.
+    fn family(c: *Completer, b: *Node) (Allocator.Error || Io.Writer.Error)!void {
+        const an = c.f.an;
+        const o = for (b.children.items) |o| {
+            if (o.what == .override and o.name.start > c.pos) break o;
+        } else return;
+        const decl = an.overridden(o, 0) orelse return;
+        const root = familyRoot(an.baseOf(decl) orelse return);
+        for (try an.visible()) |vis| if (vis.n.what == .layer and familyRoot(vis.n) == root) try c.component(vis.alias, vis.n);
+    }
+
+    fn component(c: *Completer, alias: ?[]const u8, n: *Node) (Allocator.Error || Io.Writer.Error)!void {
+        const an = c.f.an;
+        const name = if (alias) |al| try an.a.print("{s}.{s}", .{ al, an.slice(n.name) }) else an.slice(n.name);
+        var aw: Io.Writer.Allocating = .init(an.a);
+        try c.f.hoverLayer(&aw.writer, n);
+        try c.add(.{
+            .label = name,
+            .kind = item_kind.class,
+            .detail = if (n.variant_of != null) "variant" else "component",
+            .documentation = .{ .value = aw.written() },
+            .text_edit = c.edit(name),
+        });
+    }
+
     fn components(c: *Completer, kind: Kind, self_name: []const u8) (Allocator.Error || Io.Writer.Error)!void {
         const an = c.f.an;
         for (try an.visible()) |vis| if (vis.n.what == .layer and vis.n.kind == kind) {
@@ -3195,4 +3372,73 @@ test "a session reads imports from disk, or from the editor while they're open, 
     const chip = get(o[3], "result").?;
     try testing.expectEqualStrings(try a.print("{s}/sub/my%20button.kw", .{dir}), get(chip, "uri").?.string);
     try testing.expectEqual(3, get(get(get(chip, "range").?, "start").?, "line").?.integer);
+}
+
+test "variants resolve in @variants and @with-variant, with completion, hovers and errors" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lib =
+        \\kannwas 2
+        \\@variants(danger)
+        \\export button = frame {
+        \\  label = text {contents: "OK"}
+        \\}
+        \\@variants(pressed)
+        \\danger = frame : button {fill: #FF0000}
+        \\pressed = frame : danger {fill: #AA0000}
+        \\other = frame : button {}
+        \\export toolbar = frame {
+        \\  discard = frame : button {}
+        \\}
+        \\
+    ;
+    const f = try features(a, lib);
+    try testing.expectEqual(0, (try f.diagnostics(testing.allocator)).len);
+    // A listed name goes to its layer.
+    const def = f.definition(@intCast(std.mem.find(u8, lib, "(pressed)").? + 1)).?;
+    try testing.expectEqual(7, def.range.start.line);
+    try expectHas("a variant of `danger`", (try hoverOn(a, lib, "pressed =", 0)).?);
+    try expectHas("Variants: `danger`", (try hoverOn(a, lib, "button =", 0)).?);
+    try testing.expectEqualStrings(keywordDoc("variants").?, (try hoverOn(a, lib, "variants(danger)", 0)).?);
+    // `@variants(` offers this file's instances of the layer below, but not
+    // a variant of another layer.
+    try expectLabels(&.{ "danger", "other" }, try labelsAt(a, try insertIn(a, lib, "@variants(", "|")));
+    try expectLabels(&.{"variants"}, try labelsAt(a, "kannwas 2\n@|\n"));
+    // A name that is no layer of this file.
+    const d = try (try features(a, try std.mem.replaceOwned(u8, a, lib, "(pressed)", "(nope)"))).diagnostics(testing.allocator);
+    try testing.expectEqualStrings("No layer named `nope` in this file", d[0].message);
+
+    // Another file uses the variants without their being exported, and
+    // `@with-variant(` offers the nested instance's whole family.
+    const mem: MemFiles = .{ .files = &.{.{ "lib.kw", lib }} };
+    const page =
+        \\kannwas 2
+        \\import "lib.kw" as Lib
+        \\stop = frame : Lib.pressed {}
+        \\dialog = frame : Lib.toolbar {
+        \\  @with-variant(Lib.|)
+        \\  discard {}
+        \\}
+        \\
+    ;
+    const i = std.mem.findScalar(u8, page, '|').?;
+    const text = try std.mem.concat(a, u8, &.{ page[0..i], page[i + 1 ..] });
+    var w: World = .{ .read = .{ .ctx = &mem, .name = "page.kw", .readFn = MemFiles.read }, .dir_uri = "file:///d" };
+    const g: Features = .{ .an = try Analysis.initWith(a, text, &w), .uri = "file:///d/page.kw" };
+    var labels: std.ArrayList([]const u8) = .empty;
+    for (try g.complete(@intCast(i), false)) |it| try labels.append(a, it.label);
+    std.mem.sort([]const u8, labels.items, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.less);
+    try expectLabels(&.{ "Lib.button", "Lib.danger", "Lib.pressed" }, labels.items);
+    const done = try std.mem.replaceOwned(u8, a, text, "(Lib.)", "(Lib.danger)");
+    var w2: World = .{ .read = w.read, .dir_uri = w.dir_uri };
+    const h: Features = .{ .an = try Analysis.initWith(a, done, &w2), .uri = "file:///d/page.kw" };
+    try testing.expectEqual(0, (try h.diagnostics(testing.allocator)).len);
+    const to = h.definition(@intCast(std.mem.find(u8, done, "Lib.danger").? + 5)).?;
+    try testing.expectEqualStrings("file:///d/lib.kw", to.uri);
+    try testing.expectEqual(6, to.range.start.line);
 }
