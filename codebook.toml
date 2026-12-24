@@ -161,6 +161,8 @@ ignore_paths = [
     "codebook.toml",
     "tree-sitter-kannwas/src/**",
     "editors/zed/Cargo.lock",
+    # The design kann-was exported, with its airport codes
+    "video/boarding-pass.svg",
     "video/package-lock.json",
     "webpage/package-lock.json",
     # Third-party license text

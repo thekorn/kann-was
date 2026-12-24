@@ -1,7 +1,9 @@
 // Draws the film's frames in Chrome: CHROME, or the one agent-browser installed.
-// With VERTICAL=1 it draws the 9:16 film, into out/vertical instead of out/wide.
+// It draws the teaser, index.html, or with FILM=boarding-pass that film, in 9:16 with
+// VERTICAL=1. Each goes into its own folder: out/wide, out/vertical, out/boarding-pass
+// or out/boarding-pass-vertical.
 //   node render.mjs stills 0.5 1.2 …    → stills/*.jpg, at these seconds
-//   node render.mjs frames [from] [to]  → frames/*.jpg, 8 samples a frame
+//   node render.mjs frames from to  →    frames/*.jpg, 8 samples a frame
 //   node render.mjs smooth from to      → smooth/*.jpg, 32 samples a frame
 import fs from "node:fs";
 import path from "node:path";
@@ -13,20 +15,21 @@ function installedChrome() {
   return path.join(root, fs.readdirSync(root).filter((d) => d.startsWith("chrome-")).sort().at(-1), "chrome");
 }
 const chrome = process.env.CHROME || installedChrome();
-const vertical = !!process.env.VERTICAL, out = path.join(here, "out", vertical ? "vertical" : "wide");
+const film = process.env.FILM, vertical = !!process.env.VERTICAL, out = path.join(here, "out", film ? film + (vertical ? "-vertical" : "") : vertical ? "vertical" : "wide");
 // The letters as classes, so nothing on the page shares an id with them.
 const wordmark = fs.readFileSync(path.join(here, "../assets/wordmark-mono.svg"), "utf8")
   .replace(/<title>.*?<\/title>/, "").replace(/id="/g, 'class="').replaceAll("#111111", "#000000")
   .replace('width="2180" height="500"', 'width="100%"').replace('fill="#FFFFFF" d="M1217', 'fill="#FFE3A8" d="M1217');
+const pass = fs.readFileSync(path.join(here, "boarding-pass.svg"), "utf8");
 const FPS = 60, SUB = 8, SHUTTER = 0.5;
 const [mode, ...args] = process.argv.slice(2);
 
 async function open() {
   const browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--no-sandbox", "--allow-file-access-from-files", "--force-color-profile=srgb", "--hide-scrollbars"], defaultViewport: vertical ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 } });
   const page = await browser.newPage();
-  await page.evaluateOnNewDocument((svg) => { window.WORDMARK = svg; }, wordmark);
+  await page.evaluateOnNewDocument((wordmark, pass) => { window.WORDMARK = wordmark; window.PASS = pass; }, wordmark, pass);
   page.on("pageerror", (e) => console.error("page error:", e.message));
-  await page.goto("file://" + here + "/index.html" + (vertical ? "?vertical" : ""));
+  await page.goto("file://" + here + `/${film || "index"}.html` + (vertical ? "?vertical" : ""));
   await page.evaluate(() => window.ready);
   const session = await page.createCDPSession();
   const shot = async (t, quality = 95) => {
@@ -49,7 +52,7 @@ if (mode === "stills") {
   for (let f = Number(args[0]); f < Number(args[1]); f++) for (let k = 0; k < 32; k++) fs.writeFileSync(`${out}/smooth/${f}-${k}.jpg`, await shot((f + (k / 32) * SHUTTER) / FPS));
   await browser.close();
 } else {
-  const from = Number(args[0] ?? 0), to = Number(args[1] ?? 1200), dir = out + "/frames";
+  const from = Number(args[0]), to = Number(args[1]), dir = out + "/frames";
   fs.mkdirSync(dir, { recursive: true });
   const { browser, shot } = await open();
   const name = (f, k) => `${dir}/${String(f * SUB + k).padStart(6, "0")}.jpg`;

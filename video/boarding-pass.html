@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>kann-was boarding pass film</title>
+<link rel="stylesheet" href="film.css">
+<style>
+#over { position: absolute; }
+#card { position: absolute; left: -140px; top: -177px; width: 280px; height: 354px; border-radius: 36px; background: #000; color: var(--yellow); display: grid; place-items: center; font: 800 82px/1 Gabarito; letter-spacing: -.02em; }
+.design { position: absolute; left: 0; top: 0; width: 980px; height: 1004px; background: #e5e5e5; transform-origin: 0 0; box-shadow: 0 10px 40px rgba(0,0,0,.09); }
+.design svg { position: absolute; left: 0; top: 0; }
+#stage .design { box-shadow: 0 40px 90px rgba(0,0,0,.5); overflow: hidden; }
+#unsaved { position: absolute; right: 3px; top: 4px; width: 7px; height: 7px; border-radius: 50%; background: var(--blue); }
+.tab span { grid-area: 1/1; }
+#turn { height: 0; }
+#turns { display: flex; flex-direction: column; gap: 10px; }
+#turns > div { height: 96px; flex: none; display: flex; flex-direction: column; gap: 6px; }
+#log { position: absolute; inset: 0; }
+#log h2 { position: absolute; left: 0; right: 0; top: 62px; margin: 0; text-align: center; font: 800 118px/1 Gabarito; letter-spacing: -.025em; color: var(--paper); }
+#log h2 span { display: inline-block; white-space: pre; }
+#log svg { position: absolute; left: 0; top: 0; }
+.node { position: absolute; width: 800px; margin-left: -400px; text-align: center; font: 600 34px/1.3 Inter; color: var(--paper); }
+.node b { display: block; font: 500 26px/1.3 Mono; color: var(--yellow); }
+/* 9:16, boarding-pass.html?vertical */
+.v #log h2 { top: 270px; font-size: 138px; }
+.v .node { width: 340px; margin-left: 0; text-align: left; font-size: 42px; }
+.v .node b { font-size: 32px; }
+</style>
+</head>
+<body>
+<script>if (new URLSearchParams(location.search).has("vertical")) document.body.className = "v";</script>
+<div id="film">
+  <div class="scene" id="s1">
+    <div id="hook"><div class="w" id="w1">Got a</div><div class="w" id="w2">Figma</div><div class="w" id="w3">file?</div></div>
+  </div>
+  <div class="scene" id="s2"><div class="cam" id="cam"></div></div>
+  <div class="cam" id="over"><div id="card">.fig</div></div>
+  <div class="scene" id="s4">
+    <div id="dark4"></div>
+    <div id="log"><h2></h2><svg width="1920" height="1080"></svg></div>
+    <div id="stage">
+      <div id="code">
+        <div class="top"><svg class="ic" style="width:30px;height:30px" viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H6zM14 3v5h5"/></svg>boarding-pass.kw<em id="stat"><span style="color:#6fdc9b">+23</span> <span style="color:#ff8a70">−22</span></em></div>
+        <div id="lines"></div>
+        <div id="commit"><div id="msg"><span id="msg-text"></span></div><div id="go"><span id="go1">Commit</span><svg id="go2" class="ic" style="width:52px;height:52px;stroke-width:3" viewBox="0 0 24 24"><path pathLength="1" d="M5 12.5l4.5 4.5L19 7.5"/></svg></div></div>
+      </div>
+    </div>
+    <div id="cur4"></div>
+  </div>
+  <div id="stickers"></div>
+  <div class="scene" id="s6"></div>
+</div>
+<script src="node_modules/gsap/dist/gsap.min.js"></script>
+<script src="kit.js"></script>
+<script>window.ready = loadFilm("boarding-pass.js");</script>
+</body>
+</html>
