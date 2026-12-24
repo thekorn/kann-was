@@ -12,6 +12,8 @@ function design() {
   const svg = el(PASS.slice(PASS.indexOf("<svg")).replace(/(\bid="|url\(#)/g, `$1${own}`));
   $("rect", svg).remove(); // the artboard, which .design paints
   for (const g of $$("g[clip-path]", svg)) {
+    // The loop moves the shapes out of g, and g.children shrinks as it does.
+    // oxlint-disable-next-line unicorn/no-useless-spread
     for (const shape of [...g.children]) {
       if (shape.tagName === "filter") { svg.prepend(shape); continue; }
       if (shape.tagName === "rect" && shape.getAttribute("fill") === "none") continue;
@@ -44,7 +46,7 @@ const upgrade = { Business: (t) => { t.textContent = "First"; t.setAttribute("x"
 const holder = (...svgs) => { const e = el('<div class="design"></div>'); e.append(...svgs); return e; };
 
 const S = P(0.56, 0.76), CX = P(640, 432), BX = CX - 490 * S, BY = P(76, 340); // the artboard in the 1280 × 720 or 864 × 1536 window
-const ax = (x) => BX + x * S, ay = (y) => BY + y * S;
+const ay = (y) => BY + y * S;
 const cam = P({ x: 640, y: 360, z: 1.5 }, { x: 432, y: 768, z: 1.25 }), FULL = { ...cam };
 const AT = [CX, P(352, 722)]; // where the card opens
 const cur = { x: P(1000, 780), y: P(640, 1080), s: 0 }, card = { x: 0, y: 0, s: P(1, 1.2), sx: 1, sy: 1, r: 9 };
