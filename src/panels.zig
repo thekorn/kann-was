@@ -77,6 +77,9 @@ pub const Panels = struct {
     /// The mode the user picked this frame, "" for none; the app draws
     /// the design in it once the frame is built.
     mode_request: ?[]const u8 = null,
+    /// The variant the user picked this frame for the inspected instance;
+    /// the app switches it once the frame is built.
+    variant_request: ?VariantRequest = null,
     /// Layers whose contents the list hides. Every other layer with
     /// children shows them, so a new frame starts open.
     collapsed: std.AutoHashMapUnmanaged(Id, void) = .empty,
@@ -108,6 +111,8 @@ pub const Panels = struct {
     show_comments: bool = false,
 
     const Scrub = struct { field: Field, start: f32, from_x: f32 };
+
+    pub const VariantRequest = struct { id: Id, name: []const u8 };
     const ThreadKey = struct { id: Id, index: usize };
 
     pub fn deinit(p: *Panels, gpa: std.mem.Allocator) void {
@@ -587,6 +592,11 @@ pub const Panels = struct {
             if (p.focus == .name) focused = .name;
             field.end();
             name.end();
+            // An instance of a component with variants picks among them.
+            if (source.variantChoices(src, c.alloc(), id) catch null) |v| {
+                section(c, "Variant");
+                if (segmentRow(c, v.names, v.names, v.current)) |i| p.variant_request = .{ .id = id, .name = v.names[i] };
+            }
         }
 
         section(c, "Size");
@@ -1197,19 +1207,37 @@ fn alignRow(c: *ui.Context, doc: *Document, current: document.TextAlign) void {
 /// name wider than the panel is cut, in the middle, and shows whole on
 /// hover.
 fn modeRow(p: *Panels, c: *ui.Context, modes: []const []const u8, current: []const u8) void {
+    const labels = c.alloc().alloc([]const u8, modes.len + 1) catch return;
+    labels[0] = "Default";
+    @memcpy(labels[1..], modes);
+    var on: usize = 0;
+    for (modes, 1..) |m, i| if (std.mem.eql(u8, m, current)) {
+        on = i;
+    };
+    if (segmentRow(c, labels, labels[1..], on)) |i| p.mode_request = if (i == 0) "" else modes[i - 1];
+}
+
+/// One segment per label, `current` marked, the others to pick; returns
+/// the one clicked. Each segment is as wide as its label, and the segments
+/// wrap onto more lines and stretch to fill each one, so any number of
+/// labels of any length stay whole and apart; only a label wider than the
+/// panel is cut, in the middle, and shows whole on hover. `tips` are the
+/// last labels, which get that hover.
+fn segmentRow(c: *ui.Context, labels: []const []const u8, tips: []const []const u8, current: ?usize) ?usize {
     ui.row(c, .{ .width = .fill, .padding = .all(2), .gap = 2, .wrap_rows = 2, .radius = theme.radius, .background = theme.input_bg });
     defer ui.end(c);
-    for (0..modes.len + 1) |i| {
-        const name = if (i == 0) "" else modes[i - 1];
-        const on = std.mem.eql(u8, name, current);
+    var picked: ?usize = null;
+    for (labels, 0..) |label, i| {
+        const on = current == i;
         const seg = c.open(.{ .grow = 1, .height = .{ .px = theme.row_height - 4 }, .padding = .xy(10, 0), .radius = theme.radius - 2, .align_items = .center, .justify = .center, .background = if (on) theme.text else null }, null);
         const hit = c.interact(seg, .{});
         if (hit.hovered and !on) c.node(seg).style.background = theme.hover_bg.alpha(0.5);
-        ui.text(c, if (i == 0) "Default" else name, .{ .size = theme.font_size, .color = if (on) .white else theme.muted, .weight = if (on) .medium else .regular, .truncate = .middle });
+        ui.text(c, label, .{ .size = theme.font_size, .color = if (on) .white else theme.muted, .weight = if (on) .medium else .regular, .truncate = .middle });
         ui.end(c);
-        if (i > 0) ui.tooltip(c, seg, name, .{});
-        if (hit.clicked and !on) p.mode_request = name;
+        if (i + tips.len >= labels.len) ui.tooltip(c, seg, label, .{});
+        if (hit.clicked and !on) picked = i;
     }
+    return picked;
 }
 
 fn setAlign(doc: *Document, a: document.TextAlign) void {
@@ -2330,4 +2358,35 @@ test "Alt- or Shift-clicking a chevron folds or opens that frame's whole subtree
     try testing.expect(inList(&t, "Aside item 29") and inList(&t, "Leaf 29"));
     try testing.expect(h.panels.collapsed.contains(h.id("Screen 28")));
     try testing.expect(!h.doc.canUndo());
+}
+
+test "an instance of a component with variants picks one under Variant" {
+    var h: Host = undefined;
+    var t: ui.Tester = undefined;
+    try Host.open(&t, &h,
+        \\@variants(danger)
+        \\button = frame {width: 100, height: 40, fill: #0078FF}
+        \\danger = frame : button {top: 60, fill: #D92D20}
+        \\submit = frame : button {top: 120}
+        \\
+    );
+    defer Host.deinit(&t, &h);
+
+    // The component itself has none to pick.
+    try h.doc.select(h.id("button"));
+    t.settle(0.2);
+    try testing.expect(!t.hasText("Variant"));
+
+    try h.doc.select(h.id("submit"));
+    t.settle(0.2);
+    try testing.expect(t.hasText("Variant"));
+    // The segment in the inspector, not the layer's row in the list.
+    var seg: ?ui.Rect = null;
+    for (t.ctx.nodes.items) |n| if (n.content == .text and std.mem.eql(u8, n.content.text.str, "danger") and n.rect.x > theme.layers_width) {
+        seg = n.rect;
+    };
+    clickAt(&t, seg orelse return error.TestNoSegment);
+    const req = h.panels.variant_request.?;
+    try testing.expectEqual(h.id("submit"), req.id);
+    try testing.expectEqualStrings("danger", req.name);
 }

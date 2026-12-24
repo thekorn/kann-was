@@ -8,6 +8,7 @@ const theme = @import("theme.zig");
 const document = @import("document.zig");
 const canvas = @import("canvas.zig");
 const storage = @import("storage.zig");
+const source = @import("source.zig");
 const svg = @import("svg.zig");
 const render = @import("render.zig");
 const reflow_mod = @import("reflow.zig");
@@ -277,6 +278,13 @@ pub const App = struct {
                 s.panels.layers_request = false;
                 if (!s.layers_open) s.toggleLayers(c);
                 if (s.window) |w| w.redraw();
+            }
+            if (s.panels.variant_request) |v| {
+                s.panels.variant_request = null;
+                s.doc.endEdit();
+                if (source.switchVariant(s.source, &s.doc, v.id, v.name)) |_| {
+                    if (s.window) |w| w.redraw();
+                } else |err| log.err("switching to the variant {s} failed: {t}", .{ v.name, err });
             }
             if (s.panels.mode_request) |m| {
                 s.panels.mode_request = null;

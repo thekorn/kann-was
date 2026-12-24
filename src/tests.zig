@@ -2118,3 +2118,52 @@ test "markers show open comment threads on the canvas and open them in the inspe
     t.settle(0.2);
     try std.testing.expect(!t.hasText("1"));
 }
+
+test "the inspector switches an instance to another variant, which ⌘Z takes back and a save keeps" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const dir = try std.mem.print(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    for ([_][]const u8{ "dialog.kw", "library/button.kw", "library/tokens.kw" }) |f| {
+        var name_buf: [64]u8 = undefined;
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.mem.print(&name_buf, "examples/{s}", .{f}), gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        var pbuf: [300]u8 = undefined;
+        const to = try std.mem.print(&pbuf, "{s}/{s}", .{ dir, f });
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(to).?);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = to, .data = bytes });
+    }
+    var pbuf: [300]u8 = undefined;
+    const path = try std.mem.print(&pbuf, "{s}/dialog.kw", .{dir});
+
+    var state = try App.init(gpa, io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    state.openPath(path);
+    t.settle(0.1);
+    const discard = try named(&state, "discard");
+    try state.doc.select(discard);
+    if (!t.hasText("Variant")) _ = t.shortcut(.{ .key = 'e', .shift = true });
+    t.settle(0.3);
+    try std.testing.expect(t.hasText("Variant") and t.hasText("Button.button"));
+    try std.testing.expect(state.doc.find(discard).?.fill != null);
+
+    try t.clickText("Button.quiet");
+    t.settle(0.3);
+    try std.testing.expect(state.doc.find(discard).?.fill == null);
+    try std.testing.expect(state.dirty());
+
+    _ = t.shortcut(.{ .key = 'z', .cmd = true });
+    try std.testing.expect(state.doc.find(discard).?.fill != null);
+    _ = t.shortcut(.{ .key = 'z', .cmd = true, .shift = true });
+    try std.testing.expect(state.doc.find(discard).?.fill == null);
+
+    state.saveTo(path);
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+    defer gpa.free(saved);
+    try std.testing.expect(std.mem.find(u8, saved, "discard = frame : Button.quiet {") != null);
+    try std.testing.expect(std.mem.find(u8, saved, "Button.button") == null);
+}
