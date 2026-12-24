@@ -2150,7 +2150,7 @@ const Merge = struct {
 
     /// Orders siblings by paint order and renames layers that moved into a
     /// level where their name is taken.
-    fn arrange(m: *Merge, list: *std.ArrayList(*Out), sort: bool, reserved: ?[]const *Out) Allocator.Error!void {
+    fn arrange(m: *Merge, list: *std.ArrayList(*Out), sort: bool) Allocator.Error!void {
         var prev: usize = 0;
         for (list.items) |o| {
             if (o.key) |k| prev = k else o.key = prev;
@@ -2166,9 +2166,6 @@ const Merge = struct {
             for (list.items, 0..) |other, j| if (j != i and (!other.moved or j < i) and std.mem.eql(u8, other.node.name, o.node.name)) {
                 clash = true;
             };
-            if (reserved) |r| for (r) |other| if (other != o and std.mem.eql(u8, other.node.name, o.node.name)) {
-                clash = true;
-            };
             if (!clash) continue;
             const copy = try m.tmp.create(Node);
             copy.* = o.node.*;
@@ -2181,7 +2178,7 @@ const Merge = struct {
             }
             o.node = copy;
         }
-        for (list.items) |o| try m.arrange(&o.children, o.node.kind != null and o.node.base == null, null);
+        for (list.items) |o| try m.arrange(&o.children, o.node.kind != null and o.node.base == null);
     }
 
     /// Writes a page's artboard into `have`, its artboard node, or a new
@@ -2365,7 +2362,7 @@ pub fn write(src: *Source, doc: *const Document, w: *Io.Writer) (Allocator.Error
         for (outs.get(it.layer).?.items) |o| o.page = it.layer.page;
         try layers.appendSlice(m.tmp, outs.get(it.layer).?.items);
     };
-    try m.arrange(&layers, true, null);
+    try m.arrange(&layers, true);
 
     try w.print("kannwas {d}\n", .{version});
     var next: usize = 0;
