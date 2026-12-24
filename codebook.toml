@@ -85,6 +85,7 @@ words = [
     "ldflags",
     "lfs",
     "libgit",
+    "libiconv",
     "libobjc",
     "libx",
     "linecap",

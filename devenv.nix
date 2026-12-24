@@ -42,6 +42,10 @@
     unset NIX_CFLAGS_COMPILE NIX_LDFLAGS
   '';
 
+  # Build against the system macOS SDK. The Nix Apple SDK leaves out
+  # libiconv, which libgit2 links on macOS.
+  apple.sdk = null;
+
   # `devenv test` runs `just test`, which holds the checks.
   enterTest = ''
     just test
