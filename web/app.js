@@ -76,6 +76,10 @@ let fittedFor = "";
 // The Pan tool: left drags pan until another tool is chosen.
 let panTool = false;
 let pressing = false;
+// The pointer over the canvas, in canvas pixels; null off it.
+let pointerAt = null;
+// Whether the last frame paused the hover on the way to the selection bar.
+let approached = false;
 
 function setStatus(text) {
   statusText = text;
@@ -128,6 +132,10 @@ function frame() {
     }
   }
   state = editor.state();
+  approached = approachingBar();
+  // On the way from the selection to its bar, layers below would flash
+  // guides, as on the desktop.
+  if (approached) state = { ...state, feedback: { ...state.feedback, hover: null, measure: null } };
   renderer.render(state);
   canvasEl.style.cursor = panTool && !pressing ? "grab" : cursors[state.feedback.cursor] ?? state.feedback.cursor ?? "default";
   updateBars();
@@ -392,7 +400,12 @@ function wireCanvas() {
     if (button === 2 || m.space) unfit();
     editor.pointerDown(...local(e), button, m);
   });
-  canvasEl.addEventListener("pointermove", (e) => editor.pointerMove(...local(e), mods(e)));
+  canvasEl.addEventListener("pointermove", (e) => {
+    pointerAt = local(e);
+    editor.pointerMove(...pointerAt, mods(e));
+    // The core's feedback may not change where the pause starts or ends.
+    if (state && approachingBar() !== approached) schedule();
+  });
   canvasEl.addEventListener("pointerup", (e) => {
     pressing = false;
     editor.pointerUp(...local(e), mods(e));
@@ -403,7 +416,9 @@ function wireCanvas() {
   });
   // Over a panel or bar the canvas shows no hover outline or guides.
   canvasEl.addEventListener("pointerleave", (e) => {
-    if (!pressing) editor.pointerMove(-1e6, -1e6, mods(e));
+    if (pressing) return;
+    pointerAt = null;
+    editor.pointerMove(-1e6, -1e6, mods(e));
   });
   canvasEl.addEventListener("dblclick", (e) => editor.doubleClick(...local(e)));
   canvasEl.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -479,31 +494,48 @@ function wireKeys() {
 
 // ---- selection bar and distance labels -----------------------------------------
 
-// The bar under the selection, as the desktop places it: centered under the
-// selection within the workspace, above it when there's no room below, and
-// out of the way while drawing, panning, typing or measuring.
-function updateSelectionBar() {
-  const bar = $("#selection-bar");
+// Where the bar under the selection goes, as the desktop places it: centered
+// under the selection within the workspace, above it when there's no room
+// below; null while drawing, panning or typing, or off screen.
+function selectionBarAt() {
   const sel = state.feedback.selection;
-  const m = state.feedback.measure;
-  const measuring = m && ((m.guides && m.guides.length > 0) || m.overlap);
+  if (pressing || state.editing || panTool || spaceDown || state.tool !== "select" || !sel) return null;
   const ws = workspace();
   const width = 226;
   const left = ws.x + 64;
   const right = ws.x + ws.w - margin;
-  let show = !pressing && !state.editing && !panTool && !spaceDown && state.tool === "select" && !measuring && sel;
-  let x = 0, y = 0;
-  if (show) {
-    show = right - left >= width && sel.x <= right && sel.x + sel.w >= left;
-    x = Math.min(Math.max(sel.x + (sel.w - width) / 2, left), right - width);
-    const below = sel.y + sel.h + 10;
-    y = below < ws.h - 100 ? below : sel.y - 46;
-    if (y < 64 || y > ws.h - 100) show = false;
-  }
-  bar.hidden = !show;
-  if (show) {
-    bar.style.left = `${x}px`;
-    bar.style.top = `${y}px`;
+  if (right - left < width || sel.x > right || sel.x + sel.w < left) return null;
+  const x = Math.min(Math.max(sel.x + (sel.w - width) / 2, left), right - width);
+  const below = sel.y + sel.h + 10;
+  const y = below < ws.h - 100 ? below : sel.y - 46;
+  if (y < 64 || y > ws.h - 100) return null;
+  return { x, y, w: width, h: 36 };
+}
+
+// Whether the pointer is on its way from the selection to the bar: outside
+// the selection, in the box spanning both and a little around the bar.
+function approachingBar() {
+  const bar = pointerAt && selectionBarAt();
+  if (!bar) return false;
+  const [px, py] = pointerAt;
+  const sel = state.feedback.selection;
+  const inside = (r) => px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
+  if (inside(sel)) return false;
+  const slack = 16;
+  const x = Math.min(sel.x, bar.x - slack);
+  const y = Math.min(sel.y, bar.y - slack);
+  const w = Math.max(sel.x + sel.w, bar.x + bar.w + slack) - x;
+  const h = Math.max(sel.y + sel.h, bar.y + bar.h + slack) - y;
+  return inside({ x, y, w, h });
+}
+
+function updateSelectionBar() {
+  const bar = $("#selection-bar");
+  const at = selectionBarAt();
+  bar.hidden = !at;
+  if (at) {
+    bar.style.left = `${at.x}px`;
+    bar.style.top = `${at.y}px`;
   }
 }
 
