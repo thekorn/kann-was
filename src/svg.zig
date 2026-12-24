@@ -652,6 +652,30 @@ test "gradients export as SVG gradients over the fill, the stroke above them" {
     );
 }
 
+test "gradients over a fill that fades stay solid, as the canvas draws them" {
+    try expectBody(&.{
+        .{ .id = 0, .kind = .rect, .name = "g", .x = 0, .y = 0, .w = 100, .h = 50, .fill = .hex(0xFF0000), .fade_bottom = 0.5, .stroke = .hex(0x000000), .stroke_width = 1, .gradient = "linear-gradient(90deg, #000, #00F)" },
+    },
+        \\<linearGradient id="fade-1" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="50"><stop offset="0" stop-color="#ff0000"/><stop offset="0.5" stop-color="#ff0000"/><stop offset="1" stop-color="#ff0000" stop-opacity="0"/></linearGradient>
+        \\<rect x="0" y="0" width="100" height="50" fill="url(#fade-1)"/>
+        \\<linearGradient id="gradient-2" gradientUnits="userSpaceOnUse" x1="0" y1="25" x2="100" y2="25"><stop offset="0" stop-color="#000000"/><stop offset="1" stop-color="#0000ff"/></linearGradient>
+        \\<rect x="0" y="0" width="100" height="50" fill="url(#gradient-2)"/>
+        \\<rect x="0" y="0" width="100" height="50" fill="none" stroke="#000000" stroke-width="1"/>
+        \\
+    );
+}
+
+test "text leaves room for an inline mark as space before what follows" {
+    try expectBody(&.{
+        .{ .id = 1, .kind = .text, .name = "t", .x = 0, .y = 0, .w = 200, .h = 20, .text = "a{{dot}}b {{nope}}", .font_size = 10 },
+        .{ .id = 2, .kind = .ellipse, .name = "dot", .x = 0, .y = 0, .w = 8, .h = 8, .@"inline" = true },
+    },
+        \\<text xml:space="preserve" x="0" y="0" font-size="10" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="start" dominant-baseline="text-before-edge" fill="none">a<tspan dx="8">b {{nope}}</tspan></text>
+        \\<ellipse cx="4" cy="4" rx="4" ry="4" fill="none"/>
+        \\
+    );
+}
+
 test "a backdrop blur draws what lies under the frame again, blurred and cut to it" {
     try expectBody(&.{
         .{ .id = 0, .kind = .ellipse, .name = "e", .x = 0, .y = 0, .w = 10, .h = 10, .fill = .hex(0x000000) },

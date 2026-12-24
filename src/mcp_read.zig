@@ -1285,6 +1285,21 @@ test "vectors read their outline and dashes, pictures their type and size withou
     try expectStr("contain", get(photo, &.{"image_fit"}));
 }
 
+test "a layer being typed into reads with the text typed so far" {
+    var h: Harness = undefined;
+    try h.init(sample);
+    defer h.deinit();
+    const label = h.id("button/label");
+    h.live.editing = label;
+    h.live.editing_text = "Butt";
+    const l = get(try h.ok("get_layers", "{\"layers\":[\"button/label\"]}"), &.{ "layers", "0" });
+    try expectStr("Butt", get(l, &.{"editing_text"}));
+    // The layer's text stays what it was until typing ends.
+    try expectStr("Button", get(l, &.{"text"}));
+    const other = get(try h.ok("get_layers", "{\"layers\":[\"card/ok/label\"]}"), &.{ "layers", "0" });
+    try testing.expect(other.object.get("editing_text") == null);
+}
+
 test "a layer added since the last save reads by id, without a path or source" {
     var h: Harness = undefined;
     try h.init(sample);

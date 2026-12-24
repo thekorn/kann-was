@@ -3031,9 +3031,10 @@ test "diagnostics fall back to the first error the editor's reader reports" {
     }
 }
 
-/// Runs `messages` through a server and returns its exit code and every
-/// message it sent, parsed into `a`.
-fn session(a: Allocator, messages: []const []const u8) !struct { code: u8, out: []json.Value } {
+/// Runs `messages` through a server, which reads imported files with `io`
+/// when it has one, and returns its exit code and every message it sent,
+/// parsed into `a`.
+fn session(a: Allocator, io: ?Io, messages: []const []const u8) !struct { code: u8, out: []json.Value } {
     const gpa = testing.allocator;
     var input: std.ArrayList(u8) = .empty;
     defer input.deinit(gpa);
@@ -3041,7 +3042,7 @@ fn session(a: Allocator, messages: []const []const u8) !struct { code: u8, out: 
     var r: Io.Reader = .fixed(input.items);
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var server: Server = .{ .gpa = gpa };
+    var server: Server = .{ .gpa = gpa, .io = io };
     defer server.deinit();
     const code = try server.serve(&r, &out.writer);
 
@@ -3063,7 +3064,7 @@ test "a session over stdio: edits, completion, references, outline, colors and e
     var text: Io.Writer.Allocating = .init(a);
     try json.Stringify.value(sample ++ "x = ellipse {stroke: }", .{}, &text.writer);
     const doc = "\"textDocument\":{\"uri\":\"file:///a.kw\"}";
-    const res = try session(a, &.{
+    const res = try session(a, null, &.{
         // Opened broken, then fixed by a full-text change.
         \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a.kw","text":"kannwas 2\nx = frame {fill: c.d}"}}}
         ,
@@ -3137,4 +3138,61 @@ test "a session over stdio: edits, completion, references, outline, colors and e
     try testing.expectEqual(0, get(get(o[12], "params").?, "diagnostics").?.array.items.len);
     try testing.expectEqualStrings("file:///a.kw", get(get(o[12], "params").?, "uri").?.string);
     try testing.expect(get(o[13], "result").? == .null);
+}
+
+test "a session reads imports from disk, or from the editor while they're open, in folders with spaces" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "my designs/sub");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "my designs/tokens.kw", .data = "kannwas 2\nexport colors = tokens {ink: #1F1B16}\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "my designs/sub/my button.kw", .data = "kannwas 2\nexport chip = frame {}\n" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    // Clients send paths percent-encoded; the space is the only character
+    // here that needs it.
+    const dir = try a.print("file://{s}/my%20designs", .{root});
+
+    // "my button.kw" is open in the editor with an unsaved edit that moves chip
+    // down two lines.
+    const button = "kannwas 2\n\n\nexport chip = frame {}\n";
+    const page =
+        \\kannwas 2
+        \\import "../tokens.kw"
+        \\import "my button.kw" as B
+        \\x = frame {fill: colors.ink}
+        \\y = frame : B.chip {}
+    ;
+    const open = struct {
+        fn msg(al: Allocator, uri: []const u8, text: []const u8) ![]const u8 {
+            var t: Io.Writer.Allocating = .init(al);
+            try json.Stringify.value(text, .{}, &t.writer);
+            return al.print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"text\":{s}}}}}}}", .{ uri, t.written() });
+        }
+    }.msg;
+    const definition = struct {
+        fn msg(al: Allocator, id: u32, uri: []const u8, line: u32, character: u32) ![]const u8 {
+            return al.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/definition\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}", .{ id, uri, line, character });
+        }
+    }.msg;
+    const page_uri = try a.print("{s}/sub/page.kw", .{dir});
+    const res = try session(a, testing.io, &.{
+        try open(a, try a.print("{s}/sub/my%20button.kw", .{dir}), button),
+        try open(a, page_uri, page),
+        // On `colors.ink` in x's fill, and on `chip` in y's component.
+        try definition(a, 1, page_uri, 3, 25),
+        try definition(a, 2, page_uri, 4, 15),
+    });
+    const o = res.out;
+    try testing.expectEqual(4, o.len);
+    // Both imports resolve, so the page is clean.
+    try testing.expectEqualStrings(page_uri, get(get(o[1], "params").?, "uri").?.string);
+    try testing.expectEqual(0, get(get(o[1], "params").?, "diagnostics").?.array.items.len);
+    // The tokens are in the folder above, encoded as the client sent it.
+    try testing.expectEqualStrings(try a.print("{s}/tokens.kw", .{dir}), get(get(o[2], "result").?, "uri").?.string);
+    // chip is where the editor has it, not where the saved file does.
+    const chip = get(o[3], "result").?;
+    try testing.expectEqualStrings(try a.print("{s}/sub/my%20button.kw", .{dir}), get(chip, "uri").?.string);
+    try testing.expectEqual(3, get(get(get(chip, "range").?, "start").?, "line").?.integer);
 }

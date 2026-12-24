@@ -266,6 +266,12 @@ test "initialize agrees on a protocol version and lists the tools with their hin
     const future = try exchange(a.allocator(), &f, "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}");
     try testing.expectEqualStrings("a", future.object.get("id").?.string);
     try testing.expectEqualStrings(protocol_versions[0], future.object.get("result").?.object.get("protocolVersion").?.string);
+    // A version that isn't a string, or none, gets the newest too.
+    for ([_][]const u8{ "{\"protocolVersion\":20250326}", "{}" }) |params| {
+        const line = try a.allocator().print("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{s}}}", .{params});
+        const r = try exchange(a.allocator(), &f, line);
+        try testing.expectEqualStrings(protocol_versions[0], r.object.get("result").?.object.get("protocolVersion").?.string);
+    }
 
     const list = try exchange(a.allocator(), &f, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
     const tools = list.object.get("result").?.object.get("tools").?.array.items;
@@ -308,6 +314,8 @@ test "tool calls answer with structured content, errors as results, and protocol
     const calls = f.calls;
     const unknown = try exchange(arena, &f, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}");
     try testing.expectEqual(-32602, unknown.object.get("error").?.object.get("code").?.integer);
+    const unnamed = try exchange(arena, &f, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":0}}");
+    try testing.expectEqualStrings("Invalid params: name must be a tool name", unnamed.object.get("error").?.object.get("message").?.string);
     const bad_args = try exchange(arena, &f, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"count\",\"arguments\":[1]}}");
     try testing.expectEqual(-32602, bad_args.object.get("error").?.object.get("code").?.integer);
     try testing.expectEqual(calls, f.calls);
