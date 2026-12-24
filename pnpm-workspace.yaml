@@ -1,0 +1,10 @@
+# The Node packages: the films in video/ and the website in webpage/.
+# `pnpm install` at the root installs both from pnpm-lock.yaml.
+packages:
+  - video
+  - webpage
+
+# Dependencies whose install scripts may run: both fetch their native binary.
+allowBuilds:
+  esbuild: true
+  workerd: true

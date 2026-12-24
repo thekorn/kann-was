@@ -22,7 +22,7 @@ To render them again you need Node, [uv](https://docs.astral.sh/uv/), ffmpeg and
 
 ```sh
 cd video
-npm ci
+pnpm install
 ./render.sh kann-was-coming-soon.mp4
 VERTICAL=1 ./render.sh kann-was-coming-soon-vertical.mp4
 FILM=boarding-pass ./render.sh kann-was-boarding-pass.mp4

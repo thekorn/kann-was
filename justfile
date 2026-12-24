@@ -40,7 +40,7 @@ run-web port="8000":
 
 # Build the website in webpage/ and deploy it to www.kann-was.design on Cloudflare; needs CLOUDFLARE_API_TOKEN with Workers Scripts and Workers Routes edit permissions
 deploy-webpage:
-    cd webpage && npm ci && npm run build && npx wrangler deploy
+    pnpm install --frozen-lockfile && cd webpage && pnpm build && pnpm exec wrangler deploy
 
 # Build the Zed extension and stage it for "zed: install dev extension", by default in zig-out/zed-kannwas
 zed-extension dir="":

@@ -9,7 +9,7 @@ services:
       description: Open a .kw with the folder button; Shift+S shows pages and layers.
   # The static website in webpage/, built and served as it would be deployed.
   webpage:
-    command: cd webpage && npm ci && npm run build && npx astro preview --host 0.0.0.0 --port "$PORT" --allowed-hosts
+    command: pnpm install --frozen-lockfile && cd webpage && pnpm build && pnpm exec astro preview --host 0.0.0.0 --port "$PORT" --allowed-hosts
     portal:
       title: Website
       description: The kann-was "Coming soon" landing page.

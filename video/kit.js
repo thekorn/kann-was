@@ -103,6 +103,6 @@ function applyLogo(t) {
 // ---- running a film --------------------------------------------------------
 // Films measure text as they lay out, so one runs once the fonts are in.
 const loadFilm = (src) => Promise.all(["800 100px Gabarito", "500 20px Inter", "500 20px Mono"].map((f) => document.fonts.load(f))).then((faces) => {
-  if (faces.some((f) => !f.length)) throw new Error("a font is missing; run npm ci");
+  if (faces.some((f) => !f.length)) throw new Error("a font is missing; run pnpm install");
   return new Promise((resolve, reject) => document.body.append(Object.assign(document.createElement("script"), { src, onload: resolve, onerror: reject })));
 });

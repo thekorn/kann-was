@@ -30,7 +30,9 @@ editors/zed/grammars/
 
 coverage.html
 
-# Films: dependencies and rendered frames
-video/node_modules/
+# Node dependencies, in the root and each workspace package
+node_modules/
+
+# Films: rendered frames
 video/out/
 video/__pycache__/

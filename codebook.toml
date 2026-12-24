@@ -140,6 +140,7 @@ words = [
     "wght",
     "whitelabel",
     "wordmark",
+    "workerd",
     "xattr",
     "xyz",
     "yuv",
@@ -163,8 +164,7 @@ ignore_paths = [
     "editors/zed/Cargo.lock",
     # The design kann-was exported, with its airport codes
     "video/boarding-pass.svg",
-    "video/package-lock.json",
-    "webpage/package-lock.json",
+    "pnpm-lock.yaml",
     # Third-party license text
     "src/testdata/fig/LICENSE",
     "examples/figma-sample.LICENSE",
