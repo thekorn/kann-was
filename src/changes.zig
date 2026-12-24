@@ -75,10 +75,9 @@ pub const Changes = struct {
         ch.note_failed = failed;
     }
 
-    /// Notes why a git call failed, in git's words where it gave some.
+    /// Notes why a git call failed, in libgit2's words where it gave some.
     pub fn fail(ch: *Changes, what: []const u8, err: anyerror, diag: ?*const git.Diagnostics) void {
         const why: []const u8 = switch (err) {
-            error.GitNotFound => "git isn't installed",
             error.NotARepository => "the folder isn't in a git repository",
             error.Ignored => ".gitignore excludes this design",
             error.Conflicted => "resolve the merge in git first",
@@ -90,7 +89,7 @@ pub const Changes = struct {
             else => @errorName(err),
         };
         ch.note(true, "{s}: {s}", .{ what, why });
-        // git.zig logged GitFailed with the command already, and the rest
+        // git.zig logged GitFailed with the operation already, and the rest
         // of these are the user's to fix, so only verbose shows them.
         switch (err) {
             error.GitFailed, error.NotARepository, error.Ignored, error.Conflicted, error.EmptyMessage, error.NothingToCommit => log.info("{s}: {s}", .{ what, why }),
@@ -123,7 +122,6 @@ pub const Changes = struct {
             return req;
         };
         switch (st.state) {
-            .no_git => paragraph(c, "git isn't installed, so kann-was can't track this design.", theme.muted),
             .outside_repo => {
                 paragraph(c, "This design's folder isn't in a git repository.", theme.text);
                 paragraph(c, "Start tracking creates a repository there. Nothing is added or committed until you commit.", theme.muted);

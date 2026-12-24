@@ -12,7 +12,16 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .portable = portable,
     }).module("nanoui");
-    const imports: []const std.Build.Module.Import = &.{.{ .name = "nanoui", .module = nanoui }};
+    // libgit2, for the Changes panel: designs are tracked in git without
+    // the git command. Only local repository work, no network.
+    const git2 = b.dependency("libgit2", .{
+        .target = target,
+        .optimize = optimize,
+    }).module("git2");
+    const imports: []const std.Build.Module.Import = &.{
+        .{ .name = "nanoui", .module = nanoui },
+        .{ .name = "git2", .module = git2 },
+    };
 
     const exe = b.addExecutable(.{
         .name = "kann-was",

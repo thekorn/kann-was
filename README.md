@@ -35,7 +35,7 @@ open zig-out/KannWas.app
 
 `just mac-app` runs `zig build app -Doptimize=ReleaseFast -Dtarget=native-macos.13.0` and then signs the app ad hoc with `codesign --sign -`. Without the target, Zig builds for the macOS it runs on, and older Macs refuse the app. The app runs on the Mac's own processor: Apple silicon or Intel, whichever built it. It isn't signed with a Developer ID or notarized, so on another Mac, right-click it and choose Open the first time, or run `xattr -dr com.apple.quarantine KannWas.app`.
 
-Copy the app anywhere, such as `/Applications`. It declares `.kw` designs and `.kannwas` designs from before as its documents, so double-clicking one in the Finder, or `open design.kw`, opens it in the app. When the open design has unsaved edits, it asks first, as Open does. Opened from the Finder, the app gets the short `PATH` of launchd, and the Changes panel runs `/usr/bin/git`. The icon, `assets/KannWas.icns`, is `assets/app-icon-1024.png` with its corners cut round and set in the 824-pixel tile of macOS icons, made with `sips` and `iconutil`. `zig build app` fails on other systems, and `zig build` alone leaves the app out everywhere.
+Copy the app anywhere, such as `/Applications`. It declares `.kw` designs and `.kannwas` designs from before as its documents, so double-clicking one in the Finder, or `open design.kw`, opens it in the app. When the open design has unsaved edits, it asks first, as Open does. The icon, `assets/KannWas.icns`, is `assets/app-icon-1024.png` with its corners cut round and set in the 824-pixel tile of macOS icons, made with `sips` and `iconutil`. `zig build app` fails on other systems, and `zig build` alone leaves the app out everywhere.
 
 The app also holds `kann-was-mcp`, the MCP server for agents (see [Letting agents work on a design](#letting-agents-work-on-a-design-mcp)). The Finder can't pass `--mcp`, so start the app with it from a terminal, then add the bundled server to your client by its full path:
 
@@ -62,7 +62,9 @@ Click the branch button beside Save, or press Shift+G, to open Changes. A blue d
 
 Write a message and click Commit, or press Enter. The commit holds the design file as saved and nothing else: other files you changed or staged stay as they were, and your unsaved edits wait for the next save. Commit stays off while there are unsaved edits. It also refuses when git is in the middle of a merge, rebase or cherry-pick, and when `.gitignore` excludes the design, and says why.
 
-When the design's folder isn't in a repository, Changes offers Start tracking, which runs `git init` in that folder after you confirm. It adds and commits nothing. kann-was runs the `git` on your `PATH` and uses its configuration, so set `user.name` and `user.email` before the first commit. Push with git as usual. The web editor doesn't track designs in git.
+When the design's folder isn't in a repository, Changes offers Start tracking, which creates one in that folder, as `git init` does, after you confirm. It adds and commits nothing. The web editor doesn't track designs in git.
+
+kann-was works on the repository with [libgit2](https://libgit2.org), built into the app, so git doesn't need to be installed. It reads git's configuration, so set `user.name` and `user.email` before the first commit, or `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL`. **Commits from kann-was run no hooks and aren't signed**, even when the repository has hooks or sets `commit.gpgsign`; commit with git when you need those. kann-was never pushes, so push with git as usual.
 
 ## Changing designs with AI
 
@@ -111,20 +113,20 @@ The web editor has no AI chat.
 
 ## Logs
 
-The desktop editor writes errors to stderr, one line each, and stays quiet otherwise. When git fails, the line names the command, the folder it ran in, git's exit code and git's own message, which the Changes panel shows too:
+The desktop editor writes errors to stderr, one line each, and stays quiet otherwise. When git fails, the line names the operation, the design's folder and libgit2's message, which the Changes panel shows too:
 
 ```text
-error(git): git commit failed in /home/me/designs (exit 128): Author identity unknown
+error(git): git commit failed in /home/me/designs: Author identity unknown: set user.name and user.email
 ```
 
-Failures to open, save, import or export a file are logged with the file's full path. Start the editor with `--verbose` to also see what it did and every git command it ran, with its exit code and how long it took:
+Failures to open, save, import or export a file are logged with the file's full path. Start the editor with `--verbose` to also see what it did and every git operation, with how long it took:
 
 ```sh
 kann-was --verbose design.kw
 just run-app --verbose design.kw   # from a checkout
 ```
 
-Logs name files, folders and git's messages. They never hold a design's contents, a diff or a commit message. For the AI chat they say how a request went, such as "AI request sent with 2 earlier turns, 1 selected layers and 1 images" or "AI request failed: rate_limited". They never hold the API key, your messages, pasted images or the replies. With `--mcp` the editor prints the socket path either way.
+Logs name files, folders and libgit2's messages. They never hold a design's contents, a diff or a commit message. For the AI chat they say how a request went, such as "AI request sent with 2 earlier turns, 1 selected layers and 1 images" or "AI request failed: rate_limited". They never hold the API key, your messages, pasted images or the replies. With `--mcp` the editor prints the socket path either way.
 
 ## Dev tools
 

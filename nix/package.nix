@@ -8,7 +8,6 @@
   glib,
   libGL,
   libx11,
-  git,
 }:
 
 let
@@ -42,7 +41,7 @@ stdenv.mkDerivation (finalAttrs: {
   zigDeps = zig.fetchDeps {
     inherit (finalAttrs) pname version src;
     fetchAll = true;
-    hash = "sha256-GhOQjCCA/3ggQYUBYvf8XPOnKKVe+D4y5azyuSt24hs=";
+    hash = "sha256-yl9jm7J1sfSM0Xp/fQGnR+u0XYA54+uiln5VZxM7eT4=";
   };
 
   nativeBuildInputs = [
@@ -54,12 +53,9 @@ stdenv.mkDerivation (finalAttrs: {
     ln -s ${finalAttrs.zigDeps} "$ZIG_GLOBAL_CACHE_DIR/p"
   '';
 
-  # Changes runs git. The git on the user's PATH comes first, with its
-  # configuration; this one is there for systems without git.
-  postFixup = ''
+  postFixup = lib.optionalString (runtimeLibraries != [ ]) ''
     wrapProgram $out/bin/kann-was \
-      --suffix PATH : ${lib.makeBinPath [ git ]} \
-      ${lib.optionalString (runtimeLibraries != [ ]) "--prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibraries}"}
+      --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibraries}
   '';
 
   meta = {

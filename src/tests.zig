@@ -1135,7 +1135,8 @@ test "saved edits accumulate in Changes until the user commits only the design" 
     var state = try App.init(gpa, io);
     defer state.deinit();
     state.saveTo(design);
-    if (state.changes.status.?.state == .no_git) return error.SkipZigTest;
+    // The test sets up and checks the repository with the git command.
+    gpa.free(gitOut(root, &.{"--version"}) catch |e| return if (e == error.FileNotFound) error.SkipZigTest else e);
 
     // A repository with another file staged, which must stay staged and
     // out of the design's commit.
@@ -1214,7 +1215,6 @@ test "Changes says why a design can't be committed and offers to track a folder 
     var buf: [128]u8 = undefined;
     const design = try std.mem.print(&buf, "{s}/poster.kw", .{root});
     state.saveTo(design);
-    if (state.changes.status.?.state == .no_git) return error.SkipZigTest;
     t.settle(0.1);
     try std.testing.expect(t.hasText("This design's folder isn't in a git repository."));
     try std.testing.expect(t.hasText("Start tracking"));
@@ -1229,7 +1229,7 @@ test "Changes says why a design can't be committed and offers to track a folder 
     try std.testing.expect(t.hasText("Couldn't commit: the folder isn't in a git repository"));
 
     // In a repository whose .gitignore excludes it, it can't be committed.
-    gpa.free(try gitOut(root, &.{ "init", "-q" }));
+    try @import("git.zig").startTracking(io, gpa, design, null);
     var dir = try std.Io.Dir.cwd().openDir(io, root, .{});
     defer dir.close(io);
     try dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "poster.kw\n" });
@@ -1435,7 +1435,6 @@ test "start tracking asks before it makes a repository for the design's folder" 
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     var buf: [128]u8 = undefined;
     state.saveTo(try std.mem.print(&buf, "{s}/poster.kw", .{root}));
-    if (state.changes.status.?.state == .no_git) return error.SkipZigTest;
     try std.testing.expectEqual(.outside_repo, state.changes.status.?.state);
 
     answers.button = 0; // Cancel

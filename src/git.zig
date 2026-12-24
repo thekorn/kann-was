@@ -1,20 +1,21 @@
 //! Tracks a design's saved changes in git and commits them when the user asks.
 //!
 //! The desktop editor calls these after it opens, saves or commits a design,
-//! or when the user starts tracking one. Each call runs the `git` command in
-//! the design's folder and waits for it. Saved changes pile up in the working
-//! tree until the user commits; nothing here stages, commits or pushes on its
-//! own. `commit` writes exactly one file to history, the design as it is on
-//! disk, and leaves every other path's staged and unstaged work as it was.
+//! or when the user starts tracking one. Each call works on the repository
+//! the design's folder is in through libgit2, so no `git` command needs to
+//! be installed, and waits until it is done. Saved changes pile up in the
+//! working tree until the user commits; nothing here stages, commits or
+//! pushes on its own. `commit` writes exactly one file to history, the
+//! design as it is on disk, and leaves every other path's staged and
+//! unstaged work as it was. It runs no hooks and doesn't sign commits.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const c = @import("git2");
 const log = @import("log.zig").Scoped(.git);
 
 pub const State = enum {
-    /// No `git` executable on PATH.
-    no_git,
     /// The design's folder is in no repository; `startTracking` makes one.
     outside_repo,
     /// In a repository, but .gitignore excludes the design.
@@ -34,7 +35,7 @@ pub const State = enum {
 
 pub const Status = struct {
     state: State,
-    /// Top folder of the repository (owned), null for no_git and outside_repo.
+    /// Top folder of the repository (owned), null for outside_repo.
     root: ?[]u8 = null,
     /// Lines added and removed against HEAD (untracked: added = line count).
     added: u32 = 0,
@@ -46,8 +47,8 @@ pub const Status = struct {
     }
 };
 
-/// git's own words when a call fails: the first line it printed to stderr,
-/// such as "Author identity unknown" or a hook's message. Empty on success.
+/// libgit2's words when a call fails, such as "Author identity unknown" or
+/// "failed to lock file". Empty on success.
 pub const Diagnostics = struct {
     buf: [256]u8 = undefined,
     len: usize = 0,
@@ -56,29 +57,22 @@ pub const Diagnostics = struct {
         return d.buf[0..d.len];
     }
 
-    /// Keeps the first line that is not a hint, without "fatal: " or
-    /// "error: ", cut to fit at a UTF-8 boundary.
-    fn set(d: *Diagnostics, stderr: []const u8) void {
+    /// Keeps the first line that has text, cut to fit at a UTF-8 boundary.
+    fn set(d: *Diagnostics, text: []const u8) void {
         d.len = 0;
-        var lines = std.mem.splitScalar(u8, stderr, '\n');
+        var lines = std.mem.splitScalar(u8, text, '\n');
         const line = while (lines.next()) |l| {
             const t = std.mem.trim(u8, l, " \t\r");
-            if (t.len > 0 and !std.mem.startsWith(u8, t, "hint:")) break t;
+            if (t.len > 0) break t;
         } else return;
-        var text = line;
-        for ([_][]const u8{ "fatal: ", "error: " }) |prefix| {
-            if (std.mem.startsWith(u8, text, prefix)) text = text[prefix.len..];
-        }
-        var n = @min(text.len, d.buf.len);
-        while (n < text.len and n > 0 and text[n] & 0xC0 == 0x80) n -= 1;
-        @memcpy(d.buf[0..n], text[0..n]);
+        var n = @min(line.len, d.buf.len);
+        while (n < line.len and n > 0 and line[n] & 0xC0 == 0x80) n -= 1;
+        @memcpy(d.buf[0..n], line[0..n]);
         d.len = n;
     }
 };
 
 pub const Error = error{
-    /// No `git` executable on PATH.
-    GitNotFound,
     /// The design's folder is in no repository.
     NotARepository,
     /// .gitignore excludes the design.
@@ -90,7 +84,7 @@ pub const Error = error{
     NothingToCommit,
     /// The message is blank.
     EmptyMessage,
-    /// git failed; `Diagnostics` holds its message.
+    /// libgit2 failed; `Diagnostics` holds its message.
     GitFailed,
 } || Allocator.Error || Io.Cancelable;
 
@@ -99,34 +93,36 @@ pub const Commit = struct {
     hash: [64]u8,
     hash_len: u8,
 
-    pub fn full(c: *const Commit) []const u8 {
-        return c.hash[0..c.hash_len];
+    pub fn full(cm: *const Commit) []const u8 {
+        return cm.hash[0..cm.hash_len];
     }
 
     /// The first 7 digits, as git shows them.
-    pub fn short(c: *const Commit) []const u8 {
-        return c.hash[0..@min(7, c.hash_len)];
+    pub fn short(cm: *const Commit) []const u8 {
+        return cm.hash[0..@min(7, cm.hash_len)];
     }
 };
 
 /// Where the design is in git's terms, for `status`, `diff` and `commit`.
 pub fn status(io: Io, gpa: Allocator, path: []const u8) Error!Status {
-    var p = try probe(io, gpa, path);
-    errdefer p.status.deinit(gpa);
-    const at = Location.of(path);
-    switch (p.status.state) {
-        .untracked => {
-            const lines = try numstat(io, gpa, at, &.{ "diff", "--no-index", "--numstat", "--", "/dev/null", at.name });
-            p.status.added = lines.added;
-        },
-        .changed => {
-            const lines = try numstat(io, gpa, at, &.{ "diff", "--numstat", "HEAD", "--", at.name });
-            p.status.added = lines.added;
-            p.status.removed = lines.removed;
-        },
-        else => {},
+    const timer = Timer.begin(io, "status", path);
+    defer timer.end();
+    const p = try probe(io, gpa, path, null);
+    var r = p.repo orelse return .{ .state = p.state };
+    defer r.deinit(gpa);
+    var st: Status = .{ .state = p.state };
+    if (p.state == .untracked or p.state == .changed) {
+        const d = try r.diff();
+        defer c.git_diff_free(d);
+        var stats: ?*c.git_diff_stats = null;
+        try check(c.git_diff_get_stats(&stats, d), "diff", r.dir, null);
+        defer c.git_diff_stats_free(stats);
+        st.added = @intCast(@min(c.git_diff_stats_insertions(stats), std.math.maxInt(u32)));
+        st.removed = @intCast(@min(c.git_diff_stats_deletions(stats), std.math.maxInt(u32)));
     }
-    return p.status;
+    st.root = r.root;
+    r.root = &.{};
+    return st;
 }
 
 /// Unified diff of the saved file against HEAD, owned: the whole file as
@@ -134,54 +130,60 @@ pub fn status(io: Io, gpa: Allocator, path: []const u8) Error!Status {
 /// no external diff tool.
 pub fn diff(io: Io, gpa: Allocator, path: []const u8, diag: ?*Diagnostics) Error![]u8 {
     if (diag) |d| d.len = 0;
-    var p = try probe(io, gpa, path);
-    defer p.status.deinit(gpa);
-    const at = Location.of(path);
-    const opts = [_][]const u8{ "--no-color", "--no-ext-diff", "--no-textconv" };
-    var r = switch (p.status.state) {
-        .no_git => return error.GitNotFound,
-        .outside_repo => return error.NotARepository,
+    const timer = Timer.begin(io, "diff", path);
+    defer timer.end();
+    const p = try probe(io, gpa, path, diag);
+    var r = p.repo orelse return error.NotARepository;
+    defer r.deinit(gpa);
+    switch (p.state) {
+        .outside_repo => unreachable,
         .ignored => return error.Ignored,
         .unchanged => return gpa.alloc(u8, 0),
-        .untracked => try git(io, gpa, at.dir, &(.{"diff"} ++ opts ++ .{ "--no-index", "--", "/dev/null", at.name })),
-        .changed, .conflicted => try git(io, gpa, at.dir, &(.{"diff"} ++ opts ++ .{ "HEAD", "--", at.name })),
-    };
-    defer gpa.free(r.err);
-    errdefer gpa.free(r.out);
-    // `diff --no-index` exits with 1 when the files differ, which they do.
-    const ok = r.code == 0 or (p.status.state == .untracked and r.code == 1);
-    if (!ok) return r.fail(diag);
-    return r.out;
+        .untracked, .changed, .conflicted => {},
+    }
+    const d = try r.diff();
+    defer c.git_diff_free(d);
+    var buf = std.mem.zeroes(c.git_buf);
+    defer c.git_buf_dispose(&buf);
+    try check(c.git_diff_to_buf(&buf, d, c.GIT_DIFF_FORMAT_PATCH), "diff", r.dir, diag);
+    return gpa.dupe(u8, buf.ptr[0..buf.size]);
 }
 
 /// The explicit "start tracking" action for a design outside any
-/// repository: `git init` in the design's folder. It never adds or commits
-/// anything, and does nothing when the folder is already in a repository.
+/// repository: a new repository in the design's folder, as `git init`
+/// makes. It never adds or commits anything, and does nothing when the
+/// folder is already in a repository.
 pub fn startTracking(io: Io, gpa: Allocator, path: []const u8, diag: ?*Diagnostics) Error!void {
     if (diag) |d| d.len = 0;
+    const timer = Timer.begin(io, "init", path);
+    defer timer.end();
     const at = Location.of(path);
-    var where = try locate(io, gpa, at);
-    defer where.deinit(gpa);
-    switch (where) {
-        .no_git => return error.GitNotFound,
-        .repo => return,
-        .outside => {},
-    }
-    var r = try git(io, gpa, at.dir, &.{ "init", "--quiet" });
-    defer r.deinit(gpa);
-    if (r.code != 0) return r.fail(diag);
+    const dir = try gpa.dupeSentinel(u8, at.dir, 0);
+    defer gpa.free(dir);
+    if (try openHandle(dir, diag)) |h| return c.git_repository_free(h);
+    var h: ?*c.git_repository = null;
+    try check(c.git_repository_init(&h, dir.ptr, 0), "init", at.dir, diag);
+    c.git_repository_free(h);
 }
 
 /// The name git signs commits with for the design at `path`, or in the
 /// current folder for a design not saved yet: `user.name` (owned). null when
-/// git is missing or sets no name.
+/// git's configuration sets no name.
 pub fn userName(io: Io, gpa: Allocator, path: ?[]const u8) Error!?[]u8 {
-    const dir = if (path) |p| Location.of(p).dir else ".";
-    var r = git(io, gpa, dir, &.{ "config", "user.name" }) catch |e| return if (e == error.GitNotFound) null else e;
-    defer r.deinit(gpa);
-    // Exit 1: no name set.
-    if (r.code != 0) return null;
-    const name = std.mem.trim(u8, r.out, " \t\r\n");
+    _ = io;
+    const dir = try gpa.dupeSentinel(u8, if (path) |p| Location.of(p).dir else ".", 0);
+    defer gpa.free(dir);
+    var cfg: ?*c.git_config = null;
+    const opened = if (openHandle(dir, null) catch null) |h| blk: {
+        defer c.git_repository_free(h);
+        break :blk c.git_repository_config(&cfg, h);
+    } else c.git_config_open_default(&cfg);
+    if (opened < 0) return null;
+    defer c.git_config_free(cfg);
+    var buf = std.mem.zeroes(c.git_buf);
+    defer c.git_buf_dispose(&buf);
+    if (c.git_config_get_string_buf(&buf, cfg, "user.name") < 0) return null;
+    const name = std.mem.trim(u8, buf.ptr[0..buf.size], " \t\r\n");
     if (name.len == 0) return null;
     return try gpa.dupe(u8, name);
 }
@@ -191,57 +193,84 @@ pub fn userName(io: Io, gpa: Allocator, path: ?[]const u8) Error!?[]u8 {
 /// were: other staged files stay staged and are not part of the commit.
 /// Bytes the user staged for the design outside the app give way to the
 /// file on disk. Works for an untracked design and in a repository with no
-/// commits yet. Runs the repository's hooks and never pushes.
+/// commits yet. Runs no hooks, doesn't sign and never pushes.
 pub fn commit(io: Io, gpa: Allocator, path: []const u8, message: []const u8, diag: ?*Diagnostics) Error!Commit {
     if (diag) |d| d.len = 0;
     const msg = std.mem.trim(u8, message, " \t\r\n");
     if (msg.len == 0) return error.EmptyMessage;
-    var p = try probe(io, gpa, path);
-    const state = p.status.state;
-    p.status.deinit(gpa);
-    switch (state) {
-        .no_git => return error.GitNotFound,
-        .outside_repo => return error.NotARepository,
+    const timer = Timer.begin(io, "commit", path);
+    defer timer.end();
+    const p = try probe(io, gpa, path, diag);
+    var r = p.repo orelse return error.NotARepository;
+    defer r.deinit(gpa);
+    switch (p.state) {
+        .outside_repo => unreachable,
         .ignored => return error.Ignored,
         .conflicted => return error.Conflicted,
         .unchanged => return error.NothingToCommit,
         .untracked, .changed => {},
     }
-    const at = Location.of(path);
 
-    // `commit --only <path>` commits HEAD plus that one path from disk,
-    // without the rest of the index, but only for a path the index knows.
-    // An intent-to-add entry makes it known without staging its content.
-    if (!p.in_index) {
-        var r = try git(io, gpa, at.dir, &.{ "add", "--intent-to-add", "--", at.name });
-        defer r.deinit(gpa);
-        if (r.code != 0) return r.fail(diag);
-    }
-    {
-        var r = try git(io, gpa, at.dir, &.{ "commit", "--quiet", "--only", "-m", msg, "--", at.name });
-        defer r.deinit(gpa);
-        if (r.code != 0) {
-            // Take back the intent-to-add entry, so the index is as it was.
-            if (!p.in_index) {
-                if (git(io, gpa, at.dir, &.{ "rm", "--cached", "--quiet", "--", at.name })) |undo| {
-                    var u = undo;
-                    u.deinit(gpa);
-                } else |_| {}
-            }
-            return r.fail(diag);
-        }
-    }
-    var r = try git(io, gpa, at.dir, &.{ "rev-parse", "HEAD" });
-    defer r.deinit(gpa);
-    if (r.code != 0) return r.fail(diag);
-    const hash = std.mem.trim(u8, r.out, " \r\n");
-    var c: Commit = .{ .hash = undefined, .hash_len = @intCast(@min(hash.len, 64)) };
-    @memcpy(c.hash[0..c.hash_len], hash[0..c.hash_len]);
-    return c;
+    // The message as `git commit -m` keeps it: no trailing spaces or
+    // blank lines around it.
+    const msg_z = try gpa.dupeSentinel(u8, msg, 0);
+    defer gpa.free(msg_z);
+    var clean = std.mem.zeroes(c.git_buf);
+    defer c.git_buf_dispose(&clean);
+    try check(c.git_message_prettify(&clean, msg_z.ptr, 0, '#'), "commit", r.dir, diag);
+
+    var author: ?*c.git_signature = null;
+    var committer: ?*c.git_signature = null;
+    const signed = c.git_signature_default_from_env(&author, &committer, r.handle);
+    if (signed == c.GIT_ENOTFOUND) return failWith("Author identity unknown: set user.name and user.email", "commit", r.dir, diag);
+    try check(signed, "commit", r.dir, diag);
+    defer c.git_signature_free(author);
+    defer c.git_signature_free(committer);
+
+    // Stage the file from disk in memory only: the index is written once
+    // the commit exists, so a failure leaves it as it was.
+    var index: ?*c.git_index = null;
+    try check(c.git_repository_index(&index, r.handle), "commit", r.dir, diag);
+    defer c.git_index_free(index);
+    try check(c.git_index_add_bypath(index, r.rel.ptr), "commit", r.dir, diag);
+    const entry = c.git_index_get_bypath(index, r.rel.ptr, 0) orelse
+        return failWith("the design is missing from the index", "commit", r.dir, diag);
+
+    // HEAD's tree with only the design replaced, not the index's tree.
+    const parent = try r.headCommit(diag);
+    defer if (parent) |pc| c.git_commit_free(pc);
+    var base: ?*c.git_tree = null;
+    if (parent) |pc| try check(c.git_commit_tree(&base, pc), "commit", r.dir, diag);
+    defer if (base) |b| c.git_tree_free(b);
+    const update: c.git_tree_update = .{
+        .action = c.GIT_TREE_UPDATE_UPSERT,
+        .id = entry.*.id,
+        .filemode = entry.*.mode,
+        .path = r.rel.ptr,
+    };
+    var tree_id: c.git_oid = undefined;
+    try check(c.git_tree_create_updated(&tree_id, r.handle, base, 1, &update), "commit", r.dir, diag);
+    var tree: ?*c.git_tree = null;
+    try check(c.git_tree_lookup(&tree, r.handle, &tree_id), "commit", r.dir, diag);
+    defer c.git_tree_free(tree);
+
+    var parents = [1]?*const c.git_commit{parent};
+    var id: c.git_oid = undefined;
+    try check(c.git_commit_create(&id, r.handle, "HEAD", author, committer, null, clean.ptr, tree, @intFromBool(parent != null), &parents), "commit", r.dir, diag);
+    // The design's index entry now matches the commit, as after `git
+    // commit --only`. The commit stands even when this fails.
+    check(c.git_index_write(index), "commit", r.dir, null) catch {};
+
+    var hex: [65]u8 = @splat(0);
+    _ = c.git_oid_tostr(&hex, hex.len, &id);
+    const hash = std.mem.sliceTo(&hex, 0);
+    var cm: Commit = .{ .hash = undefined, .hash_len = @intCast(hash.len) };
+    @memcpy(cm.hash[0..hash.len], hash);
+    return cm;
 }
 
-/// The design's folder, where git runs, and its file name there, which
-/// git reads as a literal path rather than a pattern.
+/// The design's folder, where the repository is looked up, and its file
+/// name there.
 const Location = struct {
     dir: []const u8,
     name: []const u8,
@@ -251,190 +280,182 @@ const Location = struct {
     }
 };
 
-/// A finished git command: its output (owned) and exit code, null when a
-/// signal ended it, with the subcommand and folder it ran in (borrowed).
-const Run = struct {
-    out: []u8,
-    err: []u8,
-    code: ?u8,
-    cmd: []const u8,
+/// Logs how long an operation took, for --verbose.
+const Timer = struct {
+    io: Io,
+    op: []const u8,
+    path: []const u8,
+    start: Io.Timestamp,
+
+    fn begin(io: Io, op: []const u8, path: []const u8) Timer {
+        return .{ .io = io, .op = op, .path = path, .start = .now(io, .awake) };
+    }
+
+    fn end(t: *const Timer) void {
+        log.debug("git {s} of {s} took {d} ms", .{ t.op, t.path, t.start.untilNow(t.io, .awake).toMilliseconds() });
+    }
+};
+
+/// Returns error.GitFailed when a libgit2 call failed, with its message
+/// logged and reported to `diag`.
+fn check(rc: c_int, op: []const u8, dir: []const u8, diag: ?*Diagnostics) Error!void {
+    if (rc >= 0) return;
+    const e = c.git_error_last();
+    const msg: []const u8 = if (e != null and e.*.message != null) std.mem.span(e.*.message) else "";
+    return failWith(msg, op, dir, diag);
+}
+
+/// Logs the failure as an error, reports `msg` to `diag` and returns
+/// error.GitFailed. The log names the operation and folder but nothing
+/// else, such as a commit message.
+fn failWith(msg: []const u8, op: []const u8, dir: []const u8, diag: ?*Diagnostics) Error {
+    var d: Diagnostics = .{};
+    d.set(msg);
+    log.err("git {s} failed in {s}: {s}", .{ op, dir, if (d.len > 0) d.message() else "libgit2 gave no message" });
+    if (diag) |out| out.* = d;
+    return error.GitFailed;
+}
+
+/// The repository `dir` is in, null when it is in none.
+fn openHandle(dir: [:0]const u8, diag: ?*Diagnostics) Error!?*c.git_repository {
+    // Sets libgit2 up on first use. It stays set up: each later call only
+    // counts up.
+    if (c.git_libgit2_init() < 0) try check(-1, "init", dir, diag);
+    var h: ?*c.git_repository = null;
+    const rc = c.git_repository_open_ext(&h, dir.ptr, 0, null);
+    if (rc == c.GIT_ENOTFOUND) return null;
+    try check(rc, "open", dir, diag);
+    return h;
+}
+
+/// An open repository with a design in its working tree.
+const Repo = struct {
+    handle: *c.git_repository,
+    /// Top folder of the working tree, without a trailing slash (owned).
+    root: []u8,
+    /// The design's path from the top folder, with / between folders
+    /// (owned). libgit2 reads it as a literal path rather than a pattern.
+    rel: [:0]u8,
+    /// The design's folder, for logs (borrowed).
     dir: []const u8,
 
-    fn deinit(r: *Run, gpa: Allocator) void {
-        gpa.free(r.out);
-        gpa.free(r.err);
+    fn deinit(r: *Repo, gpa: Allocator) void {
+        c.git_repository_free(r.handle);
+        gpa.free(r.root);
+        gpa.free(r.rel);
     }
 
-    /// Logs the failure as an error, reports git's message to `diag` and
-    /// returns error.GitFailed. The log names the command and folder but
-    /// not its other arguments, such as a commit message.
-    fn fail(r: *const Run, diag: ?*Diagnostics) Error {
-        var d: Diagnostics = .{};
-        d.set(r.err);
-        const why = if (d.len > 0) d.message() else "git printed no message";
-        if (r.code) |c|
-            log.err("git {s} failed in {s} (exit {d}): {s}", .{ r.cmd, r.dir, c, why })
-        else
-            log.err("git {s} in {s} was ended by a signal", .{ r.cmd, r.dir });
-        if (diag) |out| out.* = d;
-        return error.GitFailed;
+    /// HEAD's commit, null on a branch with no commits yet.
+    fn headCommit(r: *const Repo, diag: ?*Diagnostics) Error!?*c.git_commit {
+        var obj: ?*c.git_object = null;
+        const rc = c.git_revparse_single(&obj, r.handle, "HEAD^{commit}");
+        if (rc == c.GIT_ENOTFOUND or rc == c.GIT_EUNBORNBRANCH) return null;
+        try check(rc, "rev-parse", r.dir, diag);
+        return @ptrCast(obj);
     }
-};
 
-/// Runs `git -C <dir> <args>` with stdin closed, so neither a pager, an
-/// editor nor a hook waits for input.
-fn git(io: Io, gpa: Allocator, dir: []const u8, args: []const []const u8) Error!Run {
-    const prefix = [_][]const u8{ "git", "--no-pager", "--literal-pathspecs", "-C", dir };
-    var argv: [prefix.len + 12][]const u8 = undefined;
-    @memcpy(argv[0..prefix.len], &prefix);
-    @memcpy(argv[prefix.len..][0..args.len], args);
-    const start: Io.Timestamp = .now(io, .awake);
-    const r = std.process.run(gpa, io, .{ .argv = argv[0 .. prefix.len + args.len] }) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Canceled,
-        error.FileNotFound => {
-            log.debug("git isn't on PATH", .{});
-            return error.GitNotFound;
-        },
-        else => {
-            log.err("couldn't run git {s} in {s}: {t}", .{ args[0], dir, e });
-            return error.GitFailed;
-        },
-    };
-    const run: Run = .{ .out = r.stdout, .err = r.stderr, .cmd = args[0], .dir = dir, .code = switch (r.term) {
-        .exited => |c| c,
-        else => null,
-    } };
-    log.debug("git {s} in {s}: exit {?d} after {d} ms", .{ args[0], dir, run.code, start.untilNow(io, .awake).toMilliseconds() });
-    return run;
-}
-
-const Lines = struct { added: u32 = 0, removed: u32 = 0 };
-
-/// Runs a `diff --numstat` and reads its first line, "added<TAB>removed".
-fn numstat(io: Io, gpa: Allocator, at: Location, args: []const []const u8) Error!Lines {
-    var r = try git(io, gpa, at.dir, args);
-    defer r.deinit(gpa);
-    if (r.code != 0 and r.code != 1) return r.fail(null);
-    var fields = std.mem.splitScalar(u8, r.out, '\t');
-    // Binary files show "-" for both.
-    return .{
-        .added = std.fmt.parseInt(u32, fields.first(), 10) catch 0,
-        .removed = std.fmt.parseInt(u32, fields.next() orelse "", 10) catch 0,
-    };
-}
-
-/// Whether the design's folder is in a repository, and its root and
-/// unfinished operations when it is.
-const Where = union(enum) {
-    no_git,
-    outside,
-    repo: struct { root: []u8, busy: bool },
-
-    fn deinit(w: *Where, gpa: Allocator) void {
-        if (w.* == .repo) gpa.free(w.repo.root);
+    /// The design on disk against HEAD's tree, the empty tree without
+    /// commits, as `git diff HEAD` compares them. Includes an untracked
+    /// design's content.
+    fn diff(r: *const Repo) Error!*c.git_diff {
+        const head = try r.headCommit(null);
+        defer if (head) |h| c.git_commit_free(h);
+        var tree: ?*c.git_tree = null;
+        if (head) |h| try check(c.git_commit_tree(&tree, h), "diff", r.dir, null);
+        defer if (tree) |t| c.git_tree_free(t);
+        var opts: c.git_diff_options = undefined;
+        try check(c.git_diff_options_init(&opts, c.GIT_DIFF_OPTIONS_VERSION), "diff", r.dir, null);
+        opts.flags = c.GIT_DIFF_DISABLE_PATHSPEC_MATCH | c.GIT_DIFF_INCLUDE_UNTRACKED |
+            c.GIT_DIFF_RECURSE_UNTRACKED_DIRS | c.GIT_DIFF_SHOW_UNTRACKED_CONTENT;
+        var paths = [1][*c]u8{r.rel.ptr};
+        opts.pathspec = .{ .strings = &paths, .count = 1 };
+        var d: ?*c.git_diff = null;
+        try check(c.git_diff_tree_to_workdir(&d, r.handle, tree, &opts), "diff", r.dir, null);
+        return d.?;
     }
 };
-
-fn locate(io: Io, gpa: Allocator, at: Location) Error!Where {
-    const ops = [_][]const u8{ "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply" };
-    var args: [1 + 1 + 2 * ops.len][]const u8 = undefined;
-    args[0] = "rev-parse";
-    args[1] = "--show-toplevel";
-    for (ops, 0..) |op, i| args[2 + 2 * i ..][0..2].* = .{ "--git-path", op };
-    var r = git(io, gpa, at.dir, &args) catch |e| return if (e == error.GitNotFound) .no_git else e;
-    defer r.deinit(gpa);
-    if (r.code != 0) {
-        // git words this differently in other languages; those fail safe
-        // as GitFailed instead of offering to initialize a repository.
-        if (std.mem.find(u8, r.err, "not a git repository") != null) return .outside;
-        return r.fail(null);
-    }
-    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.out, "\n"), '\n');
-    const root = try gpa.dupe(u8, std.mem.trimEnd(u8, lines.first(), "\r"));
-    errdefer gpa.free(root);
-    // The paths are relative to the design's folder, or absolute.
-    var dir = Io.Dir.cwd().openDir(io, at.dir, .{}) catch |e| {
-        log.err("couldn't open {s}: {t}", .{ at.dir, e });
-        return error.GitFailed;
-    };
-    defer dir.close(io);
-    var busy = false;
-    while (lines.next()) |l| {
-        if (dir.access(io, std.mem.trimEnd(u8, l, "\r"), .{})) |_| {
-            busy = true;
-        } else |e| if (e == error.Canceled) return error.Canceled;
-    }
-    return .{ .repo = .{ .root = root, .busy = busy } };
-}
 
 const Probe = struct {
-    status: Status,
-    /// The index has an entry for the design, so `commit --only` can name it.
-    in_index: bool = false,
+    state: State,
+    /// null outside any repository.
+    repo: ?Repo = null,
 };
 
-/// The state without line counts. The root in `status` is owned.
-fn probe(io: Io, gpa: Allocator, path: []const u8) Error!Probe {
+/// The design's state without line counts, with its repository open.
+fn probe(io: Io, gpa: Allocator, path: []const u8, diag: ?*Diagnostics) Error!Probe {
     const at = Location.of(path);
-    var where = try locate(io, gpa, at);
-    const repo = switch (where) {
-        .no_git => return .{ .status = .{ .state = .no_git } },
-        .outside => return .{ .status = .{ .state = .outside_repo } },
-        .repo => |repo| repo,
+    const dir = try gpa.dupeSentinel(u8, at.dir, 0);
+    defer gpa.free(dir);
+    const h = try openHandle(dir, diag) orelse return .{ .state = .outside_repo };
+    errdefer c.git_repository_free(h);
+
+    const workdir = c.git_repository_workdir(h);
+    if (workdir == null) return failWith("the repository has no working tree", "open", at.dir, diag);
+    const root = try gpa.dupe(u8, trimSlash(std.mem.span(workdir)));
+    errdefer gpa.free(root);
+
+    // libgit2 names files from the top folder, which it resolved, so
+    // resolve the design's folder too.
+    const real = Io.Dir.cwd().realPathFileAlloc(io, at.dir, gpa) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        else => failWith(@errorName(e), "open", at.dir, diag),
     };
-    errdefer where.deinit(gpa);
+    defer gpa.free(real);
+    if (Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, real, Io.Dir.path.sep, '/');
+    const inside = std.mem.startsWith(u8, real, root) and (real.len == root.len or real[root.len] == '/');
+    if (!inside) return failWith("the design is outside the repository's working tree", "open", at.dir, diag);
+    const sub = std.mem.trimStart(u8, real[root.len..], "/");
+    const rel = if (sub.len == 0)
+        try gpa.dupeSentinel(u8, at.name, 0)
+    else
+        try std.mem.concatWithSentinel(gpa, u8, &.{ sub, "/", at.name }, 0);
+    errdefer gpa.free(rel);
 
-    var r = try git(io, gpa, at.dir, &.{ "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--ignored=matching", "--", at.name });
-    defer r.deinit(gpa);
-    if (r.code != 0) return r.fail(null);
+    var r: Repo = .{ .handle = h, .root = root, .rel = rel, .dir = at.dir };
+    var flags: c_uint = 0;
+    const rc = c.git_status_file(&flags, h, rel.ptr);
+    // Neither on disk nor in the index or HEAD: nothing to commit.
+    if (rc == c.GIT_ENOTFOUND) return .{ .state = .unchanged, .repo = r };
+    try check(rc, "status", at.dir, diag);
 
-    var initial = false;
-    var entry: ?[]const u8 = null;
-    var records = std.mem.splitScalar(u8, r.out, 0);
-    while (records.next()) |rec| {
-        if (std.mem.eql(u8, rec, "# branch.oid (initial)")) initial = true;
-        if (rec.len > 0 and rec[0] != '#' and entry == null) entry = rec;
-        // A rename record is followed by its original path.
-        if (rec.len > 0 and rec[0] == '2') _ = records.next();
-    }
-
-    // Ordinary ("1") and renamed ("2") records start "1 XY", with X the
-    // index against HEAD and Y the file against the index. No record means
-    // the design matches both, or does not exist.
-    const kind: u8 = if (entry) |e| e[0] else '1';
-    const xy: []const u8 = if (entry) |e| (if (e.len >= 4) e[2..4] else "..") else "..";
-    const in_index = switch (kind) {
-        '1', '2' => xy[0] != 'D',
-        else => false,
+    const busy = switch (c.git_repository_state(h)) {
+        c.GIT_REPOSITORY_STATE_NONE, c.GIT_REPOSITORY_STATE_BISECT => false,
+        else => true,
     };
-    const in_head = !initial and kind != '?' and kind != '!' and xy[0] != 'A' and xy[1] != 'A';
-
-    const state: State = if (repo.busy or kind == 'u')
+    const state: State = if (busy or has(flags, c.GIT_STATUS_CONFLICTED))
         .conflicted
-    else if (kind == '!')
+    else if (has(flags, c.GIT_STATUS_IGNORED))
         .ignored
-    else if (!in_head)
+    else if (has(flags, c.GIT_STATUS_WT_NEW) or has(flags, c.GIT_STATUS_INDEX_NEW))
         .untracked
-    else if (try differsFromHead(io, gpa, at))
+    else if (try differsFromHead(&r))
         .changed
     else
         .unchanged;
-    return .{ .status = .{ .state = state, .root = repo.root }, .in_index = in_index };
+    return .{ .state = state, .repo = r };
 }
 
-fn differsFromHead(io: Io, gpa: Allocator, at: Location) Error!bool {
-    var r = try git(io, gpa, at.dir, &.{ "diff", "--quiet", "--no-ext-diff", "HEAD", "--", at.name });
-    defer r.deinit(gpa);
-    return switch (r.code orelse return r.fail(null)) {
-        0 => false,
-        1 => true,
-        else => r.fail(null),
-    };
+fn has(flags: c_uint, flag: anytype) bool {
+    return flags & @as(c_uint, @intCast(flag)) != 0;
 }
 
-// Tests drive real git in disposable repositories under /tmp, outside any
-// repository, so `outside_repo` holds there. They skip without git.
+/// Compares the file on disk with HEAD, skipping the index: a design staged
+/// outside the app and saved back to HEAD's bytes is unchanged.
+fn differsFromHead(r: *const Repo) Error!bool {
+    const d = try r.diff();
+    defer c.git_diff_free(d);
+    return c.git_diff_num_deltas(d) > 0;
+}
+
+fn trimSlash(p: []const u8) []const u8 {
+    return if (p.len > 1) std.mem.trimEnd(u8, p, "/") else p;
+}
+
+// Tests work in disposable repositories under /tmp, outside any
+// repository, so `outside_repo` holds there. They set up and check the
+// repositories with the git command, so real git reads what libgit2
+// wrote, and skip without it.
 
 const testing = std.testing;
 const logs = @import("log.zig");
@@ -445,18 +466,16 @@ const Scratch = struct {
 
     fn init() !Scratch {
         if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        errdefer arena.deinit();
+        var s: Scratch = .{ .arena = .init(testing.allocator), .root = undefined };
+        errdefer s.arena.deinit();
         var bytes: [8]u8 = undefined;
         testing.io.random(&bytes);
-        const root = try arena.allocator().print("/tmp/kann-was-git-{s}", .{&std.fmt.bytesToHex(bytes, .lower)});
-        try Io.Dir.cwd().createDirPath(testing.io, root);
-        var s: Scratch = .{ .arena = arena, .root = root };
-        var r = git(testing.io, testing.allocator, root, &.{"--version"}) catch |e| {
-            s.deinit();
-            return if (e == error.GitNotFound) error.SkipZigTest else e;
+        s.root = try s.arena.allocator().print("/tmp/kann-was-git-{s}", .{&std.fmt.bytesToHex(bytes, .lower)});
+        try Io.Dir.cwd().createDirPath(testing.io, s.root);
+        _ = s.exec(&.{"--version"}) catch |e| {
+            Io.Dir.cwd().deleteTree(testing.io, s.root) catch {};
+            return if (e == error.FileNotFound) error.SkipZigTest else e;
         };
-        r.deinit(testing.allocator);
         return s;
     }
 
@@ -479,19 +498,33 @@ const Scratch = struct {
         return Io.Dir.cwd().readFileAlloc(testing.io, s.path(sub), s.arena.allocator(), .unlimited);
     }
 
+    /// Runs the git command in the scratch folder: its stdout and stderr
+    /// (in the arena) and exit code.
+    fn exec(s: *Scratch, args: []const []const u8) !struct { out: []const u8, err: []const u8, code: ?u8 } {
+        const prefix = [_][]const u8{ "git", "--no-pager", "-C", s.root };
+        var argv: [prefix.len + 12][]const u8 = undefined;
+        @memcpy(argv[0..prefix.len], &prefix);
+        @memcpy(argv[prefix.len..][0..args.len], args);
+        const r = try std.process.run(s.arena.allocator(), testing.io, .{ .argv = argv[0 .. prefix.len + args.len] });
+        return .{ .out = r.stdout, .err = r.stderr, .code = switch (r.term) {
+            .exited => |code| code,
+            else => null,
+        } };
+    }
+
     /// Runs git in the scratch folder, expects success and returns stdout.
     fn run(s: *Scratch, args: []const []const u8) ![]const u8 {
-        var r = try git(testing.io, testing.allocator, s.root, args);
-        defer r.deinit(testing.allocator);
+        const r = try s.exec(args);
         if (r.code != 0) {
             std.debug.print("git {s} failed: {s}\n", .{ args[0], r.err });
             return error.TestUnexpectedResult;
         }
-        return s.arena.allocator().dupe(u8, r.out);
+        return r.out;
     }
 
-    /// A repository with an identity, no signing and no hooks from the
-    /// machine's global config.
+    /// A repository with an identity of its own, for commits made with
+    /// git and with libgit2. Its git commands sign nothing and run no hooks
+    /// from the machine's global config.
     fn initRepo(s: *Scratch) !void {
         _ = try s.run(&.{ "init", "--quiet" });
         _ = try s.run(&.{ "config", "user.name", "Test" });
@@ -662,36 +695,49 @@ test "a design in a subfolder with spaces and pattern characters commits alone" 
     try expectState(.changed, &s, "my designs/a b1.kw");
 }
 
-test "a failed commit reports git's message and leaves the index as it was" {
+test "a failed commit reports libgit2's message and leaves the index as it was" {
     var s = try Scratch.init();
     defer s.deinit();
     try s.initRepo();
-    try s.write("hooks/pre-commit", "#!/bin/sh\necho 'hook says no' >&2\nexit 1\n");
-    _ = try s.run(&.{ "config", "core.hooksPath", s.path("hooks") });
-    const chmod = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "chmod", "+x", s.path("hooks/pre-commit") } });
-    testing.allocator.free(chmod.stdout);
-    testing.allocator.free(chmod.stderr);
-
     try s.write("other.txt", "staged\n");
     _ = try s.run(&.{ "add", "other.txt" });
     try s.write("d.kw", "kannwas 2\n");
     const before = try s.run(&.{ "ls-files", "--stage" });
 
+    // Another git holds the branch, so the commit can't move it.
+    const branch = std.mem.trimEnd(u8, try s.run(&.{ "symbolic-ref", "HEAD" }), "\n");
+    const lock = try s.arena.allocator().print(".git/{s}.lock", .{branch});
+    try s.write(lock, "");
+
     var d: Diagnostics = .{};
     _ = logs.captured();
     try testing.expectError(error.GitFailed, commit(testing.io, testing.allocator, s.path("d.kw"), "Secret plan", &d));
-    try testing.expectEqualStrings("hook says no", d.message());
-    // The error log says which command failed where, in git's words, and
-    // leaves the commit message out.
+    try testing.expect(std.mem.find(u8, d.message(), "lock") != null);
+    // The error log says which operation failed where, in libgit2's words,
+    // and leaves the commit message out.
     const logged = logs.captured();
-    const want = try s.arena.allocator().print("error(git): git commit failed in {s} (exit 1): hook says no\n", .{s.root});
+    const want = try s.arena.allocator().print("error(git): git commit failed in {s}: {s}\n", .{ s.root, d.message() });
     try testing.expectEqualStrings(want, logged);
     try testing.expectEqualStrings(before, try s.run(&.{ "ls-files", "--stage" }));
     try expectState(.untracked, &s, "d.kw");
 
-    _ = try s.run(&.{ "config", "--unset", "core.hooksPath" });
+    try Io.Dir.cwd().deleteFile(testing.io, s.path(lock));
     _ = try s.commitDesign("d.kw", "First");
     try testing.expectEqualStrings("A  other.txt\n", try s.run(&.{ "status", "--porcelain", "--untracked-files=no" }));
+}
+
+test "commits run no hooks and aren't signed, whatever git's configuration asks" {
+    var s = try Scratch.init();
+    defer s.deinit();
+    try s.initRepo();
+    try s.write("hooks/pre-commit", "#!/bin/sh\nexit 1\n");
+    _ = try s.run(&.{ "config", "core.hooksPath", s.path("hooks") });
+    _ = try s.run(&.{ "config", "commit.gpgsign", "true" });
+    try s.write("d.kw", "kannwas 2\n");
+    _ = try s.commitDesign("d.kw", "First");
+    const raw = try s.run(&.{ "cat-file", "commit", "HEAD" });
+    try testing.expect(std.mem.find(u8, raw, "gpgsig") == null);
+    try testing.expect(std.mem.endsWith(u8, raw, "\nFirst\n"));
 }
 
 test "commit refuses blank messages, unchanged, ignored and conflicted designs" {
@@ -716,9 +762,7 @@ test "commit refuses blank messages, unchanged, ignored and conflicted designs" 
     _ = try s.run(&.{ "checkout", "--quiet", base });
     try s.write("d.kw", "kannwas 2\nframe ours\n");
     _ = try s.commitDesign("d.kw", "Ours");
-    var r = try git(testing.io, testing.allocator, s.root, &.{ "merge", "--quiet", "other" });
-    r.deinit(testing.allocator);
-    try testing.expectEqual(@as(?u8, 1), r.code);
+    try testing.expectEqual(@as(?u8, 1), (try s.exec(&.{ "merge", "--quiet", "other" })).code);
     try expectState(.conflicted, &s, "d.kw");
     try testing.expectError(error.Conflicted, s.commitDesign("d.kw", "Mine"));
 
@@ -731,10 +775,10 @@ test "commit refuses blank messages, unchanged, ignored and conflicted designs" 
     try expectState(.unchanged, &s, "d.kw");
 }
 
-test "diagnostics keep git's first line without its prefix" {
+test "diagnostics keep libgit2's first line" {
     var d: Diagnostics = .{};
-    d.set("hint: try this\nfatal: not a git repository\nmore\n");
-    try testing.expectEqualStrings("not a git repository", d.message());
+    d.set("\n  could not find repository\nmore\n");
+    try testing.expectEqualStrings("could not find repository", d.message());
     var long: [401]u8 = undefined;
     long[0] = 'a';
     for (0..200) |i| long[1 + 2 * i ..][0..2].* = "é".*;
