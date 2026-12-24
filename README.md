@@ -396,6 +396,19 @@ With [direnv](https://direnv.net), the included `.envrc` loads the environment w
 
 To move to newer packages, run `devenv update` and commit the changed `devenv.lock`.
 
+### Videos in Git LFS
+
+The MP4 files in `video/` are stored with [Git LFS](https://git-lfs.com): Git keeps a small pointer for each, and GitHub keeps the file itself. The devenv shell has `git-lfs`, so commit and push from there. Clone with Git LFS installed to get the videos instead of their pointers.
+
+`git push` does not upload LFS files here, because Git LFS installs no pre-push hook in this repository. When you add or change a video, upload it before you push:
+
+```sh
+git lfs push origin main
+git push origin main
+```
+
+Without that first step, GitHub gets only the pointer, and clones fail to download the video.
+
 ## Test coverage
 
 `just coverage` runs the tests under [zig-cov](https://github.com/ericsssan/zcov) and prints line coverage for each file in `src/`. It counts the code under test only: lines inside `test` blocks and `src/tests.zig` are left out, with a small patch to zig-cov that adds its `--exclude-tests` option (see `nix/zig-cov.nix`). Coverage is opt-in: `just test`, `devenv test` and `zig build test` never instrument the tests. The first run builds zig-cov with Nix, which takes about two minutes. Later runs reuse the build and take about as long as compiling the tests.
