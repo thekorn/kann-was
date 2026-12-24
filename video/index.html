@@ -1,42 +1,76 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<title>kann-was teaser</title>
-<link rel="stylesheet" href="film.css">
-</head>
-<body>
-<script>if (new URLSearchParams(location.search).has("vertical")) document.body.className = "v";</script>
-<div id="film">
-  <div class="scene" id="s2">
-    <div class="cam" id="cam"></div>
-  </div>
-  <div class="scene" id="s1">
-    <div id="hook">
-      <div class="w" id="w1">Another</div>
-      <div class="w" id="w2">design tool</div>
-      <svg id="q" viewBox="0 0 1024 1024"><path id="q-hook" pathLength="1" d="M262 372C262 236 544 210 548 362C551 462 424 470 424 584" fill="none" stroke="#000" stroke-width="114" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <div id="q-dot" style="position:absolute;border-radius:50%;background:#000"></div>
-    </div>
-  </div>
-  <div id="dot"></div>
-  <div class="scene" id="s4">
-    <div id="dark4"></div>
-    <div id="stage">
-      <div id="code">
-        <div class="top"><svg class="ic" style="width:30px;height:30px" viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H6zM14 3v5h5"/></svg>poster.kw<em id="stat"><span style="color:#6fdc9b">+3</span> <span style="color:#ff8a70">−3</span></em></div>
-        <div id="lines"></div>
-        <div id="commit"><div id="msg"><span id="msg-text"></span></div><div id="go"><span id="go1">Commit</span><svg id="go2" class="ic" style="width:52px;height:52px;stroke-width:3" viewBox="0 0 24 24"><path pathLength="1" d="M5 12.5l4.5 4.5L19 7.5"/></svg></div></div>
+  <head>
+    <meta charset="utf-8" />
+    <title>kann-was teaser</title>
+    <link rel="stylesheet" href="film.css" />
+  </head>
+  <body>
+    <script>
+      if (new URLSearchParams(location.search).has("vertical")) document.body.className = "v";
+    </script>
+    <div id="film">
+      <div class="scene" id="s2">
+        <div class="cam" id="cam"></div>
       </div>
+      <div class="scene" id="s1">
+        <div id="hook">
+          <div class="w" id="w1">Another</div>
+          <div class="w" id="w2">design tool</div>
+          <svg id="q" viewBox="0 0 1024 1024">
+            <path
+              id="q-hook"
+              pathLength="1"
+              d="M262 372C262 236 544 210 548 362C551 462 424 470 424 584"
+              fill="none"
+              stroke="#000"
+              stroke-width="114"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <div id="q-dot" style="position: absolute; border-radius: 50%; background: #000"></div>
+        </div>
+      </div>
+      <div id="dot"></div>
+      <div class="scene" id="s4">
+        <div id="dark4"></div>
+        <div id="stage">
+          <div id="code">
+            <div class="top">
+              <svg class="ic" style="width: 30px; height: 30px" viewBox="0 0 24 24">
+                <path d="M6 3h8l5 5v13H6zM14 3v5h5" /></svg
+              >poster.kw<em id="stat"
+                ><span style="color: #6fdc9b">+3</span> <span style="color: #ff8a70">−3</span></em
+              >
+            </div>
+            <div id="lines"></div>
+            <div id="commit">
+              <div id="msg"><span id="msg-text"></span></div>
+              <div id="go">
+                <span id="go1">Commit</span
+                ><svg
+                  id="go2"
+                  class="ic"
+                  style="width: 52px; height: 52px; stroke-width: 3"
+                  viewBox="0 0 24 24"
+                >
+                  <path pathLength="1" d="M5 12.5l4.5 4.5L19 7.5" />
+                </svg>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="cur4"></div>
+      </div>
+      <div class="scene" id="s5"></div>
+      <div id="stickers"></div>
+      <div class="scene" id="s6"></div>
     </div>
-    <div id="cur4"></div>
-  </div>
-  <div class="scene" id="s5"></div>
-  <div id="stickers"></div>
-  <div class="scene" id="s6"></div>
-</div>
-<script src="node_modules/gsap/dist/gsap.min.js"></script>
-<script src="kit.js"></script>
-<script>window.ready = loadFilm("film.js");</script>
-</body>
+    <script src="node_modules/gsap/dist/gsap.min.js"></script>
+    <script src="kit.js"></script>
+    <script>
+      window.ready = loadFilm("film.js");
+    </script>
+  </body>
 </html>
