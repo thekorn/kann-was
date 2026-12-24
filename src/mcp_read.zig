@@ -133,7 +133,7 @@ pub const tools: []const Tool = &.{
         .name = "list_components",
         .title = "List components and instances",
         .description =
-        \\Lists the components of the v2 file, which are its top-level layers, with the layer id that draws each one, whether it is exported, the component it builds on and the instances that use it. Use list_layers with `root` to see a component's parts and get_layers on an instance to see its overrides.
+        \\Lists the components of the v2 file, which are its top-level layers, with the layer id that draws each one, whether it is exported, the component it builds on, its variants (the instances of it its `@variants(...)` lists), the component it is a variant of, and the instances that use it. Use list_layers with `root` to see a component's parts and get_layers on an instance to see its overrides.
         ,
         .input_schema =
         \\{"type":"object","properties":{
@@ -523,6 +523,14 @@ fn writeLayer(c: *Ctx, t: *const Tree, s: Shape) Ctx.Error!void {
         try jw.write(info.exported);
         try jw.objectField("top_level");
         try jw.write(info.top_level);
+        if (info.variant_of) |base| {
+            try jw.objectField("variant_of");
+            try jw.write(base);
+        }
+        if (info.variants.len > 0) {
+            try jw.objectField("variants");
+            try jw.write(info.variants);
+        }
         try jw.objectField("comments");
         try writeComments(c, source.layerComments(live.source, s.id));
         try jw.objectField("properties");
@@ -928,6 +936,10 @@ fn listComponents(c: *Ctx) Ctx.Error!void {
         try jw.write(comp.exported);
         try jw.objectField("component");
         try writeOptString(c, comp.component);
+        try jw.objectField("variant_of");
+        try writeOptString(c, comp.variant_of);
+        try jw.objectField("variants");
+        try jw.write(comp.variants);
         try jw.objectField("comments");
         try writeComments(c, comp.comments);
         try jw.objectField("instances");
@@ -1328,4 +1340,25 @@ test "wrong arguments fail with a message the caller can act on" {
     // Deleted layers are gone for paths too.
     try h.opened.doc.remove(h.id("card/dot"));
     try h.fails("get_layers", "{\"layers\":[\"card/dot\"]}", "no layer at path");
+}
+
+test "components list their variants, and a variant names its base" {
+    var h: Harness = undefined;
+    try h.init(
+        \\kannwas 2
+        \\@variants(danger)
+        \\export button = frame {width: 100, height: 40}
+        \\danger = frame : button {top: 50}
+        \\
+    );
+    defer h.deinit();
+    const c = try h.ok("list_components", "{}");
+    const button = get(c, &.{ "components", "0" });
+    try expectStr("danger", get(button, &.{ "variants", "0" }));
+    try testing.expect(get(button, &.{"variant_of"}) == .null);
+    const danger = get(c, &.{ "components", "1" });
+    try expectStr("button", get(danger, &.{"variant_of"}));
+    try testing.expectEqual(@as(usize, 0), get(danger, &.{"variants"}).array.items.len);
+    const l = get(try h.ok("get_layers", "{\"layers\":[\"danger\"]}"), &.{ "layers", "0", "source" });
+    try expectStr("button", get(l, &.{"variant_of"}));
 }
