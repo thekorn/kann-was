@@ -402,7 +402,7 @@ fn mayDiscard(app: *App, arena: Allocator, args: json.Value, what: []const u8) A
 
 const Access = enum { read, write };
 /// What kind of file a path must name: a design, ending in `.kw` or the
-/// deprecated `.kannwas`, or an SVG image.
+/// older `.kannwas`, or an SVG image.
 const FileKind = enum { design, svg };
 const Allowed = union(enum) { path: []const u8, fail: []const u8 };
 

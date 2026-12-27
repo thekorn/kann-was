@@ -252,7 +252,7 @@ test "the example designs open and save back unchanged" {
         while (try it.next(io)) |entry| {
             if (!storage.isDesignName(entry.name)) continue;
             count += 1;
-            const path = try std.fs.path.join(gpa, &.{ folder, entry.name });
+            const path = try std.Io.Dir.path.join(gpa, &.{ folder, entry.name });
             defer gpa.free(path);
             const bytes = try dir.readFileAlloc(io, entry.name, gpa, .limited(storage.max_file_bytes));
             defer gpa.free(bytes);
@@ -2130,7 +2130,7 @@ test "the inspector switches an instance to another variant, which ⌘Z takes ba
         defer gpa.free(bytes);
         var pbuf: [300]u8 = undefined;
         const to = try std.mem.print(&pbuf, "{s}/{s}", .{ dir, f });
-        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(to).?);
+        try std.Io.Dir.cwd().createDirPath(io, std.Io.Dir.path.dirname(to).?);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = to, .data = bytes });
     }
     var pbuf: [300]u8 = undefined;

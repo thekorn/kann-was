@@ -17,7 +17,7 @@ pub const Source = source.Source;
 
 /// New designs are saved as `.kw` files.
 pub const extension = source.extension;
-/// Deprecated: designs saved before `.kw` became the default. They still
+/// Legacy: designs saved before `.kw` became the default. They still
 /// open, import and save in place under their own name.
 pub const legacy_extension = source.legacy_extension;
 /// Both extensions without their dot, for file dialogs.

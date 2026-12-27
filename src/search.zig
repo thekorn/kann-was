@@ -152,7 +152,7 @@ fn numberTwins(a: Allocator, hits: []Scored) Allocator.Error!void {
     const keys = try a.alloc([]const u8, hits.len);
     var counts: std.StringHashMapUnmanaged(u32) = .empty;
     for (hits, keys) |*h, *k| {
-        k.* = try std.fmt.allocPrint(a, "{d}\x00{s}\x00{s}", .{ h.hit.page, h.hit.path, h.hit.name });
+        k.* = try a.print("{d}\x00{s}\x00{s}", .{ h.hit.page, h.hit.path, h.hit.name });
         const gop = try counts.getOrPut(a, k.*);
         if (!gop.found_existing) gop.value_ptr.* = 0;
         gop.value_ptr.* += 1;

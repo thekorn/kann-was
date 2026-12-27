@@ -1973,8 +1973,8 @@ const Loader = struct {
         defer _ = l.stack.pop();
         for (f.items.items, 0..) |it, i| if (it == .import) {
             const imp = it.import;
-            const dir = std.fs.path.dirnamePosix(f.path) orelse ".";
-            const path = try std.fs.path.resolvePosix(a, &.{ dir, imp.path });
+            const dir = std.Io.Dir.path.dirnamePosix(f.path) orelse ".";
+            const path = try std.Io.Dir.path.resolveAllocPosix(a, &.{ dir, imp.path });
             for (f.items.items[0..i]) |before| if (before == .import and std.mem.eql(u8, before.import.file.path, path)) {
                 return l.fail(f, error.Conflict, imp.line, imp.path);
             };

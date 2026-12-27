@@ -116,7 +116,7 @@ test "the private directory is created for this user only and a shared one is re
     // Without XDG_RUNTIME_DIR the directory is per user under /tmp.
     const fallback = try privateDir(&buf, .{});
     var want_buf: [max_path]u8 = undefined;
-    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "/tmp/kann-was-{d}", .{c.getuid()}), fallback);
+    try std.testing.expectEqualStrings(try std.mem.print(&want_buf, "/tmp/kann-was-{d}", .{c.getuid()}), fallback);
 
     var sock_buf: [max_path:0]u8 = undefined;
     const sock = try socketPath(&sock_buf, fallback, 99);

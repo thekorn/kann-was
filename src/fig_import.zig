@@ -1556,7 +1556,7 @@ fn pageTitle(a: Allocator, raw: []const u8, before: []const PageOut) Allocator.E
     const base = if (stem.len == 0) "Page" else stem;
     var n: usize = 1;
     while (true) : (n += 1) {
-        const name = if (n == 1) base else try std.fmt.allocPrint(a, "{s} {d}", .{ base, n });
+        const name = if (n == 1) base else try a.print("{s} {d}", .{ base, n });
         for (before) |p| {
             if (std.mem.eql(u8, p.title, name)) break;
         } else return name;
@@ -1792,7 +1792,7 @@ fn importNodes(gpa: Allocator, nodes: []const u8, blobs: []const []const u8) !Im
             .fields = try figValue(a, n),
         };
     }
-    var kids: std.AutoArrayHashMapUnmanaged(Guid, std.ArrayList(*const fig.Node)) = .empty;
+    var kids: std.array_hash_map.Auto(Guid, std.ArrayList(*const fig.Node)) = .empty;
     for (list) |*node| if (node.parent) |p| {
         const gop = try kids.getOrPut(a, p);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
