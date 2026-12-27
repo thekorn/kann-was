@@ -172,6 +172,8 @@ ignore_paths = [
     "editors/zed/Cargo.lock",
     # The design kann-was exported, with its airport codes
     "video/boarding-pass.svg",
+    # Videos, or their Git LFS pointers with a hash, when LFS has not fetched them
+    "**/*.mp4",
     "pnpm-lock.yaml",
     # Third-party license text
     "src/testdata/fig/LICENSE",
