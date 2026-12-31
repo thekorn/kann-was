@@ -75,6 +75,13 @@ open zig-out/KannWas.app`,
     link: "How to build it",
     href: `${docs}/getting-started.md#mac-app`,
   },
+  {
+    title: "Run the web app",
+    text: "Also from a clone, in its devenv shell. Then open <code>localhost:8000</code> in your browser.",
+    code: "just run-web",
+    link: "About the web app",
+    href: `${docs}/getting-started.md#web-editor`,
+  },
 ];
 ---
 
@@ -210,8 +217,8 @@ open zig-out/KannWas.app`,
         <h2 id="get-title">Get kann-was</h2>
         <p>
           There is no download yet. Run kann-was with <a href="https://nixos.org/download">Nix</a>{" "}
-          and flakes, which builds it the first time and takes several minutes, or build the Mac
-          app. The source is <a href={repo}>on GitHub</a>.
+          and flakes, which builds it the first time and takes several minutes, or build the Mac app
+          or the web app. The source is <a href={repo}>on GitHub</a>.
         </p>
         <ul>
           {ways.map((way) => (
@@ -521,13 +528,13 @@ open zig-out/KannWas.app`,
     font: inherit;
   }
 
-  /* Beside each other where there is room: what the film does over the others. */
+  /* Where there is room, the two that need a clone's shell sit side by side. */
   @media (width >= 860px) {
     #get ul {
       grid-template-columns: 1fr 1fr;
     }
 
-    #get li:first-child {
+    #get li:nth-child(-n + 2) {
       grid-column: 1 / -1;
     }
   }
