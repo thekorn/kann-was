@@ -8,6 +8,8 @@ import film from "../../../video/kann-was-rex.mp4?url";
 import tallFilm from "../../../video/kann-was-rex-vertical.mp4?url";
 import poster from "../rex-poster.webp?url";
 import tallPoster from "../rex-poster-vertical.webp?url";
+import end from "../rex-end.webp?url";
+import tallEnd from "../rex-end-vertical.webp?url";
 import logoMark from "../../../assets/logo-mark.svg?raw";
 import wordmarkMono from "../../../assets/wordmark-mono.svg?raw";
 
@@ -165,7 +167,7 @@ open zig-out/KannWas.app`,
           <source src="/rex/film.m3u8" type="application/vnd.apple.mpegurl" />
           <source src={film} type="video/mp4" />
         </video>
-        <script is:inline define:vars={{ phone, poster, tallPoster }}>
+        <script is:inline define:vars={{ phone, poster, tallPoster, end, tallEnd }}>
           // A video has one poster and one shape, so give it those of the film it
           // picks. A film that has started stays when the phone is turned.
           const video = document.querySelector("video");
@@ -179,6 +181,12 @@ open zig-out/KannWas.app`,
             if (video.played.length) return;
             fit();
             video.load(); // picks again
+          });
+          // Safari drops the picture of a film that has ended when its tab is
+          // hidden, and seeking doesn't bring it back, so its last frame lies
+          // behind it.
+          video.addEventListener("ended", () => {
+            video.style.backgroundImage = `url(${video.height > video.width ? tallEnd : end})`;
           });
         </script>
         <figcaption>
@@ -407,7 +415,7 @@ open zig-out/KannWas.app`,
     height: auto;
     border: 5px solid var(--line);
     border-radius: 20px;
-    background: #ffc83d;
+    background: #ffc83d center / contain no-repeat;
     box-shadow: 0 10px 0 var(--shade);
   }
 
