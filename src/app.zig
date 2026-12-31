@@ -128,9 +128,23 @@ pub const App = struct {
     title_len: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) !App {
+        registerFonts();
         var doc = try Document.example(gpa);
         errdefer doc.deinit();
         return .{ .gpa = gpa, .io = io, .git_io = io, .doc = doc, .source = try storage.newSource(gpa), .render_cache = .init(gpa) };
+    }
+
+    /// Brings the font NanoUI carries on Linux, once. NanoUI looks for
+    /// installed ones only in folders such as /usr/share/fonts, which NixOS
+    /// doesn't have, and without any font it draws no text.
+    fn registerFonts() void {
+        if (comptime @import("builtin").os.tag != .linux) return;
+        const once = struct {
+            var done = false;
+        };
+        if (once.done) return;
+        once.done = true;
+        if (!nanoui.sdl.registerBundledFonts()) log.err("Couldn't register the bundled fonts", .{});
     }
 
     pub fn deinit(s: *App) void {
