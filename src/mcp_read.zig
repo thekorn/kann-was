@@ -257,7 +257,8 @@ pub fn resolveLayer(live: *const Live, ref: std.json.Value) ?Id {
     return if (id != 0 and live.doc.indexOf(id) != null) id else null;
 }
 
-fn findPath(src: *storage.Source, p: []const u8) ?Id {
+/// The layer at path `p`, on whichever page it is.
+pub fn findPath(src: *storage.Source, p: []const u8) ?Id {
     var it = std.mem.splitScalar(u8, p, '/');
     const first = it.first();
     var e = for (src.root.items.items) |item| {

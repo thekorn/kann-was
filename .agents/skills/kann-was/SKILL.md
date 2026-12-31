@@ -24,13 +24,15 @@ If the `kann-was` tools are missing, or `get_design` reports that no editor is r
 ## Running kann-was-show
 
 ```
-kann-was-show DESIGN [PAGE] [--width COLUMNS] [--watch] [--mcp]
+kann-was-show DESIGN [PAGE] [--frame PATH] [--width COLUMNS]
+                     [--watch] [--mcp]
                      [--split DIRECTION [--size FRACTION]]
 ```
 
 In this repository, `just show ARGS…` builds it and runs `zig-out/bin/kann-was-show ARGS…`. Elsewhere, run `kann-was-show` from the Nix package or `zig-out/bin`. It draws in terminals with the kitty graphics protocol, such as Rex, Ghostty and kitty, but not through tmux or on Windows.
 
 - `PAGE` is the page's title; without it, the first page. A title the design doesn't have makes it list the titles it has.
+- `--frame PATH` draws only that frame of the page. The path is the one the MCP tools use, such as `card/ok`; one the page doesn't have makes it list the page's frames.
 - `--width COLUMNS` draws the page that many columns wide instead of fitting it in the window. Use it for long pages, which then scroll.
 - `--watch` keeps the page on screen and draws it again when the design, a file it imports or the window size changes, until Ctrl+C. When a save breaks the design, the last good page stays and the line under it says what is wrong.
 - `--mcp` watches too and lets agents read and change the design. Until an agent saves, outside changes to the file are not read again. Agents can't delete a page, discard unsaved changes or save a Figma file there.

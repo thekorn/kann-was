@@ -27,7 +27,7 @@ coverage *args:
 run-app *args:
     LD_LIBRARY_PATH="${KANN_WAS_LIBRARY_PATH:-}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" zig build run -Doptimize="${KANN_WAS_OPTIMIZE:-ReleaseFast}" -- {{ args }}
 
-# Draw a page of a design in this terminal, which must support the kitty graphics protocol, as Rex does: just show design.kw "Page title" --width 100
+# Draw a page of a design, or a frame on it with --frame, in this terminal, which must support the kitty graphics protocol, as Rex does: just show design.kw "Page title" --width 100
 [no-exit-message, positional-arguments]
 show design *args:
     @zig build show -Doptimize=ReleaseFast

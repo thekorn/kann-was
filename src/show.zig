@@ -1,11 +1,12 @@
-//! kann-was-show: draws one page of a design in the terminal it runs in,
-//! with the kitty graphics protocol, which Rex, Ghostty, kitty and other
-//! terminals understand (https://sw.kovidgoyal.net/kitty/graphics-protocol/).
+//! kann-was-show: draws one page of a design, or a frame on it, in the
+//! terminal it runs in, with the kitty graphics protocol, which Rex,
+//! Ghostty, kitty and other terminals understand
+//! (https://sw.kovidgoyal.net/kitty/graphics-protocol/).
 //!
 //! The page is painted offscreen by the editor's own renderer (`render.zig`)
 //! at the size it takes in the terminal, so it is as sharp as on the canvas,
-//! and cut to its artboard. The pixels go to the terminal inside the escape
-//! codes, not as a file, so it also works over SSH.
+//! and cut to its artboard or to the frame. The pixels go to the terminal
+//! inside the escape codes, not as a file, so it also works over SSH.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -13,16 +14,21 @@ const posix = std.posix;
 const flate = std.compress.flate;
 const ui = @import("nanoui").ui;
 const App = @import("app.zig").App;
-const Document = @import("document.zig").Document;
+const document = @import("document.zig");
+const Document = document.Document;
+const canvas = @import("canvas.zig");
 const render = @import("render.zig");
 const log = @import("log.zig");
 const mcp_desktop = @import("mcp_desktop.zig");
+const mcp_read = @import("mcp_read.zig");
+const source = @import("source.zig");
 
 /// As in the editor (main.zig), so that `log.silence` covers nanoui too.
 pub const std_options: std.Options = .{ .logFn = log.logFn };
 
 const usage =
-    \\Usage: kann-was-show DESIGN [PAGE] [--width COLUMNS] [--watch] [--mcp]
+    \\Usage: kann-was-show DESIGN [PAGE] [--frame PATH] [--width COLUMNS]
+    \\                     [--watch] [--mcp]
     \\                     [--split DIRECTION [--size FRACTION]]
     \\
     \\Draws a page of a design in the terminal, which must support the kitty
@@ -30,6 +36,8 @@ const usage =
     \\
     \\  DESIGN             a .kw design, or a Figma .fig file
     \\  PAGE               the page's title; the first page without it
+    \\  --frame PATH       draw only this frame of the page: its name in the design
+    \\                     file, after those of the frames it is in, as card/actions
     \\  --width COLUMNS    draw the page this wide, however tall that makes it,
     \\                     instead of fitting all of it in the window
     \\  --watch            keep the page on the screen and draw it again whenever
@@ -47,6 +55,8 @@ const usage =
 const Options = struct {
     design: []const u8,
     page: ?[]const u8 = null,
+    /// The path of the frame to draw instead of the whole page.
+    frame: ?[]const u8 = null,
     width: ?u16 = null,
     watch: bool = false,
     /// Watches too: agents have the design while the page is shown.
@@ -73,6 +83,7 @@ pub fn main(init: std.process.Init) !void {
     defer state.deinit();
     const files = load(&state, opts.design) orelse std.process.exit(1);
     if (opts.page) |title| state.showPage(pageTitled(&state.doc, title) orelse unknownPage(io, &state.doc, title));
+    if (opts.frame) |path| if (frameAt(&state, path) == null) unknownFrame(io, &state, path);
     if (opts.split) |direction| return openSplit(init, opts, direction);
 
     const file = Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .read_write }) catch
@@ -92,8 +103,9 @@ pub fn main(init: std.process.Init) !void {
     defer if (server) |s| s.stop();
     if (opts.watch or opts.mcp) return watch(init.gpa, &state, tty, opts, files, cell, server);
 
-    const columns = columnsFor(state.doc.width / state.doc.height, window, cell, opts.width);
-    const pixels = try draw(init.gpa, &state, @as(f32, @floatFromInt(columns)) * cell.w);
+    const box = try boxOf(init.gpa, &state, opts.frame);
+    const columns = columnsFor(box.w / box.h, window, cell, opts.width);
+    const pixels = try draw(init.gpa, &state, box, @as(f32, @floatFromInt(columns)) * cell.w);
     defer pixels.deinit(init.gpa);
     var image: Io.Writer.Allocating = .init(init.gpa);
     defer image.deinit();
@@ -113,6 +125,7 @@ pub fn main(init: std.process.Init) !void {
 fn parse(args: []const [:0]const u8) ?Options {
     var design: ?[]const u8 = null;
     var page: ?[]const u8 = null;
+    var frame: ?[]const u8 = null;
     var width: ?u16 = null;
     var watching = false;
     var mcp = false;
@@ -121,7 +134,11 @@ fn parse(args: []const [:0]const u8) ?Options {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--width")) {
+        if (std.mem.eql(u8, arg, "--frame")) {
+            i += 1;
+            if (i == args.len) return null;
+            frame = args[i];
+        } else if (std.mem.eql(u8, arg, "--width")) {
             i += 1;
             if (i == args.len) return null;
             width = std.fmt.parseInt(u16, args[i], 10) catch return null;
@@ -148,7 +165,7 @@ fn parse(args: []const [:0]const u8) ?Options {
         } else return null;
     }
     if (size != null and split == null) return null;
-    return .{ .design = design orelse return null, .page = page, .width = width, .watch = watching, .mcp = mcp, .split = split, .size = size };
+    return .{ .design = design orelse return null, .page = page, .frame = frame, .width = width, .watch = watching, .mcp = mcp, .split = split, .size = size };
 }
 
 fn fatal(io: Io, comptime format: []const u8, args: anytype) noreturn {
@@ -173,6 +190,34 @@ fn pageTitled(doc: *const Document, title: []const u8) ?usize {
     return null;
 }
 
+fn unknownFrame(io: Io, app: *App, path: []const u8) noreturn {
+    var buf: [256]u8 = undefined;
+    var w = Io.File.stderr().writerStreaming(io, &buf);
+    w.interface.print("kann-was-show: the page \"{s}\" has no frame \"{s}\". Its frames:\n", .{ app.doc.pageName(app.doc.page), path }) catch {};
+    for (app.doc.shapes.items) |s| if (s.kind == .rect) {
+        w.interface.writeAll("  ") catch {};
+        writePath(&w.interface, app, s) catch {};
+        w.interface.writeAll("\n") catch {};
+    };
+    w.interface.flush() catch {};
+    std.process.exit(1);
+}
+
+/// Writes the path `frameAt` finds `s` by.
+fn writePath(w: *Io.Writer, app: *App, s: document.Shape) Io.Writer.Error!void {
+    if (s.parent) |id| if (app.doc.find(id)) |parent| {
+        try writePath(w, app, parent.*);
+        try w.writeAll("/");
+    };
+    try w.writeAll(if (source.layerInfo(app.source, s.id)) |l| l.name else s.name);
+}
+
+/// The frame at `path` on the page shown.
+fn frameAt(app: *App, path: []const u8) ?document.Id {
+    const s = app.doc.find(mcp_read.findPath(app.source, path) orelse return null) orelse return null;
+    return if (s.kind == .rect) s.id else null;
+}
+
 // ---- a split -------------------------------------------------------------
 
 /// Watches the page in a new pane beside this one. Rex closes a pane when its
@@ -193,6 +238,7 @@ fn openSplit(init: std.process.Init, opts: Options, direction: Direction) !void 
     try split.appendSlice(arena, &.{ "--cwd", try std.process.currentPathAlloc(io, arena), "--shell=none", "--" });
     try split.appendSlice(arena, &.{ try std.process.executablePathAlloc(io, arena), opts.design });
     if (opts.page) |title| try split.append(arena, title);
+    if (opts.frame) |path| try split.appendSlice(arena, &.{ "--frame", path });
     if (opts.width) |columns| try split.appendSlice(arena, &.{ "--width", try arena.print("{d}", .{columns}) });
     try split.append(arena, if (opts.mcp) "--mcp" else "--watch");
     const new = runRex(io, arena, split.items);
@@ -262,19 +308,30 @@ fn stampFile(hash: *std.hash.Wyhash, io: Io, path: []const u8) void {
 /// longer side. A page past it is drawn smaller and scaled up by them.
 const max_side = 10_000;
 
-/// The page shown in `app`, cut to its artboard and `width` pixels wide,
-/// or less where it would pass `max_side`. Free with `deinit`.
-fn draw(gpa: std.mem.Allocator, app: *App, width: f32) !Pixels {
+/// What to draw of the page shown, in design units: the frame at `path`, or
+/// the whole artboard without one or when the page doesn't have it.
+fn boxOf(gpa: std.mem.Allocator, app: *App, path: ?[]const u8) !canvas.Rect {
+    const id = (if (path) |p| frameAt(app, p) else null) orelse return .{ .w = app.doc.width, .h = app.doc.height };
+    // Wrapped text moves frames and makes them taller, and fonts measure it.
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(app, App.reflow), .{ .width = 1, .height = 1, .scale = 1 });
+    defer t.deinit();
+    const s = app.doc.find(id).?;
+    return .{ .x = s.x, .y = s.y, .w = @max(1, s.w), .h = @max(1, s.h) };
+}
+
+/// The page shown in `app`, cut to `box` and `width` pixels wide, or less
+/// where it would pass `max_side`. Free with `deinit`.
+fn draw(gpa: std.mem.Allocator, app: *App, box: canvas.Rect, width: f32) !Pixels {
     // It goes by the frames and the clock of the one `Tester` it was used in.
     app.render_cache.deinit();
     app.render_cache = .init(app.gpa);
-    const doc = &app.doc;
-    const zoom = @min(width / doc.width, max_side / @max(doc.width, doc.height));
-    var page: PageView = .{ .app = app, .zoom = zoom };
+    const zoom = @min(width / box.w, max_side / @max(box.w, box.h));
+    var page: PageView = .{ .app = app, .at = .{ .zoom = zoom, .pan = .{ .x = -box.x * zoom, .y = -box.y * zoom } } };
     var t: ui.Tester = undefined;
     try t.init(gpa, .init(&page, PageView.view), .{
-        .width = @max(1, @round(doc.width * zoom)),
-        .height = @max(1, @round(doc.height * zoom)),
+        .width = @max(1, @round(box.w * zoom)),
+        .height = @max(1, @round(box.h * zoom)),
         .scale = 1,
     });
     defer t.deinit();
@@ -291,11 +348,11 @@ const Pixels = @typeInfo(@typeInfo(@TypeOf(ui.Tester.render)).@"fn".return_type.
 /// A page with nothing of the editor around it.
 const PageView = struct {
     app: *App,
-    zoom: f32,
+    at: canvas.Canvas,
 
     fn view(v: *PageView, c: *ui.Context) void {
         v.app.reflow(c);
-        render.paint(c, &v.app.doc, &.{ .zoom = v.zoom }, .{}, .{}, &v.app.render_cache);
+        render.paint(c, &v.app.doc, &v.at, .{}, .{}, &v.app.render_cache);
     }
 };
 
@@ -427,8 +484,9 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
             refresh = true;
         }
         if (redraw) {
-            const columns = columnsFor(app.doc.width / app.doc.height, now.window, cell, opts.width);
-            const pixels = try draw(gpa, app, @as(f32, @floatFromInt(columns)) * cell.w);
+            const box = try boxOf(gpa, app, opts.frame);
+            const columns = columnsFor(box.w / box.h, now.window, cell, opts.width);
+            const pixels = try draw(gpa, app, box, @as(f32, @floatFromInt(columns)) * cell.w);
             defer pixels.deinit(gpa);
             // Beside the one on the screen, which stays until this one is in.
             const next: Picture = .{
@@ -475,6 +533,7 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
                 const pages = app.doc.pageCount();
                 if (pages > 1) try out.writer.print(" · {s} ({d} of {d})", .{ app.doc.pageName(app.doc.page), app.doc.page + 1, pages });
                 try out.writer.print("{s}. Ctrl+C stops.", .{if (changed) ", with an agent's unsaved changes" else ""});
+                if (opts.frame) |f| if (frameAt(app, f) == null) try out.writer.print(" This page has no frame \"{s}\".", .{f});
                 if (server) |s| try out.writer.print(" MCP access is on at {s}.", .{s.path()});
                 if (pages > 1) try out.writer.writeAll(" ← and → switch pages.");
                 if (picture) |p| if (p.rows > high) try out.writer.writeAll(" ↑ and ↓ scroll.");
@@ -684,12 +743,14 @@ fn writeImage(gpa: std.mem.Allocator, w: *Io.Writer, pixels: Pixels, keys: []con
 const testing = std.testing;
 
 test "the arguments are a design, a page and options, in any order" {
-    const o = parse(&.{ "--width", "100", "a.kw", "--watch", "Sign in" }).?;
+    const o = parse(&.{ "--width", "100", "a.kw", "--watch", "Sign in", "--frame", "card/ok" }).?;
     try testing.expectEqualStrings("a.kw", o.design);
     try testing.expectEqualStrings("Sign in", o.page.?);
+    try testing.expectEqualStrings("card/ok", o.frame.?);
     try testing.expectEqual(100, o.width);
     try testing.expect(o.watch);
     try testing.expectEqual(null, parse(&.{"a.kw"}).?.page);
+    try testing.expectEqual(null, parse(&.{"a.kw"}).?.frame);
     try testing.expect(!parse(&.{"a.kw"}).?.watch);
     try testing.expect(parse(&.{ "--mcp", "a.kw" }).?.mcp);
     try testing.expect(!parse(&.{ "a.kw", "--watch" }).?.mcp);
@@ -701,6 +762,7 @@ test "the arguments are a design, a page and options, in any order" {
         &.{ "a.kw", "--width" },
         &.{ "a.kw", "--width", "0" },
         &.{ "a.kw", "--page" },
+        &.{ "a.kw", "--frame" },
         &.{ "a.kw", "b", "c" },
         &.{ "a.kw", "--split" },
         &.{ "a.kw", "--split", "below" },
@@ -797,7 +859,7 @@ test "the page named is drawn, edge to edge, at the width asked for" {
     try testing.expectEqual(null, pageTitled(&app.doc, "Two"));
     app.showPage(pageTitled(&app.doc, "Two words").?);
     // A zoom of 1.7: 221 pixels tall.
-    const px = try draw(gpa, &app, 153);
+    const px = try draw(gpa, &app, try boxOf(gpa, &app, null), 153);
     defer px.deinit(gpa);
     try testing.expectEqual(153, px.width);
     try testing.expectEqual(221, px.height);
@@ -807,13 +869,58 @@ test "the page named is drawn, edge to edge, at the width asked for" {
     for ([_]usize{ 0, last }) |left| try testing.expectEqual([4]u8{ 255, 0, 0, 255 }, px.bytes[(left + 152) * 4 ..][0..4].*);
 }
 
+test "a frame is drawn as the page shows it there, cut to where wrapped text puts it" {
+    const gpa = testing.allocator;
+    var app = try App.init(gpa, testing.io);
+    defer app.deinit();
+    const design =
+        \\kannwas 2
+        \\page "One" {
+        \\  other = frame {width: 10, height: 10}
+        \\}
+        \\page "Two" {
+        \\  artboard {width: 400, height: 400, background: #00FF00}
+        \\  card = frame {
+        \\    left: 40, top: 30, width: 100, height: 60, reflow: true
+        \\    words = text {width: 100, height: 20, font-size: 16, wrap: true, contents: "Far more words than fit on the one line there is room for"}
+        \\    bar = frame {left: 10, top: 30, width: 50, height: 20, fill: #0000FF}
+        \\    dot = ellipse {left: 80, top: 30, width: 5, height: 5}
+        \\  }
+        \\  over = frame {left: 20, top: 0, width: 40, height: 400, fill: #FF0000}
+        \\}
+        \\
+    ;
+    app.replaceDocument(try @import("storage.zig").open(gpa, design, null), null);
+    app.showPage(1);
+    // Not what is on another page, is no frame or isn't there.
+    for ([_][]const u8{ "other", "card/dot", "bar", "card/", "" }) |path| try testing.expectEqual(null, frameAt(&app, path));
+    // Such a page is drawn whole.
+    try testing.expectEqual(canvas.Rect{ .w = 400, .h = 400 }, try boxOf(gpa, &app, "other"));
+
+    // The text's further lines move the bar down.
+    const bar = try boxOf(gpa, &app, "card/bar");
+    try testing.expectEqual(50, bar.x);
+    try testing.expect(bar.y > 30 + 30 + 16);
+    const px = try draw(gpa, &app, bar, 100);
+    defer px.deinit(gpa);
+    try testing.expectEqual(100, px.width);
+    try testing.expectEqual(40, px.height);
+    // What lies over its left fifth, then the bar up to its last pixel.
+    for ([_]usize{ 0, 39 }) |y| {
+        const row = px.bytes[y * 400 ..][0..400];
+        try testing.expectEqual([4]u8{ 0, 0, 255, 255 }, row[19 * 4 ..][0..4].*);
+        try testing.expectEqual([4]u8{ 255, 0, 0, 255 }, row[20 * 4 ..][0..4].*);
+        try testing.expectEqual([4]u8{ 255, 0, 0, 255 }, row[99 * 4 ..][0..4].*);
+    }
+}
+
 test "a page too large for a terminal is drawn as large as one takes" {
     const gpa = testing.allocator;
     var app = try App.init(gpa, testing.io);
     defer app.deinit();
     app.doc.width = 10;
     app.doc.height = 20_000;
-    const px = try draw(gpa, &app, 40);
+    const px = try draw(gpa, &app, try boxOf(gpa, &app, null), 40);
     defer px.deinit(gpa);
     try testing.expectEqual(5, px.width);
     try testing.expectEqual(max_side, px.height);
