@@ -220,8 +220,9 @@ fn frameAt(app: *App, path: []const u8) ?document.Id {
 
 // ---- a split -------------------------------------------------------------
 
-/// Watches the page in a new pane beside this one. Rex closes a pane when its
-/// program ends and sizes it only once that runs, so drawing once won't do.
+/// Watches the page in a new pane beside this one, which keeps the focus. Rex
+/// closes a pane when its program ends and sizes it only once that runs, so
+/// drawing once won't do.
 fn openSplit(init: std.process.Init, opts: Options, direction: Direction) !void {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -235,7 +236,7 @@ fn openSplit(init: std.process.Init, opts: Options, direction: Direction) !void 
         .down => "below",
         .up => "above",
     } });
-    try split.appendSlice(arena, &.{ "--cwd", try std.process.currentPathAlloc(io, arena), "--shell=none", "--" });
+    try split.appendSlice(arena, &.{ "--focus=false", "--cwd", try std.process.currentPathAlloc(io, arena), "--shell=none", "--" });
     try split.appendSlice(arena, &.{ try std.process.executablePathAlloc(io, arena), opts.design });
     if (opts.page) |title| try split.append(arena, title);
     if (opts.frame) |path| try split.appendSlice(arena, &.{ "--frame", path });

@@ -186,7 +186,7 @@ With `--watch` the page fills the window until Ctrl+C and is drawn again wheneve
 
 `--mcp` does what `--watch` does and also lets agents work on the design, with the same tools and the same `kann-was-mcp` as [the desktop editor](#letting-agents-work-on-a-design-mcp). Each change shows in the terminal right away, but is written to the file only when the agent saves. Until then the line under the page says so, the file isn't read again if something else changes it, and Ctrl+C asks for a second one before it drops the changes. The terminal can't ask you anything else, so agents can't delete a page or discard unsaved changes there. They can change a Figma file you opened but not save it: import it in the desktop editor and save it as a `.kw` design first.
 
-In Rex, `--split right`, `left`, `down` or `up` watches the page in a new pane on that side, as with `--watch`, or `--mcp` if you give that too, and your prompt stays free. `--size` is the share of the space the new pane takes, between 0 and 1, and 0.5 without it. Ctrl+C in the new pane closes it.
+In Rex, `--split right`, `left`, `down` or `up` watches the page in a new pane on that side, as with `--watch`, or `--mcp` if you give that too, and your prompt keeps the focus. `--size` is the share of the space the new pane takes, between 0 and 1, and 0.5 without it. Ctrl+C in the new pane closes it.
 
 The picture travels inside the terminal's own output, so it also shows over SSH. tmux doesn't pass it on, and there `kann-was-show` says that the terminal doesn't support the protocol. It doesn't run on Windows yet.
 
