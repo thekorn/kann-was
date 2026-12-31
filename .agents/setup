@@ -18,29 +18,38 @@ if ! command -v nix >/dev/null; then
   exit 1
 fi
 
+nixpkgs_rev=$(jq -r '.nodes.nixpkgs.locked.rev' devenv.lock)
+
 install_devenv() {
   if command -v devenv >/dev/null; then
     devenv version
     return
   fi
   # Same nixpkgs revision as devenv.lock, so devenv and the shell match.
-  local rev
-  rev=$(jq -r '.nodes.nixpkgs.locked.rev' devenv.lock)
-  nix profile add "github:NixOS/nixpkgs/$rev#devenv"
+  nix profile add "github:NixOS/nixpkgs/$nixpkgs_rev#devenv"
+}
+
+# Zig first compiles its own build runner, about two minutes on one core in the
+# release mode that later builds use. This takes the shell's Zig straight from
+# nixpkgs, so the compile can start before the shell is built.
+compile_zig_runner() {
+  local zig
+  zig=$(nix build --no-link --print-out-paths --impure --expr \
+    "import ./nix/zig.nix (builtins.getFlake \"github:NixOS/nixpkgs/$nixpkgs_rev\").legacyPackages.\${builtins.currentSystem}")
+  "$zig/bin/zig" fetch --help >/dev/null
+}
+
+# Warms ~/.cache/zig and .zig-cache for the snapshot. ZIG_DEBUG_CMD gets a debug
+# runner in seconds, so the project builds while the release runner compiles;
+# both share the same build cache. A broken build on main must not block orb
+# startup, so this step only warns.
+warm_zig_cache() {
+  devenv shell -- env ZIG_DEBUG_CMD=1 zig build || echo "warning: zig build failed" >&2
+  wait "$zig_runner_pid" || echo "warning: compiling the Zig build runner failed" >&2
 }
 
 step "Install devenv" install_devenv
+compile_zig_runner &
+zig_runner_pid=$!
 step "Build devenv shell" devenv shell -- zig version
-# Warms ~/.cache/zig and .zig-cache for the snapshot. Zig first compiles its own
-# build runner, about two minutes on one core in the release mode that later
-# builds use. ZIG_DEBUG_CMD gets a debug runner in seconds, so the project
-# builds on the other cores meanwhile; both share the same build cache.
-# A broken build on main must not block orb startup, so this step only warns.
-warm_zig_cache() {
-  devenv shell -- bash -c '
-    zig fetch --help >/dev/null &
-    ZIG_DEBUG_CMD=1 zig build || echo "warning: zig build failed" >&2
-    wait $! || echo "warning: compiling the Zig build runner failed" >&2
-  '
-}
 step "Warm Zig cache" warm_zig_cache
