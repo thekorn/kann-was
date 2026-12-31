@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
     if (!std.mem.eql(u8, graphicsReply(about) orelse "", "OK"))
         fatal(io, "this terminal doesn't support the kitty graphics protocol; Rex, Ghostty and kitty do", .{});
     const cell = cellSize(about) orelse fatal(io, "this terminal doesn't say how large its cells are", .{});
-    const window = try tty.size();
+    const window = tty.size();
 
     const columns = columnsFor(state.doc.width / state.doc.height, window, cell, opts.width);
     const pixels = try draw(init.gpa, &state, @as(f32, @floatFromInt(columns)) * cell.w);
@@ -206,13 +206,11 @@ const Tty = struct {
         return buf[0..len];
     }
 
-    fn size(tty: Tty) !posix.winsize {
+    /// Asked of libc: `Io.operate` passes the address as a number, and
+    /// optimized builds for the Mac then take `ws` to be unchanged.
+    fn size(tty: Tty) posix.winsize {
         var ws: posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
-        const rc = (try tty.io.operate(.{ .device_io_control = .{
-            .file = tty.file,
-            .code = posix.T.IOCGWINSZ,
-            .arg = &ws,
-        } })).device_io_control;
+        const rc = std.c.ioctl(tty.file.handle, posix.T.IOCGWINSZ, &ws);
         if (rc < 0 or ws.row == 0 or ws.col == 0) fatal(tty.io, "this terminal doesn't say how large it is", .{});
         return ws;
     }
