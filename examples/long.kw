@@ -1,0 +1,98 @@
+kannwas 2
+
+// A page much taller than a window, to try scrolling with: in a terminal,
+// `just show examples/long.kw --width 80 --watch` keeps its place while you
+// edit it.
+colors = tokens {
+  paper: #F5F1EA,
+  card: #FFFFFF,
+  ink: #1F1B16
+}
+
+artboard {width: 600, height: 2400, background: colors.paper}
+
+// The other sections are instances of this one: change it, and all follow.
+section-1 = frame {
+  left: 40,
+  top: 20,
+  width: 520,
+  height: 160,
+  fill: colors.card,
+  corner-radius: 16
+
+  title = text {
+    left: 30,
+    top: 50,
+    width: 460,
+    height: 60,
+    contents: "Section 1",
+    font-size: 40,
+    fill: colors.ink
+  }
+}
+
+section-2 = frame : section-1 {
+  left: 40,
+  top: 220
+  title {contents: "Section 2"}
+}
+
+section-3 = frame : section-1 {
+  left: 40,
+  top: 420
+  title {contents: "Section 3"}
+}
+
+section-4 = frame : section-1 {
+  left: 40,
+  top: 620
+  title {contents: "Section 4"}
+}
+
+section-5 = frame : section-1 {
+  left: 40,
+  top: 820
+  title {contents: "Section 5"}
+}
+
+section-6 = frame : section-1 {
+  left: 40,
+  top: 1020
+  title {contents: "Section 6"}
+}
+
+section-7 = frame : section-1 {
+  left: 40,
+  top: 1220
+  title {contents: "Section 7"}
+}
+
+section-8 = frame : section-1 {
+  left: 40,
+  top: 1420
+  title {contents: "Section 8"}
+}
+
+section-9 = frame : section-1 {
+  left: 40,
+  top: 1620
+  title {contents: "Section 9"}
+}
+
+section-10 = frame : section-1 {
+  left: 40,
+  top: 1820
+  title {contents: "Section 10"}
+}
+
+section-11 = frame : section-1 {
+  left: 40,
+  top: 2020
+  title {contents: "Section 11"}
+}
+
+section-12 = frame : section-1 {
+  left: 40,
+  top: 2220
+  title {contents: "Section 12"}
+}

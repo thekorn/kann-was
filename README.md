@@ -170,6 +170,7 @@ just show examples/pages.kw               # the first page
 just show examples/pages.kw "Sign in"     # the page with that title
 just show examples/pages.kw Welcome --width 60
 just show examples/pages.kw --watch       # draws it again when the file changes
+just show examples/long.kw --width 80 --watch   # a long page, which scrolls
 kann-was-show design.kw                   # where the Nix package is installed
 ```
 
