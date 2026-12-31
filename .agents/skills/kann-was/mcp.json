@@ -1,0 +1,6 @@
+{
+	"kann-was": {
+		"command": "sh",
+		"args": ["${AMP_SKILL_DIR}/kann-was-mcp.sh"]
+	}
+}
