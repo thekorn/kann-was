@@ -476,8 +476,9 @@ fn boolean(args: json.Value, key: []const u8) bool {
 pub const max_clients = 8;
 
 /// How calls reach the UI thread: through the main loop of nanoui, or, in a
-/// program that doesn't run it, when that calls `Server.runWaiting`.
-pub const Loop = enum { nanoui, own };
+/// program that doesn't run it, when that calls `Server.runWaiting`. `own` is
+/// the end of a pipe that gets a byte for each call that waits for that.
+pub const Loop = union(enum) { nanoui, own: c.fd_t };
 
 pub const Server = struct {
     gpa: Allocator,
@@ -705,11 +706,14 @@ const Client = struct {
         cl.done = .unset;
         cl.pending = true;
         s.unlock();
-        if (s.loop == .nanoui and !nanoui.App.onMain(cl, run)) {
-            s.lock();
-            defer s.unlock();
-            cl.pending = false;
-            return .{ .fail = "The editor couldn't run the call" };
+        switch (s.loop) {
+            .nanoui => if (!nanoui.App.onMain(cl, run)) {
+                s.lock();
+                defer s.unlock();
+                cl.pending = false;
+                return .{ .fail = "The editor couldn't run the call" };
+            },
+            .own => |wake| _ = c.write(wake, "!", 1),
         }
         cl.done.waitUncancelable(s.threaded.io());
         return cl.result;
@@ -1028,7 +1032,12 @@ test "the socket answers clients in the private directory and is removed on stop
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const server = try Server.start(testing.allocator, &f.app, .{ .runtime_dir = f.root }, .own);
+    var wake: [2]c.fd_t = undefined;
+    try testing.expectEqual(0, c.pipe(&wake));
+    defer for (wake) |fd| {
+        _ = c.close(fd);
+    };
+    const server = try Server.start(testing.allocator, &f.app, .{ .runtime_dir = f.root }, .{ .own = wake[1] });
     var stopped = false;
     defer if (!stopped) server.stop();
     const sock = try f.arena.allocator().dupeSentinel(u8, server.path(), 0);
@@ -1060,14 +1069,17 @@ test "the socket answers clients in the private directory and is removed on stop
     try testing.expectEqual(tools.len, listed.len);
     try testing.expectEqualStrings("list_designs", listed[0].object.get("name").?.string);
 
-    // A call runs on this thread, when it asks for the calls waiting.
+    // A call runs on this thread, when it asks for the calls waiting, and
+    // wakes it to do so.
     try testing.expect(!server.runWaiting());
     try writer.interface.writeAll(
         \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add_page","arguments":{"name":"From an agent"}}}
         \\
     );
     try writer.interface.flush();
-    while (!server.runWaiting()) try testing.io.sleep(.fromMilliseconds(1), .awake);
+    var woken: [8]u8 = undefined;
+    try testing.expectEqual(1, try std.posix.read(wake[0], &woken));
+    try testing.expect(server.runWaiting());
     try testing.expectEqualStrings("From an agent", f.app.doc.pageName(f.app.doc.page));
     const called = try json.parseFromSliceLeaky(json.Value, a, (try mcp.readLine(&reader.interface, &line, mcp.max_message)).?, .{});
     try testing.expect(!called.object.get("result").?.object.get("isError").?.bool);

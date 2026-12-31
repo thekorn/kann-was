@@ -101,23 +101,28 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         fatal(io, "this terminal doesn't support the kitty graphics protocol; Rex, Ghostty and kitty do", .{});
     const cell = cellSize(about) orelse fatal(io, "this terminal doesn't say how large its cells are", .{});
     const window = tty.size() orelse fatal(io, "this terminal doesn't say how large it is", .{});
+    // What agents' calls wake this with, to run them.
+    var wake: [2]posix.fd_t = .{ -1, -1 };
+    if (opts.mcp and std.c.pipe(&wake) != 0) return error.SystemResources;
     const server = if (opts.mcp) mcp_desktop.Server.start(init.gpa, &state, .{
         .runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR"),
-    }, .own) catch |e| fatal(io, "MCP access couldn't start: {t}", .{e}) else null;
+    }, .{ .own = wake[1] }) catch |e| fatal(io, "MCP access couldn't start: {t}", .{e}) else null;
     defer if (server) |s| s.stop();
-    if (opts.watch or opts.mcp) return watch(init.gpa, &state, tty, opts, files, cell, server);
+    if (opts.watch or opts.mcp) return watch(init.gpa, &state, tty, opts, files, cell, server, wake[0]);
 
-    const box = try boxOf(init.gpa, &state, opts.frame);
+    var painter: Painter = undefined;
+    try painter.init(init.gpa, &state);
+    defer painter.deinit();
+    const box = painter.boxOf(opts.frame);
     const columns = columnsFor(box.w / box.h, window, cell, opts.width);
-    const pixels = try draw(init.gpa, &state, box, @as(f32, @floatFromInt(columns)) * cell.w);
-    defer pixels.deinit(init.gpa);
+    const pixels = try painter.draw(box, @as(f32, @floatFromInt(columns)) * cell.w);
     var image: Io.Writer.Allocating = .init(init.gpa);
     defer image.deinit();
     // The terminal picks the picture's id, so pages drawn before stay in the
     // scrollback. The cursor stays (`C=1`): moving it, terminals stop short
     // of the end of a picture taller than the window, and add a row after
     // one as wide as it.
-    try writeImage(init.gpa, &image.writer, pixels, try std.mem.print(&buf, "a=T,I=1,C=1,c={d}", .{columns}));
+    try writeImage(init.gpa, &image.writer, pixels, .all(pixels), try std.mem.print(&buf, "a=T,I=1,C=1,c={d}", .{columns}));
     const drawn = graphicsReply(try tty.ask(image.written(), &buf)) orelse "no answer";
     if (!std.mem.eql(u8, drawn, "OK")) fatal(io, "the terminal didn't draw the page: {s}", .{drawn});
     // Down past the picture, scrolling it up as needed.
@@ -287,53 +292,128 @@ fn stampFile(hash: *std.hash.Wyhash, io: Io, path: []const u8) void {
 /// longer side. A page past it is drawn smaller and scaled up by them.
 const max_side = 10_000;
 
-/// What to draw of the page shown, in design units: the frame at `path`, or
-/// the whole artboard without one or when the page doesn't have it.
-fn boxOf(gpa: std.mem.Allocator, app: *App, path: ?[]const u8) !canvas.Rect {
-    const id = (if (path) |p| frameAt(app, p) else null) orelse return .{ .w = app.doc.width, .h = app.doc.height };
-    // Wrapped text moves frames and makes them taller, and fonts measure it.
-    var t: ui.Tester = undefined;
-    try t.init(gpa, .init(app, App.reflow), .{ .width = 1, .height = 1, .scale = 1 });
-    defer t.deinit();
-    const s = app.doc.find(id).?;
-    return .{ .x = s.x, .y = s.y, .w = @max(1, s.w), .h = @max(1, s.h) };
-}
-
-/// The page shown in `app`, cut to `box` and `width` pixels wide, or less
-/// where it would pass `max_side`. Free with `deinit`.
-fn draw(gpa: std.mem.Allocator, app: *App, box: canvas.Rect, width: f32) !Pixels {
-    // It goes by the frames and the clock of the one `Tester` it was used in.
-    app.render_cache.deinit();
-    app.render_cache = .init(app.gpa);
-    const zoom = @min(width / box.w, max_side / @max(box.w, box.h));
-    var page: PageView = .{ .app = app, .at = .{ .zoom = zoom, .pan = .{ .x = -box.x * zoom, .y = -box.y * zoom } } };
-    var t: ui.Tester = undefined;
-    try t.init(gpa, .init(&page, PageView.view), .{
-        .width = @max(1, @round(box.w * zoom)),
-        .height = @max(1, @round(box.h * zoom)),
-        .scale = 1,
-    });
-    defer t.deinit();
-    t.settle(0.5);
-    // Large pictures are decoded off the frame, and NanoUI makes the others
-    // a few a frame: until they all show.
-    while (app.render_cache.decoding() or t.ctx.text.images.wants_frame) t.frame();
-    t.settle(0.5);
-    return t.render(gpa);
-}
-
 const Pixels = @typeInfo(@typeInfo(@TypeOf(ui.Tester.render)).@"fn".return_type.?).error_union.payload;
+
+/// Paints the page shown in `app`, and keeps what that takes: the fonts, the
+/// pictures' pixels and the page's own. So after a change it only makes and
+/// paints what the change did.
+const Painter = struct {
+    gpa: std.mem.Allocator,
+    page: PageView,
+    t: ui.Tester,
+    /// The page's pixels. The CPU paints only what is new in them, the GPU all.
+    pixels: if (ui.portable) ui.PixelCanvas else ?Pixels = if (ui.portable) .{} else null,
+
+    /// In place, as the view points into it.
+    fn init(p: *Painter, gpa: std.mem.Allocator, app: *App) !void {
+        p.* = .{ .gpa = gpa, .page = .{ .app = app }, .t = undefined };
+        app.render_cache.decodes_at_once = std.Thread.getCpuCount() catch 2;
+        try p.t.init(gpa, .init(&p.page, PageView.view), .{ .width = 1, .height = 1, .scale = 1 });
+    }
+
+    fn deinit(p: *Painter) void {
+        if (comptime ui.portable) p.pixels.deinit(p.gpa) else if (p.pixels) |px| px.deinit(p.gpa);
+        p.t.deinit();
+    }
+
+    /// What to draw of the page, in design units: the frame at `path`, or the
+    /// whole artboard without one or when the page doesn't have it.
+    fn boxOf(p: *Painter, path: ?[]const u8) canvas.Rect {
+        const app = p.page.app;
+        const id = (if (path) |one| frameAt(app, one) else null) orelse return .{ .w = app.doc.width, .h = app.doc.height };
+        // Wrapped text moves frames and makes them taller, and fonts measure it.
+        p.page.at = null;
+        p.t.frame();
+        const s = app.doc.find(id).?;
+        return .{ .x = s.x, .y = s.y, .w = @max(1, s.w), .h = @max(1, s.h) };
+    }
+
+    /// The page cut to `box` and `width` pixels wide, or less where it would
+    /// pass `max_side`. They are the painter's, until it draws again.
+    fn draw(p: *Painter, box: canvas.Rect, width: f32) !Pixels {
+        const t = &p.t;
+        const cache = &p.page.app.render_cache;
+        const zoom = @min(width / box.w, max_side / @max(box.w, box.h));
+        p.page.at = .{ .zoom = zoom, .pan = .{ .x = -box.x * zoom, .y = -box.y * zoom } };
+        t.size = .{ .w = @max(1, @round(box.w * zoom)), .h = @max(1, @round(box.h * zoom)) };
+        cache.jump();
+        t.frame();
+        // Large pictures are decoded off the frame, and NanoUI makes the others
+        // a few a frame: until they all show.
+        while (cache.decoding() or t.ctx.text.images.wants_frame) {
+            cache.finishDecodes();
+            t.frame();
+        }
+        t.settle(0.5);
+        if (comptime !ui.portable) {
+            const px = try t.render(p.gpa);
+            if (p.pixels) |old| old.deinit(p.gpa);
+            p.pixels = px;
+            return px;
+        }
+        p.pixels.draw(p.gpa, .{
+            .instances = t.instances.items,
+            .text = t.text,
+            .clear = t.ctx.theme.background,
+            .size = t.size,
+            .scale = t.scale,
+            .textures = t.ctx.textures.items,
+            .gradients = t.ctx.gradients.items,
+        });
+        const px: Pixels = .{ .bytes = p.pixels.bytes, .width = p.pixels.width, .height = p.pixels.height };
+        // It says nothing when there is no memory for them.
+        if (px.width != @as(usize, @intFromFloat(t.size.w)) or px.height != @as(usize, @intFromFloat(t.size.h))) return error.OutOfMemory;
+        return px;
+    }
+};
 
 /// A page with nothing of the editor around it.
 const PageView = struct {
     app: *App,
-    at: canvas.Canvas,
+    /// Null while it is only laid out.
+    at: ?canvas.Canvas = null,
 
     fn view(v: *PageView, c: *ui.Context) void {
         v.app.reflow(c);
-        render.paint(c, &v.app.doc, &v.at, .{}, .{}, &v.app.render_cache);
+        if (v.at) |*at| render.paint(c, &v.app.doc, at, .{}, .{}, &v.app.render_cache);
     }
 };
+
+/// Some of a picture's pixels.
+const Part = struct {
+    x: usize = 0,
+    y: usize = 0,
+    w: usize,
+    h: usize,
+
+    fn all(pixels: Pixels) Part {
+        return .{ .w = pixels.width, .h = pixels.height };
+    }
+
+    fn row(part: Part, pixels: Pixels, y: usize) []u8 {
+        return pixels.bytes[((part.y + y) * pixels.width + part.x) * 4 ..][0 .. part.w * 4];
+    }
+};
+
+/// The part outside which `new` is as `old`, which is as large; null when all
+/// of it is.
+fn changedPart(old: Pixels, new: Pixels) ?Part {
+    const all: Part = .all(new);
+    var top: usize = 0;
+    while (top < all.h and std.mem.eql(u8, all.row(old, top), all.row(new, top))) top += 1;
+    if (top == all.h) return null;
+    var bottom = all.h;
+    while (std.mem.eql(u8, all.row(old, bottom - 1), all.row(new, bottom - 1))) bottom -= 1;
+    var left = all.w;
+    var right: usize = 0;
+    for (top..bottom) |y| {
+        const was = all.row(old, y);
+        const is = all.row(new, y);
+        if (std.mem.findDiff(u8, was[0 .. left * 4], is[0 .. left * 4])) |at| left = at / 4;
+        while (!std.mem.eql(u8, was[right * 4 ..], is[right * 4 ..])) right += 1;
+    }
+    return .{ .x = left, .y = top, .w = right - left, .h = bottom - top };
+}
 
 // ---- watching ------------------------------------------------------------
 
@@ -343,13 +423,14 @@ const PageView = struct {
 /// stays, with the reason under it. The left and right arrow keys switch
 /// pages.
 ///
-/// With `server`, agents' calls run in between, and what they change is drawn
-/// too. Their changes are in no file until they save: until then, a file that
-/// changes isn't read, and Ctrl+C asks for another before it drops them.
-fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64, cell_then: Cell, server: ?*mcp_desktop.Server) !void {
+/// With `server`, agents' calls run in between, as soon as there is something
+/// to read from `wake`, and what they change is drawn too. Their changes are
+/// in no file until they save: until then, a file that changes isn't read,
+/// and Ctrl+C asks for another before it drops them.
+fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64, cell_then: Cell, server: ?*mcp_desktop.Server, wake: posix.fd_t) !void {
     const before = try posix.tcgetattr(tty.file.handle);
-    // Reads wait a tenth of a second: how often the files are looked at.
-    try posix.tcsetattr(tty.file.handle, .DRAIN, rawMode(before, 1));
+    // Reads don't wait: `typed` does.
+    try posix.tcsetattr(tty.file.handle, .DRAIN, rawMode(before, 0));
     defer posix.tcsetattr(tty.file.handle, .FLUSH, before) catch {};
     // The alternate screen, which keeps the scrollback out of this, without
     // a cursor and without wrapping a long message.
@@ -384,6 +465,14 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
     var top: usize = 0;
     var problem_buf: [256]u8 = undefined;
     var problem: ?[]const u8 = null;
+    var painter: Painter = undefined;
+    try painter.init(gpa, app);
+    defer painter.deinit();
+    // The pixels of `picture`, to send only what changes in it, unless the
+    // terminal can't change a picture it has.
+    var sent: ?Pixels = null;
+    defer if (sent) |px| px.deinit(gpa);
+    var edits = true;
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     var buf: [4096]u8 = undefined;
@@ -436,6 +525,7 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
         // file it imports only since, which isn't watched yet.
         if (settled and !changed and read != now.files) {
             if (has_page) gone = app.doc.page;
+            const failed = read == null;
             read = load(app, path.?);
             if (read != null) {
                 opened = app.doc.revision;
@@ -443,15 +533,18 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
                 has_page = page != null;
                 if (page) |i| app.showPage(i);
                 redraw = has_page;
+                problem = if (has_page) null else std.mem.print(&problem_buf, "The design has no page \"{s}\". ← and → show another.", .{title.?}) catch "The design doesn't have the page. ← and → show another.";
+                refresh = true;
+            } else if (failed) {
+                // Said once it fails again: half of a file may be all there is
+                // yet of a slow save. A copy, as agents' calls change the
+                // status too.
+                const why = app.status_buf[0..app.status_len];
+                if (problem == null or !std.mem.eql(u8, problem.?, why)) {
+                    problem = std.mem.print(&problem_buf, "{s}", .{why}) catch unreachable;
+                    refresh = true;
+                }
             }
-            problem = if (read == null)
-                // A copy, as agents' calls change the status too.
-                std.mem.print(&problem_buf, "{s}", .{app.status_buf[0..app.status_len]}) catch unreachable
-            else if (!has_page)
-                std.mem.print(&problem_buf, "The design has no page \"{s}\". ← and → show another.", .{title.?}) catch "The design doesn't have the page. ← and → show another."
-            else
-                null;
-            refresh = true;
         }
         if (settled and !std.meta.eql(sized, now.window)) {
             sized = now.window;
@@ -463,26 +556,55 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
             refresh = true;
         }
         if (redraw) {
-            const box = try boxOf(gpa, app, opts.frame);
+            const box = painter.boxOf(opts.frame);
             const columns = columnsFor(box.w / box.h, now.window, cell, opts.width);
-            const pixels = try draw(gpa, app, box, @as(f32, @floatFromInt(columns)) * cell.w);
-            defer pixels.deinit(gpa);
-            // Beside the one on the screen, which stays until this one is in.
-            const next: Picture = .{
-                .id = if (picture) |p| p.other() else 1,
+            const pixels = try painter.draw(box, @as(f32, @floatFromInt(columns)) * cell.w);
+            var next: Picture = .{
+                .id = 1,
                 .width = pixels.width,
                 .height = pixels.height,
                 .columns = columns,
                 .rows = rowsOf(pixels, columns, cell),
                 .row = cell.h * @as(f32, @floatFromInt(pixels.width)) / (@as(f32, @floatFromInt(columns)) * cell.w),
             };
-            out.clearRetainingCapacity();
-            var keys: [16]u8 = undefined;
-            try writeImage(gpa, &out.writer, pixels, try std.mem.print(&keys, "a=t,i={d}", .{next.id}));
-            const answer = try tty.ask(out.written(), &buf);
-            if (std.mem.findScalar(u8, answer, ctrl_c) != null) stop = true;
-            turn += turns(answer);
-            const drawn = graphicsReply(answer) orelse "no answer";
+            var drawn: []const u8 = "OK";
+            var part: ?Part = .all(pixels);
+            if (picture) |p| {
+                // Beside the one on the screen, which stays until this one is in.
+                next.id = p.other();
+                if (sent) |old| if (old.width == pixels.width and old.height == pixels.height) {
+                    part = changedPart(old, pixels);
+                    if (part == null) next.id = p.id;
+                };
+                if (part) |one| if (edits and one.w * one.h < pixels.width * pixels.height / 2) {
+                    out.clearRetainingCapacity();
+                    var keys: [64]u8 = undefined;
+                    try writeImage(gpa, &out.writer, pixels, one, try std.mem.print(&keys, "a=f,i={d},r=1,x={d},y={d}", .{ p.id, one.x, one.y }));
+                    const answer = try tty.ask(out.written(), &buf);
+                    if (std.mem.findScalar(u8, answer, ctrl_c) != null) stop = true;
+                    turn += turns(answer);
+                    edits = std.mem.eql(u8, graphicsReply(answer) orelse "", "OK");
+                    if (edits) {
+                        next.id = p.id;
+                        for (0..one.h) |y| @memcpy(one.row(sent.?, y), one.row(pixels, y));
+                        part = null;
+                    } else part = .all(pixels);
+                };
+            }
+            if (part != null) {
+                out.clearRetainingCapacity();
+                var keys: [16]u8 = undefined;
+                try writeImage(gpa, &out.writer, pixels, .all(pixels), try std.mem.print(&keys, "a=t,i={d}", .{next.id}));
+                const answer = try tty.ask(out.written(), &buf);
+                if (std.mem.findScalar(u8, answer, ctrl_c) != null) stop = true;
+                turn += turns(answer);
+                drawn = graphicsReply(answer) orelse "no answer";
+                if (std.mem.eql(u8, drawn, "OK")) {
+                    if (sent) |old| old.deinit(gpa);
+                    sent = null;
+                    sent = .{ .bytes = try gpa.dupe(u8, pixels.bytes), .width = pixels.width, .height = pixels.height };
+                }
+            }
             if (std.mem.eql(u8, drawn, "OK")) {
                 picture = next;
                 if (read != null) problem = null;
@@ -521,7 +643,7 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
             refresh = false;
         }
 
-        const typed = buf[0..try posix.read(tty.file.handle, &buf)];
+        const typed = try tty.typed(wake, if (turn != 0) 0 else if (!settled) settle_time else if (read == null) retry_time else look_time, &buf);
         if (stop or std.mem.findScalar(u8, typed, ctrl_c) != null) {
             if (stopping or !changed) return;
             stopping = true;
@@ -542,6 +664,14 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
 }
 
 const ctrl_c = 3;
+
+/// How long until the files and the window are looked at again, in
+/// milliseconds: as a rule, once either changed, as it counts only when it
+/// then stays so, and when the design couldn't be read. A look takes some
+/// microseconds, and the Mac may wait up to twice as long.
+const look_time = 15;
+const settle_time = 5;
+const retry_time = 100;
 
 /// Whether agents changed the design since it was read, at revision
 /// `opened`, or saved. A Figma file is unsaved from the start.
@@ -629,6 +759,15 @@ const Tty = struct {
         return buf[0..len];
     }
 
+    /// Waits at most `wait` milliseconds until something is typed or there is
+    /// something to read from `wake`, and returns what was typed, in `buf`.
+    fn typed(tty: Tty, wake: posix.fd_t, wait: u32, buf: []u8) ![]const u8 {
+        const keys, const calls = readable(2, .{ tty.file.handle, wake }, wait);
+        var bytes: [64]u8 = undefined;
+        if (calls) _ = try posix.read(wake, &bytes);
+        return if (keys) buf[0..try posix.read(tty.file.handle, buf)] else "";
+    }
+
     /// Null when it doesn't say, or is gone. Asked of libc: `Io.operate`
     /// passes the address as a number, and optimized builds for the Mac then
     /// take `ws` to be unchanged.
@@ -638,6 +777,28 @@ const Tty = struct {
         return if (rc < 0 or ws.row == 0 or ws.col == 0) null else ws;
     }
 };
+
+/// Waits at most `wait` milliseconds until there is something to read from any
+/// of `fds`, leaving out those below 0, and says from which. With `select`, as
+/// `poll` on the Mac takes no /dev/tty.
+pub fn readable(comptime n: usize, fds: [n]posix.fd_t, wait: u32) [n]bool {
+    const libc = struct {
+        /// A bit for each file.
+        const Set = std.bit_set.ArrayBitSet(usize, 1024);
+        extern "c" fn select(count: c_int, read: *Set, write: ?*Set, failed: ?*Set, wait: *std.c.timeval) c_int;
+    };
+    var set: libc.Set = .empty;
+    var count: c_int = 0;
+    for (fds) |fd| if (fd >= 0) {
+        set.set(@intCast(fd));
+        count = @max(count, fd + 1);
+    };
+    var time: std.c.timeval = .{ .sec = @intCast(wait / 1000), .usec = @intCast(wait % 1000 * 1000) };
+    const some = libc.select(count, &set, null, null, &time) > 0;
+    var found: [n]bool = undefined;
+    for (&found, fds) |*f, fd| f.* = some and fd >= 0 and set.isSet(@intCast(fd));
+    return found;
+}
 
 /// `mode` with what is typed not shown, not held until Enter and no signal;
 /// a read waits for it at most `wait` tenths of a second.
@@ -688,33 +849,107 @@ fn rowsOf(pixels: Pixels, columns: u16, cell: Cell) usize {
     return @intFromFloat(@ceil(@as(f32, @floatFromInt(columns)) * cell.w * h / w / cell.h));
 }
 
-/// The escape codes that send `pixels`; `keys` say what to do with them.
-fn writeImage(gpa: std.mem.Allocator, w: *Io.Writer, pixels: Pixels, keys: []const u8) !void {
-    // Opaque, as the canvas paints a backdrop: red, green and blue do.
-    const rgb = try gpa.alloc(u8, pixels.width * pixels.height * 3);
-    defer gpa.free(rgb);
-    for (0..pixels.width * pixels.height) |i| {
-        const bgra = pixels.bytes[i * 4 ..][0..4];
-        rgb[i * 3 ..][0..3].* = .{ bgra[2], bgra[1], bgra[0] };
-    }
-    var packed_rgb: Io.Writer.Allocating = try .initCapacity(gpa, 4096);
-    defer packed_rgb.deinit();
-    const history = try gpa.alloc(u8, flate.max_window_len);
-    defer gpa.free(history);
-    var z: flate.Compress = try .init(&packed_rgb.writer, history, .zlib, .fastest);
-    try z.writer.writeAll(rgb);
-    try z.finish();
-
+/// The escape codes that send `part` of `pixels`; `keys` say what to do with it.
+fn writeImage(gpa: std.mem.Allocator, w: *Io.Writer, pixels: Pixels, part: Part, keys: []const u8) !void {
+    const data = try pack(gpa, pixels, part);
+    defer gpa.free(data);
     // At most 4096 bytes of base64 each.
-    var chunks = std.mem.window(u8, packed_rgb.written(), 3072, 3072);
+    var chunks = std.mem.window(u8, data, 3072, 3072);
     var first = true;
     while (chunks.next()) |chunk| : (first = false) {
         try w.writeAll("\x1b_G");
-        if (first) try w.print("{s},f=24,o=z,s={d},v={d},", .{ keys, pixels.width, pixels.height });
+        if (first) {
+            try w.print("{s},f=24,o=z,s={d},v={d},", .{ keys, part.w, part.h });
+        } else if (std.mem.startsWith(u8, keys, "a=f,")) {
+            // As the protocol has it, unlike for a new picture.
+            try w.writeAll("a=f,");
+        }
         try w.print("m={d};", .{@intFromBool(chunks.index != null)});
         try std.base64.standard.Encoder.encodeWriter(w, chunk);
         try w.writeAll("\x1b\\");
     }
+}
+
+/// `part` of `pixels` as red, green and blue, compressed for `o=z`: opaque, as
+/// the canvas paints a backdrop. Large parts are cut into bands of rows, which
+/// threads compress at once.
+fn pack(gpa: std.mem.Allocator, pixels: Pixels, part: Part) ![]u8 {
+    var all: [16]Band = undefined;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const bands = all[0..std.math.clamp(part.w * part.h / Band.worth_a_thread, 1, @min(cpus, all.len, part.h))];
+    for (bands, 0..) |*b, i| {
+        const y = part.h * i / bands.len;
+        b.* = .{
+            .pixels = pixels,
+            .part = .{ .x = part.x, .y = part.y + y, .w = part.w, .h = part.h * (i + 1) / bands.len - y },
+            .last = i + 1 == bands.len,
+            .out = .init(gpa),
+        };
+    }
+    defer for (bands) |*b| b.out.deinit();
+    var threads: [all.len]?std.Thread = @splat(null);
+    for (bands[1..], threads[1..bands.len]) |*b, *t| t.* = std.Thread.spawn(.{}, Band.run, .{b}) catch null;
+    for (bands, threads[0..bands.len]) |*b, t| if (t) |one| one.join() else b.run();
+
+    // They follow each other in one zlib stream.
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, flate.Container.header(.zlib));
+    var sum: std.hash.Adler32 = .{};
+    for (bands) |*b| {
+        if (b.failed) return error.OutOfMemory;
+        try out.appendSlice(gpa, b.out.written());
+        sum.adler = adlerOfBoth(sum.adler, b.sum.adler, b.part.w * b.part.h * 3);
+    }
+    try out.appendSlice(gpa, &std.mem.toBytes(std.mem.nativeToBig(u32, sum.adler)));
+    return out.toOwnedSlice(gpa);
+}
+
+const Band = struct {
+    pixels: Pixels,
+    part: Part,
+    /// Whether the compressed data ends with it.
+    last: bool,
+    out: Io.Writer.Allocating,
+    sum: std.hash.Adler32 = .{},
+    failed: bool = false,
+
+    /// Fewer pixels take less time than starting a thread for them is worth.
+    const worth_a_thread = 1 << 16;
+
+    fn run(b: *Band) void {
+        // Only for want of memory.
+        b.compress() catch {
+            b.failed = true;
+        };
+    }
+
+    fn compress(b: *Band) !void {
+        const gpa = b.out.allocator;
+        try b.out.ensureUnusedCapacity(4096);
+        const history = try gpa.alloc(u8, flate.max_window_len);
+        defer gpa.free(history);
+        const rgb = try gpa.alloc(u8, b.part.w * 3);
+        defer gpa.free(rgb);
+        var z: flate.Compress = try .init(&b.out.writer, history, .raw, .fastest);
+        for (0..b.part.h) |y| {
+            const bgra = b.part.row(b.pixels, y);
+            for (0..b.part.w) |x| rgb[x * 3 ..][0..3].* = .{ bgra[x * 4 + 2], bgra[x * 4 + 1], bgra[x * 4] };
+            b.sum.update(rgb);
+            try z.writer.writeAll(rgb);
+        }
+        // Up to a whole byte, where the next band goes on.
+        if (b.last) try z.finish() else try z.writer.flush();
+    }
+};
+
+/// The Adler-32 of some bytes and `len` more after them, from that of each.
+fn adlerOfBoth(first: u32, second: u32, len: usize) u32 {
+    const base = 65521;
+    const a1 = first & 0xFFFF;
+    const a = (a1 + (second & 0xFFFF) + base - 1) % base;
+    const b = ((first >> 16) + (second >> 16) + (len % base) * (a1 + base - 1)) % base;
+    return @intCast(b << 16 | a);
 }
 
 // ---- tests ---------------------------------------------------------------
@@ -786,39 +1021,117 @@ test "a terminal's answers give its cell size and whether it draws pictures" {
     try testing.expectEqual(null, cellSize("\x1b[?1;2c"));
 }
 
-test "a picture is sent as compressed RGB in chunks the protocol allows" {
+test "a picture or a part of one is sent as compressed RGB in chunks the protocol allows" {
     const gpa = testing.allocator;
-    // Noise, which doesn't compress: several chunks.
-    var bytes: [64 * 50 * 4]u8 = undefined;
+    // Noise, which doesn't compress: several chunks, and large enough for
+    // several threads.
+    const pixels: Pixels = .{ .bytes = try gpa.alloc(u8, 700 * 410 * 4), .width = 700, .height = 410 };
+    defer pixels.deinit(gpa);
     var random: std.Random.DefaultPrng = .init(1);
-    random.random().bytes(&bytes);
-    var out: Io.Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    try writeImage(gpa, &out.writer, .{ .bytes = &bytes, .width = 64, .height = 50 }, "a=T,I=1");
+    random.random().bytes(pixels.bytes);
+    const Sent = struct { part: Part, keys: []const u8, first: []const u8, more: []const u8 };
+    for ([_]Sent{
+        .{ .part = .all(pixels), .keys = "a=T,I=1", .first = "a=T,I=1,f=24,o=z,s=700,v=410,m=1", .more = "m=" },
+        .{ .part = .{ .x = 3, .y = 5, .w = 61, .h = 50 }, .keys = "a=f,i=2,r=1,x=3,y=5", .first = "a=f,i=2,r=1,x=3,y=5,f=24,o=z,s=61,v=50,m=1", .more = "a=f,m=" },
+    }) |sent| {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try writeImage(gpa, &out.writer, pixels, sent.part, sent.keys);
 
-    var data: std.ArrayList(u8) = .empty;
-    defer data.deinit(gpa);
-    var codes = std.mem.splitSequence(u8, std.mem.cutSuffix(u8, out.written(), "\x1b\\").?, "\x1b\\");
-    var count: usize = 0;
-    while (codes.next()) |code| : (count += 1) {
-        const keys, const payload = std.mem.cutScalar(u8, std.mem.cutPrefix(u8, code, "\x1b_G").?, ';').?;
-        const more = if (codes.peek() == null) "m=0" else "m=1";
-        try testing.expectEqualStrings(if (count == 0) "a=T,I=1,f=24,o=z,s=64,v=50,m=1" else more, keys);
-        try testing.expect(payload.len <= 4096);
-        const decoder = std.base64.standard.Decoder;
-        try decoder.decode(try data.addManyAsSlice(gpa, try decoder.calcSizeForSlice(payload)), payload);
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(gpa);
+        var codes = std.mem.splitSequence(u8, std.mem.cutSuffix(u8, out.written(), "\x1b\\").?, "\x1b\\");
+        var count: usize = 0;
+        while (codes.next()) |code| : (count += 1) {
+            const keys, const payload = std.mem.cutScalar(u8, std.mem.cutPrefix(u8, code, "\x1b_G").?, ';').?;
+            if (count == 0) try testing.expectEqualStrings(sent.first, keys) else {
+                try testing.expectEqualStrings(if (codes.peek() == null) "0" else "1", std.mem.cutPrefix(u8, keys, sent.more).?);
+            }
+            try testing.expect(payload.len <= 4096);
+            const decoder = std.base64.standard.Decoder;
+            try decoder.decode(try data.addManyAsSlice(gpa, try decoder.calcSizeForSlice(payload)), payload);
+        }
+        try testing.expect(count > 2);
+
+        var in: Io.Reader = .fixed(data.items);
+        const history = try gpa.alloc(u8, flate.max_window_len);
+        defer gpa.free(history);
+        var unpack: flate.Decompress = .init(&in, .zlib, history);
+        const rgb = try unpack.reader.allocRemaining(gpa, .unlimited);
+        defer gpa.free(rgb);
+        try testing.expectEqual(sent.part.w * sent.part.h * 3, rgb.len);
+        for (0..sent.part.h) |y| for (0..sent.part.w) |x| {
+            const bgra = pixels.bytes[((sent.part.y + y) * pixels.width + sent.part.x + x) * 4 ..][0..4];
+            try testing.expectEqual([3]u8{ bgra[2], bgra[1], bgra[0] }, rgb[(y * sent.part.w + x) * 3 ..][0..3].*);
+        };
+        // Which ends the data, and terminals check.
+        try testing.expectEqual(std.hash.Adler32.hash(rgb), std.mem.readInt(u32, data.items[data.items.len - 4 ..][0..4], .big));
     }
-    try testing.expect(count > 2);
+}
 
-    var in: Io.Reader = .fixed(data.items);
-    const history = try gpa.alloc(u8, flate.max_window_len);
-    defer gpa.free(history);
-    var unpack: flate.Decompress = .init(&in, .zlib, history);
-    const rgb = try unpack.reader.allocRemaining(gpa, .unlimited);
-    defer gpa.free(rgb);
-    try testing.expectEqual(64 * 50 * 3, rgb.len);
-    for (0..64 * 50) |i|
-        try testing.expectEqual([3]u8{ bytes[i * 4 + 2], bytes[i * 4 + 1], bytes[i * 4] }, rgb[i * 3 ..][0..3].*);
+test "what changed in a picture is the smallest part with every pixel that did" {
+    const gpa = testing.allocator;
+    const old: Pixels = .{ .bytes = try gpa.alloc(u8, 40 * 30 * 4), .width = 40, .height = 30 };
+    defer old.deinit(gpa);
+    @memset(old.bytes, 7);
+    const new: Pixels = .{ .bytes = try gpa.dupe(u8, old.bytes), .width = 40, .height = 30 };
+    defer new.deinit(gpa);
+    try testing.expectEqual(null, changedPart(old, new));
+    // One channel each: neither pixel is at a corner of the part.
+    new.bytes[(9 * 40 + 31) * 4 + 2] = 8;
+    try testing.expectEqual(Part{ .x = 31, .y = 9, .w = 1, .h = 1 }, changedPart(old, new).?);
+    new.bytes[(12 * 40 + 5) * 4 + 1] = 8;
+    try testing.expectEqual(Part{ .x = 5, .y = 9, .w = 27, .h = 4 }, changedPart(old, new).?);
+    new.bytes[0] = 8;
+    new.bytes[new.bytes.len - 1] = 8;
+    try testing.expectEqual(Part.all(new), changedPart(old, new).?);
+}
+
+test "a page painted again after changes, another page and another size is as if painted afresh" {
+    const gpa = testing.allocator;
+    var app = try App.init(gpa, testing.io);
+    defer app.deinit();
+    const design =
+        \\kannwas 2
+        \\page "One" {
+        \\  artboard {width: 300, height: 200, background: #F0F0F0}
+        \\  card = frame {left: 20, top: 20, width: 120, height: 90, fill: #336699, corner-radius: 12, shadow: #00000080, shadow-y: 6, shadow-blur: 14}
+        \\  words = text {left: 150, top: 30, width: 100, height: 24, font-size: 18, contents: "Before"}
+        \\  dot = ellipse {left: 200, top: 120, width: 60, height: 40, fill: #CC3300, opacity: 0.5}
+        \\}
+        \\page "Two" {
+        \\  artboard {width: 300, height: 200, background: #203040}
+        \\  other = text {left: 15, top: 30, width: 200, height: 40, font-size: 32, fill: #FFFFFF, contents: "Another"}
+        \\}
+        \\
+    ;
+    app.replaceDocument(try @import("storage.zig").open(gpa, design, null), null);
+    var painter: Painter = undefined;
+    try painter.init(gpa, &app);
+    defer painter.deinit();
+    const Step = enum { first, moved, said, turned, back, larger };
+    for (std.enums.values(Step)) |step| {
+        const shapes = app.doc.shapes.items;
+        switch (step) {
+            .first, .larger => {},
+            .moved => shapes[0].x += 7,
+            .said => app.doc.shapes.items[1].font_size = 11,
+            .turned => app.showPage(1),
+            .back => app.showPage(0),
+        }
+        const width: f32 = if (step == .larger) 471 else 300;
+        const again = try painter.draw(painter.boxOf(null), width);
+        var other = try App.init(gpa, testing.io);
+        defer other.deinit();
+        std.mem.swap(@TypeOf(app.render_cache), &app.render_cache, &other.render_cache);
+        defer std.mem.swap(@TypeOf(app.render_cache), &app.render_cache, &other.render_cache);
+        var fresh: Painter = undefined;
+        try fresh.init(gpa, &app);
+        defer fresh.deinit();
+        const want = try fresh.draw(fresh.boxOf(null), width);
+        try testing.expectEqual(want.width, again.width);
+        try testing.expectEqualSlices(u8, want.bytes, again.bytes);
+    }
 }
 
 test "the page named is drawn, edge to edge, at the width asked for" {
@@ -840,8 +1153,10 @@ test "the page named is drawn, edge to edge, at the width asked for" {
     try testing.expectEqual(null, pageTitled(&app.doc, "Two"));
     app.showPage(pageTitled(&app.doc, "Two words").?);
     // A zoom of 1.7: 221 pixels tall.
-    const px = try draw(gpa, &app, try boxOf(gpa, &app, null), 153);
-    defer px.deinit(gpa);
+    var painter: Painter = undefined;
+    try painter.init(gpa, &app);
+    defer painter.deinit();
+    const px = try painter.draw(painter.boxOf(null), 153);
     try testing.expectEqual(153, px.width);
     try testing.expectEqual(221, px.height);
     // The artboard reaches every corner, and the layer stops there.
@@ -881,14 +1196,16 @@ test "a frame is drawn as the page shows it there, cut to where wrapped text put
     try cli.writeFrames(&w, &app, "");
     try testing.expectEqualStrings("card\ncard/bar\nover\n", w.buffered());
     // Such a page is drawn whole.
-    try testing.expectEqual(canvas.Rect{ .w = 400, .h = 400 }, try boxOf(gpa, &app, "other"));
+    var painter: Painter = undefined;
+    try painter.init(gpa, &app);
+    defer painter.deinit();
+    try testing.expectEqual(canvas.Rect{ .w = 400, .h = 400 }, painter.boxOf("other"));
 
     // The text's further lines move the bar down.
-    const bar = try boxOf(gpa, &app, "card/bar");
+    const bar = painter.boxOf("card/bar");
     try testing.expectEqual(50, bar.x);
     try testing.expect(bar.y > 30 + 30 + 16);
-    const px = try draw(gpa, &app, bar, 100);
-    defer px.deinit(gpa);
+    const px = try painter.draw(bar, 100);
     try testing.expectEqual(100, px.width);
     try testing.expectEqual(40, px.height);
     // What lies over its left fifth, then the bar up to its last pixel.
@@ -906,8 +1223,10 @@ test "a page too large for a terminal is drawn as large as one takes" {
     defer app.deinit();
     app.doc.width = 10;
     app.doc.height = 20_000;
-    const px = try draw(gpa, &app, try boxOf(gpa, &app, null), 40);
-    defer px.deinit(gpa);
+    var painter: Painter = undefined;
+    try painter.init(gpa, &app);
+    defer painter.deinit();
+    const px = try painter.draw(painter.boxOf(null), 40);
     try testing.expectEqual(5, px.width);
     try testing.expectEqual(max_side, px.height);
 }
