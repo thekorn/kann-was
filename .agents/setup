@@ -31,6 +31,16 @@ install_devenv() {
 
 step "Install devenv" install_devenv
 step "Build devenv shell" devenv shell -- zig version
-# Warms ~/.cache/zig and .zig-cache for the snapshot. A broken build on main
-# must not block orb startup, so this step only warns.
-step "Warm Zig cache" bash -c 'devenv shell -- zig build || echo "warning: zig build failed" >&2'
+# Warms ~/.cache/zig and .zig-cache for the snapshot. Zig first compiles its own
+# build runner, about two minutes on one core in the release mode that later
+# builds use. ZIG_DEBUG_CMD gets a debug runner in seconds, so the project
+# builds on the other cores meanwhile; both share the same build cache.
+# A broken build on main must not block orb startup, so this step only warns.
+warm_zig_cache() {
+  devenv shell -- bash -c '
+    zig fetch --help >/dev/null &
+    ZIG_DEBUG_CMD=1 zig build || echo "warning: zig build failed" >&2
+    wait $! || echo "warning: compiling the Zig build runner failed" >&2
+  '
+}
+step "Warm Zig cache" warm_zig_cache
