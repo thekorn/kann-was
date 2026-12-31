@@ -100,7 +100,7 @@ const Plugin = struct {
     /// Where Rex takes what the blocks show.
     endpoint: []const u8 = "",
     /// By their ids, which they own.
-    blocks: std.StringArrayHashMapUnmanaged(*Block) = .empty,
+    blocks: std.array_hash_map.String(*Block) = .empty,
 
     fn deinit(p: *Plugin) void {
         for (p.blocks.values()) |b| b.deinit(p.gpa);

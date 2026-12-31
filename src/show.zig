@@ -269,7 +269,7 @@ fn openSplit(init: std.process.Init, opts: Options, direction: Direction) !void 
     } });
     if (as_block) {
         const options: rex_block.Options = .{
-            .path = try Io.Dir.path.resolve(arena, &.{ cwd, opts.design }),
+            .path = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, opts.design }),
             .page = opts.page,
             .frame = opts.frame,
             .width = opts.width,
