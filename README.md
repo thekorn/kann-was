@@ -159,6 +159,21 @@ Any static file server works for `zig-out/web/`; `just run-web` uses `python3 -m
 
 Opening `index.html` straight from disk doesn't work, because browsers load WebAssembly and JavaScript modules only over HTTP. Save and Export SVG download the file. Open… picks a `.kw` or `.kannwas` file, and you can also drop one on the window. Shortcuts use ⌘ on macOS and Ctrl elsewhere. `web/renderer-test.html` draws the poster without the WebAssembly core, for checking the renderer alone.
 
+## Show a page in the terminal
+
+`kann-was-show` draws one page of a design right in the terminal, as the canvas shows it and cut to its artboard. The terminal must support the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), as [Rex](https://superlogical.com/rex), Ghostty and kitty do:
+
+```sh
+just show examples/pages.kw               # the first page
+just show examples/pages.kw "Sign in"     # the page with that title
+just show examples/pages.kw Welcome --width 60
+kann-was-show design.kw                   # where the Nix package is installed
+```
+
+The whole page fits the window. A long page gets small that way, so `--width` draws it that many columns wide instead, and you scroll back to its top. Pages you drew before stay in the scrollback. The design is only read, and Figma's `.fig` files work too. A title the design doesn't have lists the ones it has.
+
+The picture travels inside the terminal's own output, so it also shows over SSH. tmux doesn't pass it on, and there `kann-was-show` says that the terminal doesn't support the protocol. It doesn't run on Windows yet.
+
 ## Design files
 
 Designs are `.kw` files: plain UTF-8 text that diffs and merges well in Git. The first line is `kannwas 2`, the format version.

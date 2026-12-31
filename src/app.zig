@@ -196,7 +196,7 @@ pub const App = struct {
 
     /// Lays out the frames with auto layout, as the fonts at hand set
     /// their texts (`reflow.zig`).
-    fn reflow(s: *App, c: *ui.Context) void {
+    pub fn reflow(s: *App, c: *ui.Context) void {
         const Ctx = struct {
             app: *App,
             c: *ui.Context,

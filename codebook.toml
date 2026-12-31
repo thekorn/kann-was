@@ -3,6 +3,7 @@
 # Add project words with `codebook-lsp add <word>` or the editor's code action.
 
 words = [
+    "aaaa",
     "activedescendant",
     "apos",
     "artboard",
@@ -26,6 +27,7 @@ words = [
     "cov",
     "cov's",
     "crf",
+    "csi",
     "dasharray",
     "dashoffset",
     "dblclick",
@@ -67,6 +69,7 @@ words = [
     "gabarito",
     "gesturechange",
     "gesturestart",
+    "ghostty",
     "gpgsig",
     "gpgsign",
     "gpt",
@@ -84,6 +87,7 @@ words = [
     "lcov",
     "ldflags",
     "lfs",
+    "libghostty",
     "libgit",
     "libiconv",
     "libobjc",
@@ -134,6 +138,7 @@ words = [
     "textformat",
     "tik",
     "tok",
+    "tmux",
     "toplevel",
     "thekorn",
     "trackpad",

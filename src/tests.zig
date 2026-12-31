@@ -37,6 +37,7 @@ test {
     _ = @import("openai.zig");
     _ = @import("chat.zig");
     _ = @import("devtools.zig");
+    _ = @import("show.zig");
 }
 
 const gpa = std.testing.allocator;
