@@ -19,6 +19,7 @@ Open the chat with **Ask AI** in the bottom bar, the sparkle button beside a sel
 
 - "Make the sun amber and a bit bigger"
 - "Add a caption under the hill"
+- "Use our accent color for the title": the title then refers to the [design token](design-files.md#tokens-and-components), such as `colors.accent`, instead of getting a copy of its value
 - "Which fonts does this design use?"
 
 The line under the message field shows what a request is about: the selected layers, or the whole design when nothing is selected. Follow-ups such as "now make it bolder" work, because the chat sends the earlier turns about the open design with each request.

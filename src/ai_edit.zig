@@ -44,7 +44,7 @@ pub const instructions =
     \\- x, y, width and height are absolute document units, with 0, 0 at the artboard's top left. Moving a frame moves its children; resizing it does not scale them.
     \\- Colors are "#RRGGBB" or "#RRGGBBAA"; "none" removes a fill or stroke. A text layer's fill is its text color.
     \\- corner_radius applies to frames only; text, font_size and align to text layers only. Text never wraps: write each line break as "\n", and make a text layer about 1.3 × font_size tall per line.
-    \\- `tokens` lists the design's token groups: named colors, numbers and strings, each with its `type`, resolved `value`, the token it is an `alias` of, and the layers whose properties use it (`used_by`, where a null `id` is the artboard). Operations set plain values and can't refer to a token, so use a token's resolved value and its "group.name" in layer names or text, such as a swatch named "colors.accent".
+    \\- `tokens` lists the design's token groups: named colors, numbers and strings, each with its `type`, resolved `value`, the token it is an `alias` of, and the layers whose properties use it (`used_by`, where a null `id` is the artboard). Any color, number, text or name in an operation can be a token instead of a plain value: {"token":"colors.accent"} makes the property refer to that token, so it follows the token's later changes. Use the token when the person names one, or when a token made for that use has the value you would write. A token for x or y is the distance from the layer's parent. Name a swatch or sample of a token after it, such as "colors.accent".
     \\- Only plain frames hold layers, never an instance of a component or a part of one. A layer that has a `component` or `in_instance` keeps its parent; duplicate it and nest the copy instead.
     \\
     \\How to write operations:
@@ -88,11 +88,18 @@ const OpSpec = struct {
 const layer = "{\"type\":\"string\",\"description\":\"An existing layer's id as digits, such as \\\"12\\\", or a ref from an earlier create\"}";
 const layer_or_null = "{\"type\":[\"string\",\"null\"],\"description\":\"An existing layer's id as digits, or a ref from an earlier create\"}";
 const layers = "{\"type\":\"array\",\"items\":" ++ layer ++ "}";
-const number = "{\"type\":[\"number\",\"null\"]}";
-const color = "{\"type\":[\"string\",\"null\"],\"description\":\"#RRGGBB, #RRGGBBAA, or none\"}";
+
+/// The schema of a property that takes `plain` or a design token, as
+/// `mcp_edit` does.
+fn orToken(comptime plain: []const u8) []const u8 {
+    return "{\"anyOf\":[" ++ plain ++ ",{\"$ref\":\"#/$defs/token\"}]}";
+}
+
+const number = orToken("{\"type\":[\"number\",\"null\"]}");
+const color = orToken("{\"type\":[\"string\",\"null\"],\"description\":\"#RRGGBB, #RRGGBBAA, or none\"}");
 
 const style = [_]Field{
-    .{ .name = "name", .schema = "{\"type\":[\"string\",\"null\"]}" },
+    .{ .name = "name", .schema = orToken("{\"type\":[\"string\",\"null\"]}") },
     .{ .name = "x", .schema = number },
     .{ .name = "y", .schema = number },
     .{ .name = "width", .schema = number },
@@ -100,10 +107,10 @@ const style = [_]Field{
     .{ .name = "fill", .schema = color },
     .{ .name = "stroke", .schema = color },
     .{ .name = "stroke_width", .schema = number },
-    .{ .name = "opacity", .schema = "{\"type\":[\"number\",\"null\"],\"description\":\"0 to 1\"}" },
-    .{ .name = "corner_radius", .schema = "{\"type\":[\"number\",\"null\"],\"description\":\"Frames only\"}" },
-    .{ .name = "text", .schema = "{\"type\":[\"string\",\"null\"],\"description\":\"Text layers only\"}" },
-    .{ .name = "font_size", .schema = "{\"type\":[\"number\",\"null\"],\"description\":\"Text layers only\"}" },
+    .{ .name = "opacity", .schema = orToken("{\"type\":[\"number\",\"null\"],\"description\":\"0 to 1\"}") },
+    .{ .name = "corner_radius", .schema = orToken("{\"type\":[\"number\",\"null\"],\"description\":\"Frames only\"}") },
+    .{ .name = "text", .schema = orToken("{\"type\":[\"string\",\"null\"],\"description\":\"Text layers only\"}") },
+    .{ .name = "font_size", .schema = orToken("{\"type\":[\"number\",\"null\"],\"description\":\"Text layers only\"}") },
     .{ .name = "align", .schema = "{\"type\":[\"string\",\"null\"],\"enum\":[\"left\",\"center\",\"right\",null],\"description\":\"Text layers only\"}" },
     .{ .name = "visible", .schema = "{\"type\":[\"boolean\",\"null\"]}" },
     .{ .name = "locked", .schema = "{\"type\":[\"boolean\",\"null\"]}" },
@@ -172,7 +179,9 @@ pub const schema = blk: {
     break :blk "{\"type\":\"object\",\"properties\":{" ++
         "\"message\":{\"type\":\"string\",\"description\":\"What you changed, or the answer, for the chat\"}," ++
         "\"operations\":{\"type\":\"array\",\"items\":{\"anyOf\":[" ++ variants ++ "]}}" ++
-        "},\"required\":[\"message\",\"operations\"],\"additionalProperties\":false}";
+        "},\"required\":[\"message\",\"operations\"],\"additionalProperties\":false," ++
+        "\"$defs\":{\"token\":{\"type\":\"object\",\"properties\":{\"token\":{\"type\":\"string\",\"description\":\"A design token as group.name, such as colors.accent\"}}," ++
+        "\"required\":[\"token\"],\"additionalProperties\":false}}}";
 };
 
 // ---- context ---------------------------------------------------------------
@@ -618,7 +627,8 @@ test "the schema suits strict structured outputs and names only design operation
         .array => |arr| for (arr.items) |x| try stack.append(testing.allocator, x),
         else => {},
     };
-    try testing.expectEqual(ops.len + 1, objects);
+    // The reply, each operation and the token they share.
+    try testing.expectEqual(ops.len + 2, objects);
     const variants = parsed.value.object.get("properties").?.object.get("operations").?.object.get("items").?.object.get("anyOf").?.array.items;
     try testing.expectEqual(ops.len, variants.len);
     // Each operation runs a design editing tool, never undo, redo or a
@@ -1042,6 +1052,34 @@ test "context shows a token binding only while the value still comes from the to
     try testing.expectEqual(1, users.of(ctx, "colors.accent"));
     try testing.expectEqual(1, users.of(ctx, "colors.paper"));
     try testing.expectEqualStrings("colors.accent", users.sunFill(ctx).string);
+}
+
+test "a reply's tokens become references in the file, as one undo step" {
+    const h = try openComponents();
+    defer h.deinit();
+    const d = h.live.doc;
+    const before = try h.a().dupe(u8, try h.save());
+    _ = try expectApplied(try h.send(try h.a().print(
+        \\{{"message":"Used the design's tokens.","operations":[
+        \\ {{"op":"update","layer":"{d}","fill":{{"token":"colors.accent"}},"stroke":null}},
+        \\ {{"op":"set_canvas","width":null,"height":null,"background":{{"token":"colors.card"}}}},
+        \\ {{"op":"create","kind":"frame","ref":"tag","name":"Tag","x":20,"y":20,"width":90,"height":40,"fill":{{"token":"colors.ink"}},"corner_radius":{{"token":"sizes.pill"}}}}]}}
+    , .{h.id("note")})), 3);
+    try testing.expectEqual(Color.hex(0xFF6B4A), h.named("note").fill.?);
+    const ctx = try contextJson(h);
+    const groups = ctx.get("tokens").?.array.items;
+    try testing.expectEqual(2, tokenIn(groups, "colors.accent").get("used_by").?.array.items.len);
+    try testing.expect(try d.undo());
+    try testing.expectEqualStrings(before, try h.save());
+    try testing.expect(try d.redo());
+    const saved = try h.save();
+    try expectContains(saved, "background: colors.card}");
+    try expectContains(saved, "fill: colors.ink,\n  corner-radius: sizes.pill");
+    try testing.expectEqual(std.mem.count(u8, before, "fill: colors.accent") + 1, std.mem.count(u8, saved, "fill: colors.accent"));
+
+    try h.rejects(
+        \\{"message":"x","operations":[{"op":"update","layer":"1","fill":{"token":"colors.nope"}}]}
+    , "the design has no token \"colors.nope\".");
 }
 
 test "a new frame visualizing every token applies as one undo step and keeps the file's tokens" {

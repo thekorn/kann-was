@@ -428,7 +428,7 @@ const Args = struct {
         const t = v.object.get("token") orelse json.Value.null;
         if (t != .string or v.object.count() != 1) return a.c.fail("{s} takes a plain value or a token such as {{\"token\":\"colors.primary\"}}", .{name});
         const value = source.tokenValue(a.c.live.source, t.string) orelse
-            return a.c.fail("the design has no token \"{s}\"; list_tokens lists its tokens", .{t.string});
+            return a.c.fail("the design has no token \"{s}\"", .{t.string});
         const want = @tagName(key.valueType());
         if (!std.mem.eql(u8, @tagName(value), want))
             return a.c.fail("{s} needs a {s}, and the token {s} is a {s}", .{ name, want, t.string, @tagName(value) });
