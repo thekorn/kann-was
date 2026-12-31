@@ -47,8 +47,8 @@ const usage =
     \\                     over MCP meanwhile; they connect with kann-was-mcp
     \\  --split DIRECTION  watch the page in a new Rex pane instead of this one:
     \\                     right, left, down or up
-    \\  --size FRACTION    how much of the space the new pane takes, between 0
-    \\                     and 1; 0.5 without it
+    \\  --size FRACTION    how much of the space the new pane takes, from 0.2 to
+    \\                     0.95; 0.5 without it
     \\
 ;
 
@@ -155,7 +155,7 @@ fn parse(args: []const [:0]const u8) ?Options {
             i += 1;
             if (i == args.len) return null;
             size = std.fmt.parseFloat(f32, args[i]) catch return null;
-            if (!(size.? > 0 and size.? < 1)) return null;
+            if (!(size.? >= 0.2 and size.? <= 0.95)) return null;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return null;
         } else if (design == null) {
@@ -758,6 +758,8 @@ test "the arguments are a design, a page and options, in any order" {
     const split = parse(&.{ "--size", "0.3", "a.kw", "--split", "up" }).?;
     try testing.expectEqual(.up, split.split);
     try testing.expectEqual(0.3, split.size);
+    for ([_][:0]const u8{ "0.2", "0.95" }) |size|
+        try testing.expect(parse(&.{ "a.kw", "--split", "up", "--size", size }) != null);
     for ([_][]const [:0]const u8{
         &.{},
         &.{ "a.kw", "--width" },
@@ -767,10 +769,10 @@ test "the arguments are a design, a page and options, in any order" {
         &.{ "a.kw", "b", "c" },
         &.{ "a.kw", "--split" },
         &.{ "a.kw", "--split", "below" },
-        // Only a split has a size, and both panes get some of the space.
+        // Only a split has a size, from 0.2 to 0.95.
         &.{ "a.kw", "--size", "0.3" },
-        &.{ "a.kw", "--split", "up", "--size", "0" },
-        &.{ "a.kw", "--split", "up", "--size", "1" },
+        &.{ "a.kw", "--split", "up", "--size", "0.19" },
+        &.{ "a.kw", "--split", "up", "--size", "0.96" },
         &.{ "a.kw", "--split", "up", "--size", "nan" },
     }) |bad| try testing.expectEqual(null, parse(bad));
 }

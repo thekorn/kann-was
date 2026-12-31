@@ -40,7 +40,7 @@ In this repository, `just show ARGS…` builds it and runs `zig-out/bin/kann-was
 ### Where it opens: --split and --size
 
 - `--split right`, `left`, `down` or `up` opens the page in a new Rex pane on that side and returns at once. The pane watches, with `--mcp` when given, and Ctrl+C in it closes it.
-- `--size FRACTION` is the new pane's share of the space, strictly between 0 and 1, and 0.5 without it. It needs `--split`.
+- `--size FRACTION` is the new pane's share of the space, from 0.2 to 0.95, and 0.5 without it. It needs `--split`.
 - `--split` works only inside Rex, where `REX_BLOCK` is set; elsewhere it fails with "--split works only in Rex".
 
 ### Rules for agents
