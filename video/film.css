@@ -533,6 +533,23 @@ svg {
   grid-area: 1/1;
 }
 
+/* the boarding pass, from pass.js */
+.design {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 980px;
+  height: 1004px;
+  background: #e5e5e5;
+  transform-origin: 0 0;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.09);
+}
+.design svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
 /* stickers, after the wordmark: yellow letters, thick black outline */
 .sticker {
   position: absolute;

@@ -2,8 +2,8 @@
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "overrides": [
     {
-      // A plain script whose top-level names the films' own scripts use.
-      "files": ["video/kit.js"],
+      // Plain scripts whose top-level names the films' own scripts use.
+      "files": ["video/kit.js", "video/pass.js"],
       "rules": { "no-unused-vars": ["warn", { "vars": "local" }] }
     }
   ]

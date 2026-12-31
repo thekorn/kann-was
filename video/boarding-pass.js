@@ -1,72 +1,6 @@
 // The boarding pass film as one paused GSAP timeline; window.seek(t) draws the frame at t.
 // 96 BPM: a beat is 0.625 s, a bar 2.5 s, the film 10 bars.
 
-// ---- the design, exported from kann-was as boarding-pass.svg ---------------
-const YELLOW = "#ffc83d",
-  INK = "#1f1b16";
-const svgG = () => document.createElementNS("http://www.w3.org/2000/svg", "g");
-let copies = 0;
-// A copy of the design with ids of its own. Each layer sits in a group that
-// brings its clip along, so it can fly in from outside its frame.
-function design() {
-  const own = `d${++copies}-`;
-  const svg = el(PASS.slice(PASS.indexOf("<svg")).replace(/(\bid="|url\(#)/g, `$1${own}`));
-  $("rect", svg).remove(); // the artboard, which .design paints
-  for (const g of $$("g[clip-path]", svg)) {
-    // The loop moves the shapes out of g, and g.children shrinks as it does.
-    // oxlint-disable-next-line unicorn/no-useless-spread
-    for (const shape of [...g.children]) {
-      if (shape.tagName === "filter") {
-        svg.prepend(shape);
-        continue;
-      }
-      if (shape.tagName === "rect" && shape.getAttribute("fill") === "none") continue;
-      const layer = svgG(),
-        clip = svgG();
-      clip.setAttribute("clip-path", g.getAttribute("clip-path"));
-      clip.append(shape);
-      layer.append(clip);
-      layer.setAttribute("class", "layer");
-      g.before(layer);
-    }
-    g.remove();
-  }
-  // The two phones. Without the part another layer covers, which would show as a hairline around it.
-  for (const phone of $$("svg > rect", svg)) {
-    const layer = svgG();
-    phone.style.clipPath = "polygon(0 0, 390px 0, 390px 262px, 0 125px)";
-    layer.setAttribute("class", "layer");
-    phone.before(layer);
-    layer.append(phone);
-  }
-  return svg;
-}
-// The two edits of the chat, as the app applied them.
-function recolor(svg) {
-  for (const e of $$("[fill]", svg)) {
-    const fill = e.getAttribute("fill");
-    if (fill === "#5c0931") e.setAttribute("fill", e.tagName === "rect" ? YELLOW : INK);
-    if (fill === "#f8f8f8" || fill === "#ffffff") e.setAttribute("fill", INK);
-  }
-  return svg;
-}
-const text = (svg, words) => $$("text", svg).find((t) => t.textContent === words);
-const upgrade = {
-  Business: (t) => {
-    t.textContent = "First";
-    t.setAttribute("x", 596);
-    t.setAttribute("text-anchor", "middle");
-  },
-  "4E": (t) => {
-    t.textContent = "1A";
-  },
-};
-const holder = (...svgs) => {
-  const e = el('<div class="design"></div>');
-  e.append(...svgs);
-  return e;
-};
-
 const S = P(0.56, 0.76),
   CX = P(640, 432),
   BX = CX - 490 * S,
@@ -155,13 +89,6 @@ const camEl = $("#cam"),
   over = $("#over"),
   before = design(),
   after = recolor(design());
-const upgraded = Object.keys(upgrade).map((words) => {
-  const old = text(after, words),
-    t = old.cloneNode(true);
-  upgrade[words](t);
-  old.after(t);
-  return [old, t];
-});
 const b2 = holder(before),
   b2b = holder(after);
 for (const b of [b2, b2b]) gsap.set(b, { x: BX, y: BY, scale: S });
@@ -451,35 +378,7 @@ tl.to(
   11.27,
 );
 tl.to(cam, { z: P(3.26, 3), duration: 0.7, ease: "sine.inOut" }, 11.9);
-upgraded.forEach(([old, t], i) => {
-  const at = 11.875 + i * 0.3125,
-    box = t.getBBox(),
-    glow = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-  for (const [k, v] of Object.entries({
-    x: box.x - 11,
-    y: box.y - 4,
-    width: box.width + 22,
-    height: box.height + 8,
-    rx: 9,
-    fill: YELLOW,
-  }))
-    glow.setAttribute(k, v);
-  t.before(glow);
-  tl.to(old, { scale: 0, transformOrigin: "50% 50%", duration: 0.1, ease: "power2.in" }, at - 0.1);
-  ft(
-    t,
-    { scale: 0, transformOrigin: "50% 50%" },
-    { scale: 1, duration: 0.7, ease: "elastic.out(1.3,.4)" },
-    at,
-  );
-  ft(
-    glow,
-    { scale: 0, transformOrigin: "50% 50%" },
-    { scale: 1, duration: 0.35, ease: "back.out(2.5)" },
-    at,
-  );
-  tl.to(glow, { opacity: 0, duration: 0.4 }, 13.0);
-});
+upgradeAt(after, 11.875, 13);
 tl.to(chat, { scale: 0, opacity: 0, duration: 0.25, ease: "back.in(1.5)" }, 12.62).to(
   ask,
   { backgroundColor: "#fff", duration: 0.2 },
