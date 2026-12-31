@@ -31,6 +31,7 @@ const usage =
     \\Usage: kann-was-show DESIGN [PAGE] [--frame PATH] [--width COLUMNS]
     \\                     [--watch] [--mcp]
     \\                     [--split DIRECTION [--size FRACTION]]
+    \\       kann-was-show DESIGN [PAGE] --list-frames
     \\       kann-was-show --rex-plugin
     \\
     \\Draws a page of a design in the terminal, which must support the kitty
@@ -40,6 +41,8 @@ const usage =
     \\  PAGE               the page's title; the first page without it
     \\  --frame PATH       draw only this frame of the page: its name in the design
     \\                     file, after those of the frames it is in, as card/actions
+    \\  --list-frames      print the path of every frame on the page, one a line,
+    \\                     instead of drawing it; needs no graphics
     \\  --width COLUMNS    draw the page this wide, however tall that makes it,
     \\                     instead of fitting all of it in the window
     \\  --watch            keep the page on the screen and draw it again whenever
@@ -62,6 +65,8 @@ const Options = struct {
     page: ?[]const u8 = null,
     /// The path of the frame to draw instead of the whole page.
     frame: ?[]const u8 = null,
+    /// Print the paths `frame` takes and draw nothing.
+    list_frames: bool = false,
     width: ?u16 = null,
     watch: bool = false,
     /// Watches too: agents have the design while the page is shown.
@@ -89,6 +94,12 @@ pub fn main(init: std.process.Init) !void {
     defer state.deinit();
     const files = load(&state, opts.design) orelse std.process.exit(1);
     if (opts.page) |title| state.showPage(pageTitled(&state.doc, title) orelse unknownPage(io, &state.doc, title));
+    if (opts.list_frames) {
+        var buf: [1024]u8 = undefined;
+        var w = Io.File.stdout().writerStreaming(io, &buf);
+        try writeFrames(&w.interface, &state, "");
+        return w.interface.flush();
+    }
     if (opts.frame) |path| if (frameAt(&state, path) == null) unknownFrame(io, &state, path);
     if (opts.split) |direction| return openSplit(init, opts, direction);
 
@@ -132,6 +143,7 @@ fn parse(args: []const [:0]const u8) ?Options {
     var design: ?[]const u8 = null;
     var page: ?[]const u8 = null;
     var frame: ?[]const u8 = null;
+    var list_frames = false;
     var width: ?u16 = null;
     var watching = false;
     var mcp = false;
@@ -144,6 +156,8 @@ fn parse(args: []const [:0]const u8) ?Options {
             i += 1;
             if (i == args.len) return null;
             frame = args[i];
+        } else if (std.mem.eql(u8, arg, "--list-frames")) {
+            list_frames = true;
         } else if (std.mem.eql(u8, arg, "--width")) {
             i += 1;
             if (i == args.len) return null;
@@ -171,7 +185,7 @@ fn parse(args: []const [:0]const u8) ?Options {
         } else return null;
     }
     if (size != null and split == null) return null;
-    return .{ .design = design orelse return null, .page = page, .frame = frame, .width = width, .watch = watching, .mcp = mcp, .split = split, .size = size };
+    return .{ .design = design orelse return null, .page = page, .frame = frame, .list_frames = list_frames, .width = width, .watch = watching, .mcp = mcp, .split = split, .size = size };
 }
 
 fn fatal(io: Io, comptime format: []const u8, args: anytype) noreturn {
@@ -200,13 +214,19 @@ fn unknownFrame(io: Io, app: *App, path: []const u8) noreturn {
     var buf: [256]u8 = undefined;
     var w = Io.File.stderr().writerStreaming(io, &buf);
     w.interface.print("kann-was-show: the page \"{s}\" has no frame \"{s}\". Its frames:\n", .{ app.doc.pageName(app.doc.page), path }) catch {};
-    for (app.doc.shapes.items) |s| if (s.kind == .rect) {
-        w.interface.writeAll("  ") catch {};
-        writePath(&w.interface, app, s) catch {};
-        w.interface.writeAll("\n") catch {};
-    };
+    writeFrames(&w.interface, app, "  ") catch {};
     w.interface.flush() catch {};
     std.process.exit(1);
+}
+
+/// Writes the path of each frame on the page shown on a line of its own,
+/// after `indent`.
+fn writeFrames(w: *Io.Writer, app: *App, indent: []const u8) Io.Writer.Error!void {
+    for (app.doc.shapes.items) |s| if (s.kind == .rect) {
+        try w.writeAll(indent);
+        try writePath(w, app, s);
+        try w.writeAll("\n");
+    };
 }
 
 /// Writes the path `frameAt` finds `s` by.
@@ -781,6 +801,8 @@ test "the arguments are a design, a page and options, in any order" {
     try testing.expect(o.watch);
     try testing.expectEqual(null, parse(&.{"a.kw"}).?.page);
     try testing.expectEqual(null, parse(&.{"a.kw"}).?.frame);
+    try testing.expect(parse(&.{ "a.kw", "--list-frames", "Sign in" }).?.list_frames);
+    try testing.expect(!parse(&.{"a.kw"}).?.list_frames);
     try testing.expect(!parse(&.{"a.kw"}).?.watch);
     try testing.expect(parse(&.{ "--mcp", "a.kw" }).?.mcp);
     try testing.expect(!parse(&.{ "a.kw", "--watch" }).?.mcp);
@@ -926,6 +948,11 @@ test "a frame is drawn as the page shows it there, cut to where wrapped text put
     app.showPage(1);
     // Not what is on another page, is no frame or isn't there.
     for ([_][]const u8{ "other", "card/dot", "bar", "card/", "" }) |path| try testing.expectEqual(null, frameAt(&app, path));
+    // The paths it does have are listed, frames only.
+    var list: [64]u8 = undefined;
+    var w: Io.Writer = .fixed(&list);
+    try writeFrames(&w, &app, "");
+    try testing.expectEqualStrings("card\ncard/bar\nover\n", w.buffered());
     // Such a page is drawn whole.
     try testing.expectEqual(canvas.Rect{ .w = 400, .h = 400 }, try boxOf(gpa, &app, "other"));
 
