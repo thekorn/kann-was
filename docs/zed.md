@@ -10,11 +10,11 @@ The extension isn't in Zed's registry, so install it from your checkout as a dev
 2. In Zed, run **zed: install dev extension** from the command palette and pick `zig-out/zed-kannwas`. The first install downloads Zed's WebAssembly C compiler to build the grammar, which takes a few seconds.
 3. Open a `.kw` file. If Zed opened the project in Restricted Mode, choose **Trust and Continue**, because Restricted Mode doesn't start language servers.
 
-The staged extension reads the grammar from your checkout at the commit you staged, so it works without access to the private repository and with commits you haven't pushed. After pulling or changing the grammar, run `just zed-extension` again and then **zed: rebuild dev extension**. The highlight and outline queries in `editors/zed/languages` are linked, so changes to them need only the rebuild. After rebuilding `kannwas-lsp`, run **editor: restart language server**.
+The staged extension reads the grammar from your checkout at the commit you staged, so it works with commits you haven't pushed. After pulling or changing the grammar, run `just zed-extension` again and then **zed: rebuild dev extension**. The highlight and outline queries in `editors/zed/languages` are linked, so changes to them need only the rebuild. After rebuilding `kannwas-lsp`, run **editor: restart language server**.
 
 ## Configure the language server
 
-Zed looks for `kannwas-lsp` in the Zed setting `lsp.kannwas-lsp.binary.path`, then on the project's `PATH`, then in the project's `zig-out/bin`. In this repository the last one finds it after `zig build`. For designs elsewhere, put it on your `PATH`, for example with `nix profile install git+ssh://git@github.com/thekorn/kann-was`, or point the setting at it:
+Zed looks for `kannwas-lsp` in the Zed setting `lsp.kannwas-lsp.binary.path`, then on the project's `PATH`, then in the project's `zig-out/bin`. In this repository the last one finds it after `zig build`. For designs elsewhere, put it on your `PATH`, for example with `nix profile install github:thekorn/kann-was`, or point the setting at it:
 
 ```json
 {
