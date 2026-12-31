@@ -4,8 +4,14 @@
 const BLUE = "#2563eb",
   FILE = "Boarding Pass.kw",
   SHOW = `kann-was-cli terminal '${FILE}'`;
-// The camera looks at a point of the window, which is 1160 × 660.
-const FULL = { x: 580, y: 330, z: 1.5 },
+// Rex's window, 1160 × 660 or, in 9:16, 620 × 1000 with the design under the shell.
+const WW = P(1160, 620),
+  WH = P(660, 1000),
+  MX = WW / 2,
+  MY = WH / 2,
+  SIDE = P("right", "down");
+// The camera looks at a point of the window.
+const FULL = { x: MX, y: MY, z: P(1.5, 1.66) },
   cam = { ...FULL };
 const look = (to, at, duration = 0.65) =>
   tl.to(cam, { ...FULL, ...to, duration, ease: "power3.inOut" }, at);
@@ -37,12 +43,12 @@ camEl.append(
     ${["#ff6b60", "#f6b52e", "#52c22b"].map((c, i) => `<div class="light" style="left:${16.5 + i * 23}px;background:${c}"></div>`).join("")}
     ${at(G.sessions, "left:97px;top:14px;width:17px;height:17px")}
     <div id="tab"><i></i>${icon(G.shell)}<span></span></div>
-    ${at(G.eye, "left:1060px;top:14px;width:18px;height:18px")}${at(G.command, "left:1095px;top:14.5px;width:16px;height:16px")}${at(I.plus, "left:1128px;top:14px;width:18px;height:18px")}
+    ${at(G.eye, `left:${WW - 100}px;top:14px;width:18px;height:18px`)}${at(G.command, `left:${WW - 65}px;top:14.5px;width:16px;height:16px`)}${at(I.plus, `left:${WW - 32}px;top:14px;width:18px;height:18px`)}
   </div>`),
 );
 const win = $("#win");
 
-const ALL = { x: 8.5, y: 46.5, w: 1143.5, h: 605 },
+const ALL = { x: 8.5, y: 46.5, w: WW - 16.5, h: WH - 55 },
   GAP = 8.5;
 // Rex's layout once a new pane took `size` of `box` on one side: [new, old].
 function halves(box, side, size) {
@@ -71,16 +77,18 @@ const move = (p, to, start, duration = 0.62, ease = "back.out(1.15)") =>
 // Comes in from outside the window's edge on `side`.
 function enter(p, box, side, start, duration, ease) {
   const from = { ...box };
-  if (side === "right") from.x = 1175;
+  if (side === "right") from.x = WW + 15;
+  if (side === "down") from.y = WH + 15;
   if (side === "left") from.x = -box.w - 15;
   tl.set(p.box, from, start);
   move(p, box, start, duration, ease);
 }
-const AWAY = { ...ALL, x: 1300 };
+const AWAY = { ...ALL, x: 1300 },
+  OUT = P({ x: WW + 15 }, { y: WH + 15 }); // where the design's pane leaves to
 
-const [B1, A1] = halves(ALL, "right", 0.6),
+const [B1, A1] = halves(ALL, SIDE, 0.6),
   [C1, A2] = halves(A1, "left", 0.5),
-  [B2, D2] = halves(ALL, "right", 0.5);
+  [B2, D2] = halves(ALL, SIDE, 0.5);
 
 // The shell, which the agent runs in later.
 const shell = pane(
@@ -172,17 +180,17 @@ win.append(flying, palette);
 
 // ---- 1 · hook, 0 to 2.5 ---------------------------------------------------
 // The card is where the window opens from, and what is left of it later.
-const card = { x: 580, y: 330, s: 1, sx: 1, sy: 1, r: 8 };
+const card = { x: MX, y: MY, s: 1, sx: 1, sy: 1, r: 8 };
 const cardEl = el('<div id="card"><span>&gt;_</span></div>');
 over.append(cardEl);
 gsap.set("#s2", { visibility: "visible" });
 const words = $$("#hook .w");
 {
   const line = words[0].offsetWidth + 62 + words[1].offsetWidth,
-    left = (W - line - 100 - 340) / 2;
+    left = (W - line - P(100 + 340, 0)) / 2;
   gsap.set(words, { left: (i) => left + (i === 1 ? words[0].offsetWidth + 62 : 0) });
-  gsap.set(words, { top: (i) => (i < 2 ? 268 : 528) });
-  card.x = (left + line + 100 + 170 - 90) / 1.5;
+  gsap.set(words, { top: (i) => (i < 2 ? P(268, 330) : P(528, 590)) });
+  if (!V) card.x = (left + line + 100 + 170 - 90) / 1.5;
 }
 words.forEach((w, i) => {
   const start = 0.02 + i * 0.3;
@@ -198,7 +206,7 @@ card.y = -200;
 tl.fromTo(
   card,
   { y: -200, sx: 0.85, sy: 1.25 },
-  { y: 330, duration: 0.24, ease: "power2.in", immediateRender: false },
+  { y: P(330, 624), duration: 0.24, ease: "power2.in", immediateRender: false },
   0.7,
 );
 const squash = (start) =>
@@ -221,31 +229,38 @@ tl.to(words, { x: 46, duration: 0.2, ease: "power2.out" }, 1.72).to(
   { x: -1900, duration: 0.42, ease: "power3.in", stagger: 0.03 },
   1.92,
 );
-tl.to(card, { x: 580, r: 0, duration: 0.5, ease: "power3.inOut" }, 1.96);
+tl.to(card, { x: MX, y: MY, r: 0, duration: 0.5, ease: "power3.inOut" }, 1.96);
 
 // ---- 2 · show it, 2.5 to 6.25 --------------------------------------------
 tl.to(st, { open: 1, duration: 0.6, ease: "back.out(1.3)" }, 2.5);
-look({ x: 222, y: 126, z: 4 }, 2.85);
-look({ z: 1.52 }, 4.3);
+look(P({ x: 222, y: 126, z: 4 }, { x: 176, y: 180, z: 3.1 }), 2.85);
+look({ z: P(1.52, 1.68) }, 4.3);
 tl.to(st, { drawn1: 1, duration: 0.42, ease: "power1.inOut" }, 4.58);
-tl.to(st, { scroll: 14, duration: 0.08 }, 4.96);
-tl.to(cam, { z: 1.57, duration: 1.1, ease: "sine.inOut" }, 5);
-sticker("Show it.", 1000, 420, -6, 230, 5, 6.02);
-tl.to(st, { scroll: 640, duration: 0.3, ease: "power2.in" }, 6.12).set(st, { scroll: 0 }, 6.43);
+if (!V) tl.to(st, { scroll: 14, duration: 0.08 }, 4.96); // the taller window has room
+tl.to(cam, { z: P(1.57, 1.71), duration: 1.1, ease: "sine.inOut" }, 5);
+sticker("Show it.", ...P([1000, 420, -6, 230], [150, 1320, -6, 210]), 5, 6.02);
+tl.to(st, { scroll: P(640, 830), duration: 0.3, ease: "power2.in" }, 6.12).set(
+  st,
+  { scroll: 0 },
+  6.43,
+);
 
 // ---- 3 · split it, 6.25 to 12.5 ------------------------------------------
-look({ x: 270, y: 142, z: 3.45 }, 6.1);
+look(P({ x: 270, y: 142, z: 3.45 }, { x: 200, y: 180, z: 2.7 }), 6.1);
+// In 9:16 the camera follows a long command to its end.
+const along = (x, start, duration) => V && tl.to(cam, { x, duration, ease: "sine.inOut" }, start);
+along(302, 6.9, 0.95);
 look({}, 7.98);
-enter(show2, B1, "right", 8.125);
+enter(show2, B1, SIDE, 8.125);
 move(shell, A1, 8.125);
 tl.to(st, { drawn2: 1, duration: 0.3, ease: "power1.inOut" }, 8.45);
-sticker("Split it.", 70, 800, -6, 190, 8.75, 9.75);
+sticker("Split it.", ...P([70, 800, -6, 190], [90, 520, -6, 190]), 8.75, 9.75);
 // Then on every side in turn.
 const SIDES = [
-  [10, "left"],
-  [10.625, "up"],
-  [11.25, "down"],
-  [11.875, "right"],
+  [10, P("left", "up")],
+  [10.625, P("up", "left")],
+  [11.25, P("down", "right")],
+  [11.875, SIDE],
 ];
 for (const [start, side] of SIDES) {
   const [b, a] = halves(ALL, side, 0.6);
@@ -270,19 +285,21 @@ for (const [start] of SIDES)
 tl.to(pill, { scale: 0, duration: 0.22, ease: "back.in(2)" }, 12.35);
 
 // ---- 4 · edit it, 12.5 to 16.25 ------------------------------------------
-look({ x: 246, y: 140, z: 3.7 }, 12.3);
-look({ x: 790, y: 320, z: 1.8 }, 13.72);
+look(P({ x: 246, y: 140, z: 3.7 }, { x: 176, y: 195, z: 3.1 }), 12.3);
+const CLOSE = P(1.8, 2);
+look({ ...P({ x: 790, y: 320 }, { x: 263, y: 738 }), z: CLOSE }, 13.72);
 tl.to(st, { blue: 1200, duration: 0.6, ease: "power2.out" }, 14.375);
 const pulse = (start) =>
   tl
-    .to(cam, { z: 1.84, duration: 0.09, ease: "power2.out" }, start)
-    .to(cam, { z: 1.8, duration: 0.6, ease: "elastic.out(1.2,.4)" }, start + 0.09);
+    .to(cam, { z: CLOSE + 0.04, duration: 0.09, ease: "power2.out" }, start)
+    .to(cam, { z: CLOSE, duration: 0.6, ease: "elastic.out(1.2,.4)" }, start + 0.09);
 pulse(14.375);
 look({}, 14.98, 0.6);
-sticker("Edit it.", 70, 800, -5, 210, 15.3125, 16.2);
+sticker("Edit it.", ...P([70, 800, -5, 210], [90, 520, -5, 210]), 15.3125, 16.2);
 
 // ---- 5 · frame it, 16.25 to 20 -------------------------------------------
-look({ x: 246, y: 150, z: 3.7 }, 16.05);
+look(P({ x: 246, y: 150, z: 3.7 }, { x: 207, y: 200, z: 2.6 }), 16.05);
+along(400, 16.6, 0.75);
 look({}, 17.35);
 enter(show3, C1, "left", 17.5);
 move(shell, A2, 17.5);
@@ -304,17 +321,17 @@ tl.to(show3.box, { y: C1.y + 7, duration: 0.07 }, 18.125).to(
   { y: C1.y, duration: 0.45, ease: "elastic.out(1.2,.4)" },
   18.2,
 );
-sticker("Frame it.", 590, 820, -5, 190, 18.75, 19.8);
-tl.to(cam, { z: 1.54, duration: 1.1, ease: "sine.inOut" }, 18.8);
+sticker("Frame it.", ...P([590, 820, -5, 190], [330, 640, -5, 170]), 18.75, 19.8);
+tl.to(cam, { z: P(1.54, 1.7), duration: 1.1, ease: "sine.inOut" }, 18.8);
 
 // ---- 6 · ask for it, 20 to 29.375 -----------------------------------------
 // The panes close, and the design opens again for agents.
 move(show3, { x: -C1.w - 20 }, 19.95, 0.35, "power3.in");
-move(show2, { x: 1175 }, 19.95, 0.35, "power3.in");
+move(show2, OUT, 19.95, 0.35, "power3.in");
 move(shell, ALL, 19.98, 0.4, "power3.inOut");
-look({ x: 292, y: 142, z: 3.2 }, 19.9);
-look({ x: 800, y: 500, z: 2.1 }, 21.15);
-enter(show2, B1, "right", 21.25, 0.55);
+look(P({ x: 292, y: 142, z: 3.2 }, { x: 332, y: 195, z: 2.6 }), 19.9);
+look(P({ x: 800, y: 500, z: 2.1 }, { x: 300, y: 839, z: 2.1 }), 21.15);
+enter(show2, B1, SIDE, 21.25, 0.55);
 move(shell, A1, 21.25, 0.55);
 
 const agent = $("#agent");
@@ -356,33 +373,34 @@ const ASKS = [
   { a: 22.5, b: 23.25, run: 23.4375, words: "Make it sunny yellow" },
   { a: 25.45, b: 26.4, run: 26.5625, words: "Upgrade Mr. Jackson to First, seat 1A" },
 ];
-look({ x: 226, y: 130, z: 3.6 }, 22);
-look({ x: 592, y: 322, z: 1.6 }, 23.5);
+look(P({ x: 226, y: 130, z: 3.6 }, { x: 180, y: 210, z: 3.1 }), 22);
+const CHATTING = P(1.6, 1.7);
+look({ ...P({ x: 592, y: 322 }, {}), z: CHATTING }, 23.5);
 tl.to(st, { yellow: 1200, duration: 0.65, ease: "power2.out" }, 24.375);
-tl.to(cam, { z: 1.64, duration: 0.09, ease: "power2.out" }, 24.375).to(
+tl.to(cam, { z: CHATTING + 0.04, duration: 0.09, ease: "power2.out" }, 24.375).to(
   cam,
-  { z: 1.6, duration: 0.6, ease: "elastic.out(1.2,.4)" },
+  { z: CHATTING, duration: 0.6, ease: "elastic.out(1.2,.4)" },
   24.465,
 );
-look({ x: 226, y: 175, z: 3.6 }, 24.95);
-look({ x: 905, y: 330, z: 3.1 }, 26.55);
-tl.to(cam, { z: 3.25, duration: 0.8, ease: "sine.inOut" }, 27.2);
+look(P({ x: 226, y: 175, z: 3.6 }, { x: 180, y: 270, z: 3.1 }), 24.95);
+look(P({ x: 905, y: 330, z: 3.1 }, { x: 370, y: 700, z: 3.4 }), 26.55);
+tl.to(cam, { z: P(3.25, 3.55), duration: 0.8, ease: "sine.inOut" }, 27.2);
 look({}, 27.95);
 upgradeAt(yellow, 27.1875, 28.6);
-sticker("Ask for it.", 70, 810, -5, 180, 28.125, 29.2);
+sticker("Ask for it.", ...P([70, 810, -5, 180], [90, 1350, -5, 180]), 28.125, 29.2);
 
 // ---- 7 · open it, 29.375 to 33.75 -----------------------------------------
 move(shell, { x: -A1.w - 20 }, 29.2, 0.35, "power3.in");
-move(show2, { x: 1175 }, 29.2, 0.35, "power3.in");
-tl.set(files.box, { ...ALL, y: 680 }, 29.3);
+move(show2, OUT, 29.2, 0.35, "power3.in");
+tl.set(files.box, { ...ALL, y: WH + 20 }, 29.3);
 move(files, ALL, 29.375, 0.5, "back.out(1.1)");
-look({ x: 262, y: 160, z: 2.8 }, 29.4);
+look(P({ x: 262, y: 160, z: 2.8 }, { x: 222, y: 230, z: 2.4 }), 29.4);
 tl.to(st, { row: 1, duration: 0.12, ease: "power2.out" }, 30).to(
   st,
   { row: 0, duration: 0.12, ease: "power2.out" },
   30.3125,
 );
-look({ x: 458, y: 214, z: 2.12 }, 30.35, 0.55);
+look(P({ x: 458, y: 214, z: 2.12 }, { x: 302, y: 235, z: 2.1 }), 30.35, 0.55);
 gsap.set(palette, { visibility: "hidden" });
 show(palette, 30.625, 31.7);
 ft(
@@ -398,9 +416,9 @@ tl.to("#hit", { scale: 0.96, duration: 0.07 }, 31.5).to(
   31.56,
 );
 look({}, 31.45);
-enter(show2, B2, "right", 31.5625);
+enter(show2, B2, SIDE, 31.5625);
 move(files, D2, 31.5625);
-sticker("Open it.", 70, 800, -5, 200, 32.1875, 33.4);
+sticker("Open it.", ...P([70, 800, -5, 200], [90, 560, -5, 200]), 32.1875, 33.4);
 
 // ---- 8 · quit, and it comes back, 33.75 to 38.4 ----------------------------
 const keys = $("#keys");
@@ -420,17 +438,18 @@ $$(".cap").forEach((c, i) => {
 });
 tl.to(st, { open: 0, duration: 0.34, ease: "power3.in" }, 34.0625);
 squash(34.4);
-const cur = { x: 900, y: 760, s: 1 },
+const cur = { x: P(900, 540), y: P(760, 950), s: 1 },
   curEl = el(`<div class="cursor">${cursorSvg}</div>`),
   ring = el('<div class="ring" style="border-color:#000"></div>');
 over.append(ring, curEl);
-tl.to(cur, { x: 610, y: 362, duration: 0.42, ease: "power3.out" }, 34.5);
+const CLICK = { x: MX + 30, y: MY + 32 };
+tl.to(cur, { ...CLICK, duration: 0.42, ease: "power3.out" }, 34.5);
 tl.to(cur, { s: 0.8, duration: 0.06 }, 34.94).to(
   cur,
   { s: 1, duration: 0.25, ease: "back.out(3)" },
   35,
 );
-gsap.set(ring, { x: 610, y: 362 });
+gsap.set(ring, CLICK);
 tl.fromTo(
   ring,
   { scale: 0.2, opacity: 1 },
@@ -443,9 +462,9 @@ tl.to(card, { sx: 0.86, sy: 0.86, duration: 0.08 }, 34.94).to(
   35.02,
 );
 tl.to(st, { open: 1, duration: 0.6, ease: "back.out(1.3)" }, 35.06);
-tl.to(cur, { x: 1000, y: 800, duration: 0.6, ease: "power2.in" }, 35.2);
-sticker("It’s back.", 70, 800, -5, 190, 35.9375, 37.9);
-tl.to(cam, { z: 1.56, duration: 2.4, ease: "sine.inOut" }, 35.9);
+tl.to(cur, { x: P(1000, 560), y: P(800, 1150), duration: 0.6, ease: "power2.in" }, 35.2);
+sticker("It’s back.", ...P([70, 800, -5, 190], [90, 560, -5, 190]), 35.9375, 37.9);
+tl.to(cam, { z: P(1.56, 1.72), duration: 2.4, ease: "sine.inOut" }, 35.9);
 
 // ---- the logo, 38.75 to 42.5 -----------------------------------------------
 logo(38.75, "www.kann-was.design");
@@ -456,7 +475,7 @@ tl.set({}, {}, 42.5);
 // `b` and run at `run`. `up` brings back an earlier one with the arrow key.
 const hex = (code, color) => ({ s: code, css: `background:${color}` });
 const SCREENS = [
-  { at: 0, cmds: [{ a: 3.32, b: 4.2, run: 4.375, parts: [SHOW], rows: 39 }] },
+  { at: 0, cmds: [{ a: 3.32, b: 4.2, run: 4.375, parts: [SHOW], rows: P(39, 43) }] },
   {
     at: 6.43,
     cmds: [
@@ -483,12 +502,12 @@ const SCREENS = [
         a: 20.7,
         b: 21,
         run: 21.25,
-        parts: [`${SHOW} --split right --size 0.6`, " --mcp"],
+        parts: [`${SHOW} --split ${SIDE} --size 0.6`, " --mcp"],
       },
     ],
   },
 ];
-const sideAt = (t) => SIDES.findLast(([start]) => t >= start - 0.05)?.[1] ?? "right";
+const sideAt = (t) => SIDES.findLast(([start]) => t >= start - 0.05)?.[1] ?? SIDE;
 const typedPart = (parts, n) => {
   let out = "";
   for (const p of parts) {
@@ -565,17 +584,16 @@ function apply(t) {
     over.style.transform = `translate(${W / 2 - cam.x * cam.z}px, ${H / 2 - cam.y * cam.z}px) scale(${cam.z})`;
   // The window opens from the card, which turns into it.
   const p = Math.min(1, st.open),
-    w = mix(226, 1160, p),
-    h = mix(226, 660, p),
+    w = mix(226, WW, p),
+    h = mix(226, WH, p),
     r = mix(50, 15, p);
-  win.style.clipPath =
-    p < 1 ? `inset(${(660 - h) / 2}px ${(1160 - w) / 2}px round ${r}px)` : "none";
+  win.style.clipPath = p < 1 ? `inset(${(WH - h) / 2}px ${(WW - w) / 2}px round ${r}px)` : "none";
   win.style.visibility = shade.style.visibility = p > 0 ? "visible" : "hidden";
   const over1 = 1 + Math.max(0, st.open - 1) * 0.3;
   win.style.transform =
     shade.style.transform = `scale(${over1 * mix(card.sx, 1, p)}, ${over1 * mix(card.sy, 1, p)})`;
   Object.assign(shade.style, {
-    inset: `${(660 - h) / 2}px ${(1160 - w) / 2}px`,
+    inset: `${(WH - h) / 2}px ${(WW - w) / 2}px`,
     borderRadius: `${r}px`,
   });
   Object.assign(cardEl.style, {
@@ -593,7 +611,7 @@ function apply(t) {
 
   for (const q of panes) {
     const b = q.box,
-      gone = b.x > 1165 || b.x + b.w < -5 || b.y > 665;
+      gone = b.x > WW + 5 || b.x + b.w < -5 || b.y > WH + 5;
     q.e.style.display = gone ? "none" : "block";
     Object.assign(q.e.style, {
       left: `${b.x}px`,

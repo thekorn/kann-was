@@ -368,9 +368,32 @@
         height: 104px;
         stroke-width: 2.4;
       }
+
+      /* 9:16, rex.html?vertical */
+      .v #cam {
+        width: 620px;
+        height: 1000px;
+      }
+      .v #palette {
+        left: 145px;
+      }
+      .v #soon {
+        font-size: 86px;
+      }
+      .v #pill {
+        left: 540px;
+        top: 1425px;
+      }
+      .v #keys {
+        left: 540px;
+        top: 1180px;
+      }
     </style>
   </head>
   <body>
+    <script>
+      if (new URLSearchParams(location.search).has("vertical")) document.body.className = "v";
+    </script>
     <div id="film">
       <div class="scene" id="s2">
         <div class="cam" id="cam"></div>
