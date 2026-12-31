@@ -46,4 +46,36 @@ Scripts and key bindings can open the block too. `path` must be absolute, and `p
 rex block new design.kann-was.show '{"path": "/path/to/design.kw", "page": "Sign in"}'
 ```
 
-If the design can't be opened, the block says why, and Enter tries again. Rex's file browser still opens a `.kw` file as text, because Rex goes by a file's media type and has none for designs.
+If the design can't be opened, the block says why, and Enter tries again.
+
+### From Rex's file browser
+
+Enter in Rex's file browser opens a `.kw` file as text, because Rex goes by a file's media type and has none for designs. This action opens the selected design in a block on the right instead. Add it to `init.lua` too, inside the `if` above:
+
+```lua
+rex.action{
+  name = "open_design",
+  title = "Open Design in kann-was",
+  description = "Shows the design that is selected in the file browser.",
+  run = function(ctx)
+    local browser = ctx.block_id and rex.block(ctx.block_id, "com.superlogical.fs")
+    local selected = browser and browser:selected{}
+    if not selected then error("Go to a file browser first.", 0) end
+    local file = (selected.items or {})[1]
+    local kind = file and file.kind ~= "directory" and file.name:lower():match("%.(%w+)$")
+    if kind ~= "kw" and kind ~= "kannwas" and kind ~= "fig" then
+      error("Select a design first.", 0)
+    end
+    local _, err = rex.session.new_split{
+      anchor_id = ctx.block_id,
+      direction = "horizontal",
+      side = "after",
+      focus = true,
+      layout = rex.layout.block{ flavor = "design.kann-was.show", options = { path = file.path } },
+    }
+    if err then error(err, 0) end
+  end,
+}
+```
+
+Run it from the command palette while the file browser has the focus, or bind a key to it, such as `rex.bind("ctrl+shift+o", "open_design")`.
