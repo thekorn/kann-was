@@ -20,13 +20,17 @@ pub fn build(b: *std.Build) void {
     });
     // Its static library links Security and CoreFoundation itself, and in the
     // Nix sandbox Zig searches no framework paths for a static library, so
-    // hand it the SDK's (Nix sets SDKROOT; elsewhere ask xcrun).
+    // hand it the SDK's (Nix sets SDKROOT; elsewhere ask xcrun). It links iconv
+    // too, and Zig searches no library paths when the target names a macOS
+    // version, as `just mac-app` does.
     if (target.result.os.tag == .macos) {
         const sdk = b.graph.environ_map.get("SDKROOT") orelse
             std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result);
-        if (sdk) |path| git2_dep.artifact("git2").root_module.addSystemFrameworkPath(.{
-            .cwd_relative = b.pathJoin(&.{ path, "System/Library/Frameworks" }),
-        });
+        if (sdk) |path| {
+            const module = git2_dep.artifact("git2").root_module;
+            module.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ path, "System/Library/Frameworks" }) });
+            module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ path, "usr/lib" }) });
+        }
     }
     const git2 = git2_dep.module("git2");
     const imports: []const std.Build.Module.Import = &.{
