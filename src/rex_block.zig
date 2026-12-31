@@ -290,7 +290,7 @@ const Plugin = struct {
                     var size: [4]u16 = undefined;
                     for (&size, 0..) |*s, i| s.* = std.math.lossyCast(u16, std.mem.readInt(u32, part[4 * i ..][0..4], .big));
                     t.size = .{ .col = size[0], .row = size[1], .xpixel = size[0] *| size[2], .ypixel = size[1] *| size[3] };
-                    if (t.child) |child| _ = c.ioctl(child.pty, set_window_size, &t.size);
+                    if (t.child) |child| child.resize(t.size);
                 },
                 // Who typed it, and whether anyone looks at the block.
                 else => {},
@@ -362,13 +362,13 @@ const Terminal = struct {
 const set_window_size: c_int = if (builtin.os.tag.isDarwin()) @bitCast(@as(c_uint, 0x80087467)) else posix.T.IOCSWINSZ;
 
 /// A program in a terminal of its own.
-const Child = struct {
+pub const Child = struct {
     pid: c.pid_t,
     pty: posix.fd_t,
 
     extern "c" fn forkpty(pty: *c_int, name: ?[*:0]u8, mode: ?*const posix.termios, size: ?*const posix.winsize) c.pid_t;
 
-    fn start(argv: [:null]const ?[*:0]const u8, size: posix.winsize) !Child {
+    pub fn start(argv: [:null]const ?[*:0]const u8, size: posix.winsize) !Child {
         var pty: c_int = undefined;
         const pid = forkpty(&pty, null, null, &size);
         if (pid < 0) return error.SystemResources;
@@ -382,9 +382,13 @@ const Child = struct {
         return .{ .pid = pid, .pty = pty };
     }
 
+    pub fn resize(child: Child, size: posix.winsize) void {
+        _ = c.ioctl(child.pty, set_window_size, &size);
+    }
+
     /// Ends it as closing a terminal does, if it still runs. Returns its exit
     /// code, or null when a signal ended it.
-    fn stop(child: Child) ?u8 {
+    pub fn stop(child: Child) ?u8 {
         // No program is left to write to it.
         _ = c.kill(child.pid, .HUP);
         _ = c.close(child.pty);
@@ -400,7 +404,7 @@ fn keepFromChildren(fd: posix.fd_t) void {
     _ = c.fcntl(fd, posix.F.SETFD, @as(c_int, posix.FD_CLOEXEC));
 }
 
-fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
+pub fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
     var rest = bytes;
     while (rest.len > 0) {
         const n = c.write(fd, rest.ptr, rest.len);

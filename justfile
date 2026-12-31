@@ -42,6 +42,12 @@ mac-app:
 bench design *args:
     LD_LIBRARY_PATH="${KANN_WAS_LIBRARY_PATH:-}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" zig build bench -Doptimize=ReleaseFast -- {{ design }} {{ args }}
 
+# Time how long kann-was-cli takes to show a design in Rex, passing options on, such as --json before.json or --compare before.json; without a terminal it runs in a session of Rex's server
+[no-exit-message, positional-arguments]
+bench-terminal *args:
+    @zig build bench-terminal -Doptimize=ReleaseFast
+    @zig-out/bin/kann-was-bench-terminal "$@"
+
 # Build the web editor and serve it at http://localhost:<port>
 run-web port="8000":
     zig build web

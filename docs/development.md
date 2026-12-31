@@ -12,6 +12,7 @@ just run-app examples/components.kw      # start it on a design
 just run-web                             # build and serve the web editor
 just coverage                            # run the tests and report coverage
 just bench design.kw                     # time the canvas panning and zooming it
+just bench-terminal design.kw            # time kann-was-cli showing it in Rex
 ```
 
 `just run-app` builds the editor optimized (ReleaseFast), as large designs need; `KANN_WAS_OPTIMIZE=Debug just run-app` builds it for debugging.
@@ -73,6 +74,20 @@ KANN_WAS_DEVTOOLS=1 just run-app design.kw
 ```
 
 It shows the frame rate and a timeline of the last 90 frames. A frame's time runs from when the editor starts building it to when it has painted it. Frames within the 60 FPS budget of 1000/60 ms are green, and longer ones are red, reaching past the line halfway up. The frame rate is 1000 divided by the average time of the last 30 frames, so higher is better, and the time the editor waits for input between frames never counts against it. Drag the overlay anywhere in the window, and it stays where you drop it until the editor closes. Pressing it only moves it, and the wheel scrolls what is under it.
+
+## Timing the terminal
+
+`just bench-terminal design.kw` times how long `kann-was-cli terminal` takes to show a page in [Rex](terminal.md). It runs the real program and measures from what causes a picture until the terminal has it: starting the command, saving the design, turning a page, resizing the window or an agent's change over MCP. It works on a copy, so the design stays as it is. Run it in Rex or another terminal that draws pictures; anywhere else, such as in a script, it opens a session in Rex's server, which needs `rex` on the `PATH` but no window.
+
+To see what a change brings, keep the numbers from before it and compare:
+
+```sh
+just bench-terminal design.kw --json before.json       # on the old code
+just bench-terminal design.kw --compare before.json    # on the new code
+just bench-terminal design.kw --only save --runs 100   # one scenario, more often
+```
+
+`--cli` times another build of `kann-was-cli`, and `--cells` and `--cell` set the terminal's size. Times vary with what else the machine does, so compare runs from the same machine and look at the median. How long Rex's app then takes to put the picture on the display isn't measured.
 
 ## Test coverage
 

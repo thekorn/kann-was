@@ -107,13 +107,13 @@ fn zoomGesture(cv: *canvas.Canvas, center: canvas.Vec2, i: usize, n: usize) void
     cv.zoomAt(center, if (i < n / 2) 1.02 else 1.0 / 1.02);
 }
 
-const Stat = struct {
+pub const Stat = struct {
     median: f64,
     p95: f64,
     max: f64,
     mean: f64,
 
-    fn of(v: []f64) Stat {
+    pub fn of(v: []f64) Stat {
         std.mem.sort(f64, v, {}, std.sort.asc(f64));
         var sum: f64 = 0;
         for (v) |x| sum += x;

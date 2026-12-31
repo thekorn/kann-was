@@ -124,6 +124,20 @@ pub fn build(b: *std.Build) void {
     bench.addPassthruArgs();
     b.step("bench", "Time canvas frames while panning and zooming (-- design.kw [--render] [--json FILE] [--compare FILE])").dependOn(&bench.step);
 
+    // How long kann-was-cli takes to show a page in Rex:
+    // `just bench-terminal design.kw`.
+    const bench_terminal = b.addExecutable(.{
+        .name = "kann-was-bench-terminal",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/terminal_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = imports,
+        }),
+    });
+    const bench_terminal_step = b.step("bench-terminal", "Build the terminal benchmark, and the kann-was-cli it times, into zig-out/bin/");
+    for ([_]*std.Build.Step.Compile{ cli, bench_terminal }) |tool| bench_terminal_step.dependOn(&b.addInstallArtifact(tool, .{}).step);
+
     // The web editor: the document and canvas logic compiled to WebAssembly,
     // next to the JavaScript UI and WebGL renderer in web/. It is part of the
     // install step, so `zig build` catches a broken web build too. Serve
