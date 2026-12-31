@@ -3,6 +3,8 @@
 # Add project words with `codebook-lsp add <word>` or the editor's code action.
 
 words = [
+    "SDK's",
+    "SDKROOT",
     "aaaa",
     "activedescendant",
     "apos",
@@ -89,6 +91,7 @@ words = [
     "lcov",
     "ldflags",
     "lfs",
+    "libcharset",
     "libghostty",
     "libgit",
     "libiconv",
@@ -137,6 +140,8 @@ words = [
     "std's",
     "superlogical",
     "svgo",
+    "tapi",
+    "tbd",
     "texel",
     "textconv",
     "textformat",
@@ -159,6 +164,7 @@ words = [
     "wordmark",
     "workerd",
     "xattr",
+    "xcrun",
     "xyz",
     "yuv",
     "zcov",

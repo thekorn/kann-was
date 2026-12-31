@@ -4,6 +4,7 @@
   stdenv,
   zig,
   makeBinaryWrapper,
+  writeTextDir,
   gtk4,
   glib,
   libGL,
@@ -19,6 +20,19 @@ let
     libGL
     libx11
   ];
+
+  macosLibiconv = writeTextDir "lib/libiconv.tbd" ''
+    --- !tapi-tbd
+    tbd-version: 4
+    targets: [ x86_64-macos, arm64-macos ]
+    install-name: '/usr/lib/libiconv.2.dylib'
+    current-version: 7
+    compatibility-version: 7
+    exports:
+      - targets: [ x86_64-macos, arm64-macos ]
+        symbols: [ _iconv, _iconv_close, _iconv_open ]
+    ...
+  '';
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "kann-was";
@@ -51,6 +65,14 @@ stdenv.mkDerivation (finalAttrs: {
 
   postConfigure = ''
     ln -s ${finalAttrs.zigDeps} "$ZIG_GLOBAL_CACHE_DIR/p"
+  '';
+
+  # Zig's Mach-O linker crashes, at random, while it reads nixpkgs' libiconv
+  # dylib, which re-exports libcharset. libgit2 needs only iconv_open, iconv
+  # and iconv_close, so link them from macOS's own libiconv through a stub,
+  # as a build outside Nix does.
+  preBuild = lib.optionalString stdenv.hostPlatform.isDarwin ''
+    export NIX_LDFLAGS="-L${macosLibiconv}/lib $NIX_LDFLAGS"
   '';
 
   postFixup = lib.optionalString (runtimeLibraries != [ ]) ''

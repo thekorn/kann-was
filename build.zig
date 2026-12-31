@@ -14,10 +14,21 @@ pub fn build(b: *std.Build) void {
     }).module("nanoui");
     // libgit2, for the Changes panel: designs are tracked in git without
     // the git command. Only local repository work, no network.
-    const git2 = b.dependency("libgit2", .{
+    const git2_dep = b.dependency("libgit2", .{
         .target = target,
         .optimize = optimize,
-    }).module("git2");
+    });
+    // Its static library links Security and CoreFoundation itself, and in the
+    // Nix sandbox Zig searches no framework paths for a static library, so
+    // hand it the SDK's (Nix sets SDKROOT; elsewhere ask xcrun).
+    if (target.result.os.tag == .macos) {
+        const sdk = b.graph.environ_map.get("SDKROOT") orelse
+            std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result);
+        if (sdk) |path| git2_dep.artifact("git2").root_module.addSystemFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ path, "System/Library/Frameworks" }),
+        });
+    }
+    const git2 = git2_dep.module("git2");
     const imports: []const std.Build.Module.Import = &.{
         .{ .name = "nanoui", .module = nanoui },
         .{ .name = "git2", .module = git2 },
