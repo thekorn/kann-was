@@ -256,6 +256,12 @@ test "shadows and text past a layer's box are in its export, and frosted glass o
     try expectPixel(shadow, middle, 40, .{ 255, 255, 255, 255 });
     try expectPixel(shadow, middle, 92, .{ 0, 0, 0, 255 });
 
+    // A sharp corner's tip is 31.6 above the box, more than its stroke is wide.
+    const peak = try doc.insert(.{ .id = 0, .kind = .vector, .name = "", .x = 100, .y = 300, .w = 60, .h = 90, .path = "M0 1L0.5 0L1 1", .stroke = .hex(0x000000), .stroke_width = 20 });
+    const tip = try exported(&doc, peak, 1);
+    defer tip.deinit(gpa);
+    try testing.expect(tip.pixels().height >= 124 and tip.pixels().height <= 126);
+
     const words = try exported(&doc, line, 2);
     defer words.deinit(gpa);
     try testing.expect(words.pixels().width > 200);

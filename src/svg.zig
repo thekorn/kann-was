@@ -455,7 +455,7 @@ fn writeShadow(w: *Writer, s: Shape, id: usize) Writer.Error!void {
     }
     if (s.shadow_blur > 0) {
         // Room for all of the blur.
-        const pad = 2 * s.shadow_blur + s.stroke_width;
+        const pad = 2 * s.shadow_blur + s.strokeReach();
         try w.print("<filter id=\"shadow-{d}\" filterUnits=\"userSpaceOnUse\"", .{id});
         try writeAttr(w, "x", cast.x - pad);
         try writeAttr(w, "y", cast.y - pad);

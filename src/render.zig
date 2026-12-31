@@ -1032,15 +1032,15 @@ const Painter = struct {
         // Its edges snapped apart, the box could change size by a pixel
         // from frame to frame as it moves (`shown` below).
         const sb = if (p.rough) upright(p.view.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h })) else p.screenBox(s);
-        // Room for a centered stroke and the shadow, in points.
-        const half = if (stroke) s.stroke_width * z / 2 else 0;
-        const spread = if (shadowed) s.shadow_blur * z + half else 0;
+        // Room for the stroke and the shadow, in points.
+        const line = if (stroke) s.strokeReach() * z else 0;
+        const spread = if (shadowed) s.shadow_blur * z + line else 0;
         const sx = s.shadow_x * z;
         const sy = s.shadow_y * z;
-        const x0 = @min(-half, if (shadowed) sx - spread else 0) - 1;
-        const y0 = @min(-half, if (shadowed) sy - spread else 0) - 1;
-        const x1 = @max(sb.w + half, if (shadowed) sb.w + sx + spread else 0) + 1;
-        const y1 = @max(sb.h + half, if (shadowed) sb.h + sy + spread else 0) + 1;
+        const x0 = @min(-line, if (shadowed) sx - spread else 0) - 1;
+        const y0 = @min(-line, if (shadowed) sy - spread else 0) - 1;
+        const x1 = @max(sb.w + line, if (shadowed) sb.w + sx + spread else 0) + 1;
+        const y1 = @max(sb.h + line, if (shadowed) sb.h + sy + spread else 0) + 1;
         const whole: ui.Rect = .{ .x = sb.x + x0, .y = sb.y + y0, .w = x1 - x0, .h = y1 - y0 };
         const in_view = intersect(whole, p.visible);
         if (in_view.w <= 0 or in_view.h <= 0) return;
@@ -1771,6 +1771,29 @@ test "an ellipse keeps its outline under a gradient, a fade and its stroke, and 
     try testing.expect(near(pixel(shot, sc, 252, 32), 0x0000FF));
     try testing.expect(near(pixel(shot, sc, 270, 25), 0xFFFFFF));
     try testing.expect(near(pixel(shot, sc, 270, 75), 0xFFFFFF));
+}
+
+test "a vector's sharp corner reaches past its box to its tip" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 200;
+    doc.height = 200;
+    doc.background = .hex(0xFFFFFF);
+    // Its top corner is 2 atan(1/3) wide, so the stroke's tip is 5 × √10,
+    // 15.8, above the box.
+    _ = try doc.insert(.{ .id = 0, .kind = .vector, .name = "", .x = 70, .y = 60, .w = 60, .h = 90, .path = "M0 1L0.5 0L1 1", .stroke = .hex(0x000000), .stroke_width = 10 });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 200, .height = 200 });
+    defer t.deinit();
+    t.settle(0.1);
+    const shot = try t.render(gpa);
+    defer shot.deinit(gpa);
+    try testing.expect(near(pixel(shot, t.scale, 100, 48), 0x000000));
+    try testing.expect(near(pixel(shot, t.scale, 100, 42), 0xFFFFFF));
 }
 
 test "a frame's backdrop blur blurs what lies under it, and only there, fading as its fill does" {
