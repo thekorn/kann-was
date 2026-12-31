@@ -33,7 +33,8 @@ const usage =
     \\  --width COLUMNS    draw the page this wide, however tall that makes it,
     \\                     instead of fitting all of it in the window
     \\  --watch            keep the page on the screen and draw it again whenever
-    \\                     the design or a file it imports changes, until Ctrl+C
+    \\                     the design or a file it imports changes, until Ctrl+C;
+    \\                     the left and right arrow keys switch pages
     \\  --mcp              like --watch, and let agents read and change the design
     \\                     over MCP meanwhile; they connect with kann-was-mcp
     \\  --split DIRECTION  watch the page in a new Rex pane instead of this one:
@@ -303,7 +304,8 @@ const PageView = struct {
 /// Shows the page until Ctrl+C, and draws it again when the window or a file
 /// it comes from changes. `files` is the `stamp` the design was opened at.
 /// While it can't be drawn, as when a save broke it, the page drawn last
-/// stays, with the reason under it.
+/// stays, with the reason under it. The left and right arrow keys switch
+/// pages.
 ///
 /// With `server`, agents' calls run in between, and what they change is drawn
 /// too. Their changes are in no file until they save: until then, a file that
@@ -323,7 +325,8 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
     const Seen = struct { files: u64, window: posix.winsize };
     var seen: Seen = .{ .files = files, .window = tty.size() orelse return };
     var read: ?u64 = files;
-    // The design's file and the page to show of it, which agents can switch.
+    // The design's file and the page to show of it, which agents and the
+    // arrow keys can switch.
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     var path: ?[]const u8 = opts.design;
     var title_buf: std.ArrayList(u8) = .empty;
@@ -337,6 +340,10 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
     var sized: ?posix.winsize = null;
     var cell = cell_then;
     var has_page = true;
+    // Where the page to show was before the design lost it.
+    var gone: usize = 0;
+    // How many pages on the keys typed since the last look turn.
+    var turn: isize = 0;
     var picture: ?Picture = null;
     var top: usize = 0;
     var problem_buf: [256]u8 = undefined;
@@ -347,25 +354,37 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
     while (true) {
         var redraw = false;
         var stop = false;
+        const shown = [2]u64{ app.design, app.doc.revision };
         if (server) |s| {
             const files_then = stamp(app, path);
-            const shown = [2]u64{ app.design, app.doc.revision };
             if (s.runWaiting()) {
                 refresh = true;
                 path = if (app.path) |p| std.mem.print(&path_buf, "{s}", .{p}) catch unreachable else if (app.import_name != null) opts.design else null;
                 // A file an agent saved or opened is the design as it is now.
                 // Reading it again would give the layers other ids.
                 if (path == null or read == files_then) read = stamp(app, path);
-                if (!std.mem.eql(u64, &shown, &.{ app.design, app.doc.revision })) {
-                    redraw = true;
-                    if (!has_page) problem = null;
-                    has_page = true;
-                    if (title != null or app.doc.page != 0) {
-                        title_buf.clearRetainingCapacity();
-                        try title_buf.appendSlice(gpa, app.doc.pageName(app.doc.page));
-                        title = title_buf.items;
-                    }
-                }
+            }
+        }
+        var turned = false;
+        if (turn != 0) {
+            const count = app.doc.pageCount();
+            // Instead of a page that is gone, the one in its place.
+            const to = if (has_page) turnedTo(app.doc.page, turn, count) else @min(gone, count - 1);
+            turn = 0;
+            if (to != app.doc.page or !has_page) {
+                app.showPage(to);
+                top = 0;
+                turned = true;
+            }
+        }
+        if (turned or !std.mem.eql(u64, &shown, &.{ app.design, app.doc.revision })) {
+            redraw = true;
+            refresh = true;
+            has_page = true;
+            if (title != null or app.doc.page != 0) {
+                title_buf.clearRetainingCapacity();
+                try title_buf.appendSlice(gpa, app.doc.pageName(app.doc.page));
+                title = title_buf.items;
             }
         }
         const now: Seen = .{ .files = stamp(app, path), .window = tty.size() orelse return };
@@ -380,6 +399,7 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
         // A failed read is tried again even so: what broke it may be in a
         // file it imports only since, which isn't watched yet.
         if (settled and !changed and read != now.files) {
+            if (has_page) gone = app.doc.page;
             read = load(app, path.?);
             if (read != null) {
                 opened = app.doc.revision;
@@ -392,7 +412,7 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
                 // A copy, as agents' calls change the status too.
                 std.mem.print(&problem_buf, "{s}", .{app.status_buf[0..app.status_len]}) catch unreachable
             else if (!has_page)
-                std.mem.print(&problem_buf, "The design has no page \"{s}\"", .{title.?}) catch "The design doesn't have the page"
+                std.mem.print(&problem_buf, "The design has no page \"{s}\". ← and → show another.", .{title.?}) catch "The design doesn't have the page. ← and → show another."
             else
                 null;
             refresh = true;
@@ -401,6 +421,7 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
             sized = now.window;
             const about = try tty.ask("\x1b[16t", &buf);
             if (std.mem.findScalar(u8, about, ctrl_c) != null) stop = true;
+            turn += turns(about);
             cell = cellSize(about) orelse cell;
             redraw = has_page;
             refresh = true;
@@ -423,6 +444,7 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
             try writeImage(gpa, &out.writer, pixels, try std.mem.print(&keys, "a=t,i={d}", .{next.id}));
             const answer = try tty.ask(out.written(), &buf);
             if (std.mem.findScalar(u8, answer, ctrl_c) != null) stop = true;
+            turn += turns(answer);
             const drawn = graphicsReply(answer) orelse "no answer";
             if (std.mem.eql(u8, drawn, "OK")) {
                 picture = next;
@@ -449,9 +471,13 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
             } else if (outdated) {
                 try out.writer.print("{s} changed on disk, but this shows an agent's unsaved changes. Saving them replaces the file.", .{name});
             } else {
-                try out.writer.print("Watching {s}{s}. Ctrl+C stops.", .{ name, if (changed) ", with an agent's unsaved changes" else "" });
-                if (picture) |p| if (p.rows > high) try out.writer.writeAll(" ↑ and ↓ scroll.");
+                try out.writer.print("Watching {s}", .{name});
+                const pages = app.doc.pageCount();
+                if (pages > 1) try out.writer.print(" · {s} ({d} of {d})", .{ app.doc.pageName(app.doc.page), app.doc.page + 1, pages });
+                try out.writer.print("{s}. Ctrl+C stops.", .{if (changed) ", with an agent's unsaved changes" else ""});
                 if (server) |s| try out.writer.print(" MCP access is on at {s}.", .{s.path()});
+                if (pages > 1) try out.writer.writeAll(" ← and → switch pages.");
+                if (picture) |p| if (p.rows > high) try out.writer.writeAll(" ↑ and ↓ scroll.");
             }
             try tty.file.writeStreamingAll(tty.io, out.written());
             refresh = false;
@@ -466,6 +492,7 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
             stopping = false;
             refresh = true;
         }
+        turn += turns(typed);
         const p = picture orelse continue;
         const to = scrolled(top, typed, high, p.rows -| high);
         if (to == top) continue;
@@ -514,6 +541,18 @@ fn scrolled(top: usize, typed: []const u8, page: usize, last: usize) usize {
     const down = std.mem.count(u8, typed, "\x1b[B") + page * std.mem.count(u8, typed, "\x1b[6~");
     const up = std.mem.count(u8, typed, "\x1b[A") + page * std.mem.count(u8, typed, "\x1b[5~");
     return @min(top + down -| up, last);
+}
+
+/// How many pages on the left and right arrow keys in `typed` turn, below 0
+/// for back.
+fn turns(typed: []const u8) isize {
+    const on: isize = @intCast(std.mem.count(u8, typed, "\x1b[C"));
+    return on - @as(isize, @intCast(std.mem.count(u8, typed, "\x1b[D")));
+}
+
+/// The page `turn` pages on from `page`, of `count`, stopping at the ends.
+fn turnedTo(page: usize, turn: isize, count: usize) usize {
+    return @intCast(std.math.clamp(@as(isize, @intCast(page)) + turn, 0, @as(isize, @intCast(count)) - 1));
 }
 
 // ---- the terminal --------------------------------------------------------
@@ -835,4 +874,13 @@ test "a page taller than the window scrolls by rows and stops at its ends" {
     w = .fixed(&buf);
     try p.place(&w, 2, 3);
     try testing.expectEqualStrings("\x1b[H\x1b_Ga=p,i=2,p=1,C=1,q=2,c=9,w=90,y=56,h=44\x1b\\", w.buffered());
+}
+
+test "the arrow keys turn pages up to the first and last, also typed while a page is sent" {
+    try testing.expectEqual(1, turns("\x1b[C\x1b[B\x1b[C\x1b[D"));
+    // As Rex answers with the left arrow key pressed meanwhile.
+    try testing.expectEqual(-1, turns("\x1b_Gi=1;OK\x1b\\\x1b[D\x1b[6;28;14t\x1b[?62;22c"));
+    try testing.expectEqual(2, turnedTo(0, 2, 4));
+    try testing.expectEqual(3, turnedTo(2, 5, 4));
+    try testing.expectEqual(0, turnedTo(2, -3, 4));
 }
