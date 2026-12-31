@@ -1,29 +1,63 @@
 ---
 name: kann-was
-description: Reads and changes the design open in the kann-was desktop editor over its MCP server. Use when asked to look at, edit, save, or export a kann-was design (.kw), or to work with its layers, pages, tokens, or components.
+description: Shows a kann-was design (.kw or Figma .fig) in the terminal with kann-was-show, in a Rex split on a chosen side and size, in watch mode or with MCP, and reads and changes the open design through the kann-was MCP tools. Use when asked to show, preview, watch, open, edit, save, or export a kann-was design, or to work with its layers, pages, tokens, or components.
 ---
 
-# Working on a kann-was design
+# Showing and changing a kann-was design
 
-This skill connects the `kann-was` MCP server, `kann-was-mcp`, which talks to a running kann-was editor. The editor serves only the design in its window, including unsaved changes, and every edit shows on the canvas and can be undone with Ctrl+Z.
+This skill brings the `kann-was` MCP server, `kann-was-mcp`. It relays the tools to whichever program serves the design: `kann-was-show --mcp` in the terminal, or the desktop editor started with `--mcp`. Every change shows there at once and reaches the file only when you call `save_design`.
 
-## Before the first call
+## The usual flow
 
-The editor must run with MCP access on, or every tool reports that no editor is running. Ask the user to start it if needed:
+When the user asks to open a design on the right and change it, for example "open examples/pages.kw on the right in watch mode and make the button green":
 
-```sh
-kann-was --mcp design.kw
-just run-app --mcp design.kw   # from a checkout
+1. Open it in a Rex split with `--mcp`, even when the user says "watch mode": `--mcp` watches too, and `--watch` alone gives you no way to edit.
+   ```sh
+   just show examples/pages.kw --split right --size 0.4 --mcp
+   ```
+2. Call `get_design`, then `find_layers` or `list_layers` to find the layer, such as the button's frame.
+3. Change it with `update_layer` (or several edits in one `apply_batch`).
+4. Call `save_design` only when the user asked to save.
+
+If the `kann-was` tools are missing, or `get_design` reports that no editor is running, after the pane opened: the pane may still be starting, so try again once. If the tools are still missing, Amp connected to the server before anything served a design. Reload the configuration with the Amp `reload_configuration` tool, then try again.
+
+## Running kann-was-show
+
+```
+kann-was-show DESIGN [PAGE] [--width COLUMNS] [--watch] [--mcp]
+                     [--split DIRECTION [--size FRACTION]]
 ```
 
-The launcher `kann-was-mcp.sh` uses `kann-was-mcp` from the `PATH`, then `zig-out/bin/kann-was-mcp` in this repository (run `zig build` first), then `/Applications/KannWas.app`. With several editors running, set `KANN_WAS_MCP_SOCKET` to one editor's socket path, which the editor prints at startup.
+In this repository, `just show ARGS…` builds it and runs `zig-out/bin/kann-was-show ARGS…`. Elsewhere, run `kann-was-show` from the Nix package or `zig-out/bin`. It draws in terminals with the kitty graphics protocol, such as Rex, Ghostty and kitty, but not through tmux or on Windows.
 
-## How to work
+- `PAGE` is the page's title; without it, the first page. A title the design doesn't have makes it list the titles it has.
+- `--width COLUMNS` draws the page that many columns wide instead of fitting it in the window. Use it for long pages, which then scroll.
+- `--watch` keeps the page on screen and draws it again when the design, a file it imports or the window size changes, until Ctrl+C. When a save breaks the design, the last good page stays and the line under it says what is wrong.
+- `--mcp` watches too and lets agents read and change the design. Until an agent saves, outside changes to the file are not read again. Agents can't delete a page, discard unsaved changes or save a Figma file there.
 
-- Start with `get_design`, then `get_selection`, `list_layers`, `find_layers` or `get_source` (the full kannwas 2 text) as needed.
+### Where it opens: --split and --size
+
+- `--split right`, `left`, `down` or `up` opens the page in a new Rex pane on that side and returns at once. The pane watches, with `--mcp` when given, and Ctrl+C in it closes it.
+- `--size FRACTION` is the new pane's share of the space, strictly between 0 and 1, and 0.5 without it. It needs `--split`.
+- `--split` works only inside Rex, where `REX_BLOCK` is set; elsewhere it fails with "--split works only in Rex".
+
+### Rules for agents
+
+- Always pass `--split` when you run it: your shell can't show the picture, and `--watch` or `--mcp` without a split would block your shell until Ctrl+C. Use the side and size the user names, or `--split right --size 0.4`.
+- When `REX_BLOCK` is not set, don't run it: give the user the command to run in their own terminal, and wait until they started it before calling the tools.
+
+## Using the MCP tools
+
+- Read: `get_design` (start here), `get_selection`, `list_layers`, `get_layers`, `find_layers`, `list_tokens`, `list_components`, `get_source` (the full kannwas 2 text, including unsaved work).
+- Edit: `create_layer`, `update_layer`, `move_layers`, `set_parent`, `reorder_layer`, `duplicate_layers`, `delete_layers`, `set_selection`, `set_canvas`, `undo`, `redo`, `apply_batch` (one undo step; nothing changes if one edit fails).
+- Files and pages: `list_designs`, `new_design`, `open_design`, `save_design`, `export_svg`, `replace_design`, `show_page`, `add_page`, `rename_page`, `delete_page`.
 - Name layers by the numeric `id` the read tools report, or by path, such as `"card/ok/label"`. Ids reset when another design opens.
-- Group related edits in `apply_batch`: they become one undo step, and nothing changes if one fails.
-- In a design with pages, tools work on the page shown; use `show_page` to switch.
-- Save only when the user asks, with `save_design`. Agents can open, save and export only in folders the user opened or saved a design in during this run (`list_designs` shows them), and need `overwrite: true` to replace another file.
-- `new_design`, `open_design` and `replace_design` refuse while there are unsaved changes; the editor asks the user before discarding them. `delete_page` also asks the user.
+- In a design with pages, the tools work on the page shown; switch with `show_page`.
+- Saving and exporting work only in folders where a design was opened or saved during this run (`list_designs` shows them); replacing another file needs `overwrite: true`.
 - Layers nest only in plain frames, not in instances, and a layer the file already places keeps its parent.
+
+## Connecting
+
+The launcher `kann-was-mcp.sh` uses `kann-was-mcp` from the `PATH`, then `zig-out/bin/kann-was-mcp` in this repository (run `zig build` first), then `/Applications/KannWas.app`. It finds the one running program by itself. With several running with `--mcp`, it refuses; then ask the user to close the others, or to set `KANN_WAS_MCP_SOCKET` to the socket of the one to use.
+
+The desktop editor serves a design with `kann-was --mcp design.kw`, or `just run-app --mcp design.kw` from a checkout.
