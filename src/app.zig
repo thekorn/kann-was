@@ -54,6 +54,9 @@ pub const App = struct {
     /// What painting the canvas keeps from frame to frame, such as text
     /// laid out, which auto layout (`reflow.zig`) reads too.
     render_cache: render.Cache,
+    /// False where nothing shows the Changes panel, as in kann-was-cli: git
+    /// then isn't asked about the design, which takes a while.
+    shows_changes: bool = true,
     /// The design and revision auto layout last laid out, once fonts
     /// measure: until either changes, it would lay them out the same.
     laid_out: ?[2]u64 = null,
@@ -440,6 +443,7 @@ pub const App = struct {
 
     /// Reads the saved design's git status again.
     pub fn refreshChanges(s: *App) void {
+        if (!s.shows_changes) return;
         s.changes.refresh(s.git_io, s.gpa, s.path);
     }
 

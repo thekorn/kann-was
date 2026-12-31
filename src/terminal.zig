@@ -251,6 +251,7 @@ fn runRex(io: Io, arena: std.mem.Allocator, argv: []const []const u8) []const u8
 /// read from; null when it can't be read, which `openPath` logs and says in
 /// the status, keeping the design open before.
 pub fn load(app: *App, path: []const u8) ?u64 {
+    app.shows_changes = false;
     while (true) {
         const before = stamp(app, path);
         const design = app.design;
