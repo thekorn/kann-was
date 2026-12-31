@@ -244,7 +244,8 @@ test "the arrow beside a layer asks for a size, and picking one exports at it" {
     t.settle(0.2);
     try std.testing.expectEqual(.export_png, state.pending.?);
     try std.testing.expectEqual(3, state.png_scale);
-    try std.testing.expect(!t.hasText("3×"));
+    // A second click, as in a double click, finds the same choice.
+    try std.testing.expect(t.hasText("3×"));
 }
 
 test "a design saves, reopens and exports as SVG" {

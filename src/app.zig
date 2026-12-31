@@ -585,6 +585,8 @@ pub const App = struct {
 
     /// In the selection's bar, how many pixels a design unit to export the
     /// layer at. A click exports it; the shortcut takes the last one picked.
+    /// The choice stays for another size, so that a second click doesn't
+    /// land on an action of the bar it covers.
     fn scaleChoice(s: *App, c: *ui.Context) void {
         const choice = ui.div(c).grow().row().itemsCenter().gap(2).pl(14).pr(4);
         defer choice.end();
@@ -601,7 +603,6 @@ pub const App = struct {
             _ = b.tooltip(c.print("{d} pixel{s} per unit{s}", .{ n, if (n == 1) "" else "s", if (!last) "" else if (@import("builtin").os.tag == .macos) " (⇧⌘E)" else " (Ctrl Shift E)" }), .{});
             if (!b.clicked()) continue;
             s.png_scale = @intCast(n);
-            s.exporting = 0;
             s.request(.export_png);
         }
     }
