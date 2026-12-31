@@ -5,7 +5,7 @@
 // workspace backdrop (a gradient) behind it.
 //
 //   import { createRenderer } from "./renderer.js";
-//   const r = createRenderer(canvas);
+//   const r = createRenderer(canvas, imageOf);   // a shape's picture by its id
 //   r.render(state);              // after every change
 //   r.textLayout(shape, view);    // where a text shape's lines are drawn
 //   r.dispose();
@@ -25,7 +25,9 @@
 // Text is laid out as SVG export does it (no wrapping, a line per "\n",
 // lines 1.2 × font size apart, hanging from the top of the box and anchored
 // left, center or right in it), rasterized by the browser into a texture
-// and drawn between the shape layers in document order.
+// and drawn between the shape layers in document order, as vectors are.
+// Pictures are textures too, decoded once and drawn when they are ready.
+// Shadows, gradients and backdrop blur aren't drawn.
 
 const theme = {
   accent: [0x3b, 0x82, 0xf6, 255],
@@ -51,49 +53,12 @@ const KIND_BOX = 0;
 const KIND_ELLIPSE = 1;
 const KIND_SHADOW = 2;
 
-const shapeVS = `#version 300 es
-// One quad per instance: a box, ellipse or shadow in CSS pixels.
-layout(location = 0) in vec2 a_corner;
-layout(location = 1) in vec4 a_rect;
-layout(location = 2) in vec4 a_fill;
-layout(location = 3) in vec4 a_border;
-// border width, corner radius, kind, shadow sigma
-layout(location = 4) in vec4 a_params;
-// How far the fill fades in from each edge: top, bottom, left, right.
-layout(location = 5) in vec4 a_fade;
-uniform vec2 u_size;
+// Distances, and how much of a pixel at `pos` the frames around a shape let
+// show: u_clip in CSS pixels, no wider than 0 for none.
+const commonFS = `
+uniform vec4 u_clip;
+uniform float u_clip_radius;
 uniform float u_dpr;
-out vec2 v_p;
-flat out vec2 v_half;
-flat out vec4 v_fill;
-flat out vec4 v_border;
-flat out vec4 v_params;
-flat out vec4 v_fade;
-void main() {
-  vec2 half_size = a_rect.zw * 0.5;
-  // Room for the antialiased edge, or for the blur around a shadow.
-  float grow = a_params.z == 2.0 ? 3.0 * a_params.w : 1.0 / u_dpr;
-  vec2 local = (a_corner * 2.0 - 1.0) * (half_size + grow);
-  vec2 pos = a_rect.xy + half_size + local;
-  gl_Position = vec4(pos.x / u_size.x * 2.0 - 1.0, 1.0 - pos.y / u_size.y * 2.0, 0.0, 1.0);
-  v_p = local;
-  v_half = half_size;
-  v_fill = a_fill;
-  v_border = a_border;
-  v_params = a_params;
-  v_fade = a_fade;
-}`;
-
-const shapeFS = `#version 300 es
-precision highp float;
-in vec2 v_p;
-flat in vec2 v_half;
-flat in vec4 v_fill;
-flat in vec4 v_border;
-flat in vec4 v_params;
-flat in vec4 v_fade;
-uniform float u_dpr;
-out vec4 frag;
 
 // Distance to a box with circular corners, as SVG and CSS round them.
 float box_sdf(vec2 p, vec2 h, float r) {
@@ -111,6 +76,59 @@ float ellipse_sdf(vec2 p, vec2 h) {
   return k1 > 0.0 ? k0 * (k0 - 1.0) / k1 : -min(h.x, h.y);
 }
 
+float clipped(vec2 pos) {
+  if (u_clip.z <= 0.0) return 1.0;
+  vec2 h = u_clip.zw * 0.5;
+  return clamp(0.5 - box_sdf(pos - u_clip.xy - h, h, u_clip_radius) * u_dpr, 0.0, 1.0);
+}
+`;
+
+const shapeVS = `#version 300 es
+// One quad per instance: a box, ellipse or shadow in CSS pixels.
+layout(location = 0) in vec2 a_corner;
+layout(location = 1) in vec4 a_rect;
+layout(location = 2) in vec4 a_fill;
+layout(location = 3) in vec4 a_border;
+// border width, corner radius, kind, shadow sigma
+layout(location = 4) in vec4 a_params;
+// How far the fill fades in from each edge: top, bottom, left, right.
+layout(location = 5) in vec4 a_fade;
+uniform vec2 u_size;
+uniform float u_dpr;
+out vec2 v_p;
+out vec2 v_pos;
+flat out vec2 v_half;
+flat out vec4 v_fill;
+flat out vec4 v_border;
+flat out vec4 v_params;
+flat out vec4 v_fade;
+void main() {
+  vec2 half_size = a_rect.zw * 0.5;
+  // Room for the antialiased edge, or for the blur around a shadow.
+  float grow = a_params.z == 2.0 ? 3.0 * a_params.w : 1.0 / u_dpr;
+  vec2 local = (a_corner * 2.0 - 1.0) * (half_size + grow);
+  vec2 pos = a_rect.xy + half_size + local;
+  gl_Position = vec4(pos.x / u_size.x * 2.0 - 1.0, 1.0 - pos.y / u_size.y * 2.0, 0.0, 1.0);
+  v_p = local;
+  v_pos = pos;
+  v_half = half_size;
+  v_fill = a_fill;
+  v_border = a_border;
+  v_params = a_params;
+  v_fade = a_fade;
+}`;
+
+const shapeFS = `#version 300 es
+precision highp float;
+in vec2 v_p;
+in vec2 v_pos;
+flat in vec2 v_half;
+flat in vec4 v_fill;
+flat in vec4 v_border;
+flat in vec4 v_params;
+flat in vec4 v_fade;
+out vec4 frag;
+${commonFS}
 vec2 erf2(vec2 x) {
   vec2 s = sign(x), a = abs(x);
   x = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
@@ -156,42 +174,56 @@ void main() {
     vec4 b = vec4(v_border.rgb * v_border.a, v_border.a);
     c = mix(c, b + c * (1.0 - b.a), inner);
   }
-  frag = c * coverage;
+  frag = c * coverage * clipped(v_pos);
 }`;
 
-const textVS = `#version 300 es
-// A text texture, placed on whole device pixels.
+const textureVS = `#version 300 es
+// A texture in a box: text and vectors on whole device pixels, a picture cut
+// to its shape. u_part is the part of the texture it shows (x0, y0, x1, y1).
 layout(location = 0) in vec2 a_corner;
 uniform vec4 u_rect;
+uniform vec4 u_part;
 uniform vec2 u_size;
 out vec2 v_uv;
+out vec2 v_p;
+out vec2 v_pos;
 void main() {
-  vec2 pos = u_rect.xy + a_corner * u_rect.zw;
-  gl_Position = vec4(pos.x / u_size.x * 2.0 - 1.0, 1.0 - pos.y / u_size.y * 2.0, 0.0, 1.0);
-  v_uv = a_corner;
+  v_pos = u_rect.xy + a_corner * u_rect.zw;
+  gl_Position = vec4(v_pos.x / u_size.x * 2.0 - 1.0, 1.0 - v_pos.y / u_size.y * 2.0, 0.0, 1.0);
+  v_uv = mix(u_part.xy, u_part.zw, a_corner);
+  v_p = (a_corner - 0.5) * u_rect.zw;
 }`;
 
-const textFS = `#version 300 es
+const textureFS = `#version 300 es
 precision highp float;
 in vec2 v_uv;
+in vec2 v_p;
+in vec2 v_pos;
+uniform vec4 u_rect;
 uniform sampler2D u_tex;
+uniform float u_opacity;
+uniform float u_radius;
+uniform bool u_ellipse;
 out vec4 frag;
+${commonFS}
 void main() {
-  frag = texture(u_tex, v_uv);
+  vec2 h = u_rect.zw * 0.5;
+  float d = u_ellipse ? ellipse_sdf(v_p, h) : box_sdf(v_p, h, u_radius);
+  frag = texture(u_tex, v_uv) * u_opacity * clamp(0.5 - d * u_dpr, 0.0, 1.0) * clipped(v_pos);
 }`;
 
 // Floats per shape instance: rect 4, fill 4, border 4, params 4, fade 4.
 const STRIDE = 20;
 const NO_FADE = [0, 0, 0, 0];
 
-export function createRenderer(canvas) {
+export function createRenderer(canvas, imageOf) {
   const gl = canvas.getContext("webgl2", { alpha: true, antialias: false, premultipliedAlpha: true });
   if (!gl) throw new Error("WebGL2 is not available");
 
   const shapeProg = program(gl, shapeVS, shapeFS);
-  const textProg = program(gl, textVS, textFS);
-  const uShape = uniforms(gl, shapeProg, ["u_size", "u_dpr"]);
-  const uText = uniforms(gl, textProg, ["u_rect", "u_size", "u_tex"]);
+  const textureProg = program(gl, textureVS, textureFS);
+  const uShape = uniforms(gl, shapeProg, ["u_size", "u_dpr", "u_clip", "u_clip_radius"]);
+  const uTexture = uniforms(gl, textureProg, ["u_rect", "u_part", "u_size", "u_dpr", "u_tex", "u_opacity", "u_radius", "u_ellipse", "u_clip", "u_clip_radius"]);
 
   const cornerBuf = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuf);
@@ -209,8 +241,8 @@ export function createRenderer(canvas) {
     gl.vertexAttribPointer(1 + i, 4, gl.FLOAT, false, STRIDE * 4, i * 16);
     gl.vertexAttribDivisor(1 + i, 1);
   }
-  const textVao = gl.createVertexArray();
-  gl.bindVertexArray(textVao);
+  const textureVao = gl.createVertexArray();
+  gl.bindVertexArray(textureVao);
   gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuf);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
@@ -220,8 +252,12 @@ export function createRenderer(canvas) {
   const raster = document.createElement("canvas");
   const rasterCtx = raster.getContext("2d", { willReadFrequently: false });
 
-  // Text textures by what they show; the ones a frame doesn't use are freed.
-  let textCache = new Map();
+  // Textures of text and vectors by what they show; the ones a frame doesn't
+  // use are freed.
+  let rasters = new Map();
+  // The pictures of the shapes on the page, by `image`: {tex, w, h} once
+  // decoded, {} before that or when one can't be read.
+  const pictures = new Map();
   let instances = new Float32Array(STRIDE * 256);
   let lastState = null;
   let disposed = false;
@@ -229,8 +265,8 @@ export function createRenderer(canvas) {
   // A web font arriving changes how text looks: draw it again.
   const fonts = document.fonts;
   const onFonts = () => {
-    for (const t of textCache.values()) gl.deleteTexture(t.tex);
-    textCache = new Map();
+    for (const t of rasters.values()) gl.deleteTexture(t.tex);
+    rasters = new Map();
     metricsCache.clear();
     if (lastState && !disposed) render(lastState);
   };
@@ -261,7 +297,20 @@ export function createRenderer(canvas) {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    // Shapes collect into a layer until a text shape, which goes above it.
+    // What the frames around the shapes being drawn let show, or null.
+    let clip = null;
+    const setClip = (c) => {
+      if (c === clip || (c && clip && ["x", "y", "w", "h", "radius"].every((k) => c[k] === clip[k]))) return;
+      flush();
+      clip = c;
+    };
+    const clipUniforms = (u) => {
+      const c = clip ? p.snapRect(p.toScreen(clip)) : { x: 0, y: 0, w: 0, h: 0 };
+      gl.uniform4f(u.u_clip, c.x, c.y, c.w, c.h);
+      gl.uniform1f(u.u_clip_radius, clip ? clip.radius * p.zoom : 0);
+    };
+
+    // Shapes collect into a layer until a texture, which goes above it.
     let count = 0;
     const push = (x, y, rw, rh, fill, border, bw, radius, kind, sigma = 0, fade = NO_FADE) => {
       if (count * STRIDE + STRIDE > instances.length) {
@@ -277,6 +326,7 @@ export function createRenderer(canvas) {
       gl.useProgram(shapeProg);
       gl.uniform2f(uShape.u_size, w, h);
       gl.uniform1f(uShape.u_dpr, dpr);
+      clipUniforms(uShape);
       gl.bindVertexArray(shapeVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuf);
       gl.bufferData(gl.ARRAY_BUFFER, instances.subarray(0, count * STRIDE), gl.STREAM_DRAW);
@@ -288,22 +338,33 @@ export function createRenderer(canvas) {
     const ellipse = (r, fill, border, bw, fade) =>
       push(r.x, r.y, r.w, r.h, fill, bw > 0 ? border : CLEAR, bw, 0, KIND_ELLIPSE, 0, fade);
 
-    const used = new Set();
-    const text = (s) => {
-      const lines = layoutText(measure, s, p, fontFamily, lineHeight);
-      if (!lines) return;
+    const texture = (tex, r, { part = [0, 0, 1, 1], opacity = 1, radius = 0, ellipse = false } = {}) => {
       flush();
-      const t = textTexture(s, lines, p, w, h, fontFamily);
+      gl.useProgram(textureProg);
+      gl.uniform2f(uTexture.u_size, w, h);
+      gl.uniform1f(uTexture.u_dpr, dpr);
+      clipUniforms(uTexture);
+      gl.uniform4f(uTexture.u_rect, r.x, r.y, r.w, r.h);
+      gl.uniform4f(uTexture.u_part, ...part);
+      gl.uniform1f(uTexture.u_opacity, opacity);
+      gl.uniform1f(uTexture.u_radius, radius);
+      gl.uniform1i(uTexture.u_ellipse, ellipse ? 1 : 0);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.uniform1i(uTexture.u_tex, 0);
+      gl.bindVertexArray(textureVao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    };
+
+    const used = new Set();
+    const drawRaster = (t, opacity) => {
       if (!t) return;
       used.add(t.key);
-      gl.useProgram(textProg);
-      gl.uniform2f(uText.u_size, w, h);
-      gl.uniform4f(uText.u_rect, t.x / dpr, t.y / dpr, t.w / dpr, t.h / dpr);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, t.tex);
-      gl.uniform1i(uText.u_tex, 0);
-      gl.bindVertexArray(textVao);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      texture(t.tex, { x: t.x / dpr, y: t.y / dpr, w: t.w / dpr, h: t.h / dpr }, { opacity });
+    };
+    const text = (s) => {
+      const lines = layoutText(measure, s, p, fontFamily, lineHeight);
+      if (lines) drawRaster(textRaster(s, lines, p, w, h, fontFamily));
     };
 
     // The artboard, with a shadow under its background or an outline
@@ -320,6 +381,11 @@ export function createRenderer(canvas) {
     const shapes = state.shapes || [];
     for (const s of shapes) {
       if (s.visible === false || s.shown === false) continue;
+      setClip(s.clip ?? null);
+      if (s.kind === "vector") {
+        drawRaster(vectorRaster(s, p, w, h), clamp01(s.opacity));
+        continue;
+      }
       if (s.kind === "text") {
         if (fb.editText == null || fb.editText !== s.id) text(s);
         continue;
@@ -327,11 +393,24 @@ export function createRenderer(canvas) {
       const r = p.box(s);
       const fill = color(s.fill, s.opacity);
       const bw = p.strokeWidth(s, r);
-      if (fill[3] === 0 && bw === 0) continue;
+      const picture = s.image && pictureOf(s);
+      if (fill[3] === 0 && bw === 0 && !picture?.tex) continue;
       const stroke = color(s.stroke, s.opacity);
-      if (s.kind === "rect") quad(r, fill, stroke, bw, Math.min((s.cornerRadius || 0) * p.zoom, Math.min(r.w, r.h) / 2), s.fade);
-      else if (s.kind === "ellipse") ellipse(r, fill, stroke, bw, s.fade);
+      const radius = Math.min((s.cornerRadius || 0) * p.zoom, Math.min(r.w, r.h) / 2);
+      const shape = (f, b, width) => {
+        if (s.kind === "ellipse") ellipse(r, f, b, width, s.fade);
+        else quad(r, f, b, width, radius, s.fade);
+      };
+      if (picture?.tex) {
+        // The fill, the picture over it, then the stroke above both.
+        if (fill[3] > 0) shape(fill, CLEAR, 0);
+        const fit = fitPicture(s.imageFit, picture, r);
+        const cut = s.imageFit !== "contain";
+        texture(picture.tex, fit.box, { part: fit.part, opacity: clamp01(s.opacity), radius: cut ? radius : 0, ellipse: cut && s.kind === "ellipse" });
+        if (bw > 0) shape(CLEAR, stroke, bw);
+      } else shape(fill, stroke, bw);
     }
+    setClip(null);
     flush();
 
     // The overlay: hover outline, marquee, selection box and handles.
@@ -354,17 +433,115 @@ export function createRenderer(canvas) {
     measurement(fb.measure, p, quad);
     flush();
 
-    for (const [key, t] of textCache) {
+    for (const [key, t] of rasters) {
       if (!used.has(key)) {
         gl.deleteTexture(t.tex);
-        textCache.delete(key);
+        rasters.delete(key);
+      }
+    }
+    if (pictures.size > 0) {
+      const kept = new Set(shapes.map((s) => String(s.image)));
+      for (const [key, t] of pictures) {
+        if (kept.has(key)) continue;
+        if (t.tex) gl.deleteTexture(t.tex);
+        pictures.delete(key);
       }
     }
   }
 
+  // The picture of shape `s`, which is drawn once it is decoded.
+  function pictureOf(s) {
+    const key = String(s.image);
+    const known = pictures.get(key);
+    if (known) return known;
+    const picture = {};
+    pictures.set(key, picture);
+    const image = new Image();
+    image.src = imageOf(s.id);
+    image.decode().then(() => {
+      if (disposed || pictures.get(key) !== picture) return;
+      picture.w = image.naturalWidth;
+      picture.h = image.naturalHeight;
+      picture.tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, picture.tex);
+      upload(atMost(image, gl.getParameter(gl.MAX_TEXTURE_SIZE)));
+      // Smaller copies, for a picture shown smaller than it is.
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      render(lastState);
+    }, () => {}); // one that can't be read shows its shape's fill
+    return picture;
+  }
+
+  // Fills the bound texture with a canvas or image, as the blending wants it.
+  function upload(source) {
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+
+  // The texture `key` names, `w` × `h` device pixels with its corner at `x`,
+  // `y` of the canvas: kept from the last frame, or drawn by `draw`.
+  function rasterOf(key, x, y, w, h, draw) {
+    let t = rasters.get(key);
+    if (!t) {
+      raster.width = w;
+      raster.height = h;
+      draw(rasterCtx);
+      t = { key, tex: gl.createTexture(), w, h };
+      gl.bindTexture(gl.TEXTURE_2D, t.tex);
+      upload(raster);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      rasters.set(key, t);
+    }
+    return { ...t, x, y };
+  }
+
+  // A vector's path in its box, clipped to the canvas, without its opacity.
+  function vectorRaster(s, p, w, h) {
+    const seen = (c) => c && (c[3] ?? 255) > 0;
+    const stroked = seen(s.stroke) && s.strokeWidth > 0;
+    if (!s.path || (!seen(s.fill) && !stroked)) return null;
+    const r = p.box(s);
+    const [x, y, bw, bh] = [r.x, r.y, r.w, r.h].map((v) => Math.round(v * p.dpr));
+    const unitPx = p.zoom * p.dpr;
+    const line = stroked ? s.strokeWidth * unitPx : 0;
+    // A miter reaches out four times half the line, as in SVG.
+    const room = Math.ceil(2 * line) + 1;
+    const left = Math.max(0, x - room);
+    const top = Math.max(0, y - room);
+    const tw = Math.min(Math.round(w * p.dpr), x + bw + room) - left;
+    const th = Math.min(Math.round(h * p.dpr), y + bh + room) - top;
+    if (tw <= 0 || th <= 0) return null;
+    const fill = seen(s.fill) && colorCss(unit(s.fill));
+    const stroke = stroked && colorCss(unit(s.stroke));
+    const dash = s.strokeDash > 0 && s.strokeGap > 0 ? [s.strokeDash * unitPx, s.strokeGap * unitPx] : [];
+    const key = JSON.stringify([s.path, x - left, y - top, bw, bh, tw, th, fill, stroke, line, dash, s.strokeRound]);
+    return rasterOf(key, left, top, tw, th, (ctx) => {
+      const path = new Path2D();
+      path.addPath(new Path2D(s.path), new DOMMatrix([bw, 0, 0, bh, x - left, y - top]));
+      if (fill) {
+        ctx.fillStyle = fill;
+        ctx.fill(path);
+      }
+      if (stroke) {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = line;
+        ctx.miterLimit = 4;
+        ctx.setLineDash(dash);
+        ctx.lineCap = s.strokeRound ? "round" : "butt";
+        ctx.lineJoin = s.strokeRound ? "round" : "miter";
+        ctx.stroke(path);
+      }
+    });
+  }
+
   // A texture with a text shape's lines, clipped to the canvas, its corner
   // on a device pixel so each texel lands on one pixel.
-  function textTexture(s, lines, p, w, h, fontFamily) {
+  function textRaster(s, lines, p, w, h, fontFamily) {
     const dpr = p.dpr;
     const size = lines.size;
     // Room for glyphs that reach past their advance or line.
@@ -386,30 +563,13 @@ export function createRenderer(canvas) {
     const css = colorCss(s.fill ? color(s.fill, s.opacity) : color(theme.text, s.opacity));
     const font = `${size * dpr}px ${fontFamily}`;
     const key = JSON.stringify([font, css, left, top, tw, th, lines.map((l) => [l.text, l.x, l.baseline])]);
-    const hit = textCache.get(key);
-    if (hit) return hit;
-
-    raster.width = tw;
-    raster.height = th;
-    rasterCtx.clearRect(0, 0, tw, th);
-    rasterCtx.font = font;
-    rasterCtx.fillStyle = css;
-    rasterCtx.textBaseline = "alphabetic";
-    rasterCtx.textAlign = "left";
-    for (const l of lines) rasterCtx.fillText(l.text, l.x * dpr - left, l.baseline * dpr - top);
-
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, raster);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    const t = { key, tex, x: left, y: top, w: tw, h: th };
-    textCache.set(key, t);
-    return t;
+    return rasterOf(key, left, top, tw, th, (ctx) => {
+      ctx.font = font;
+      ctx.fillStyle = css;
+      ctx.textBaseline = "alphabetic";
+      ctx.textAlign = "left";
+      for (const l of lines) ctx.fillText(l.text, l.x * dpr - left, l.baseline * dpr - top);
+    });
   }
 
   return {
@@ -429,14 +589,15 @@ export function createRenderer(canvas) {
     dispose() {
       disposed = true;
       fonts?.removeEventListener?.("loadingdone", onFonts);
-      for (const t of textCache.values()) gl.deleteTexture(t.tex);
-      textCache.clear();
+      for (const t of [...rasters.values(), ...pictures.values()]) if (t.tex) gl.deleteTexture(t.tex);
+      rasters.clear();
+      pictures.clear();
       gl.deleteBuffer(cornerBuf);
       gl.deleteBuffer(instanceBuf);
       gl.deleteVertexArray(shapeVao);
-      gl.deleteVertexArray(textVao);
+      gl.deleteVertexArray(textureVao);
       gl.deleteProgram(shapeProg);
-      gl.deleteProgram(textProg);
+      gl.deleteProgram(textureProg);
     },
   };
 }
@@ -583,6 +744,36 @@ function fontMetrics(measure, fontFamily) {
   m = { ascent: (t.fontBoundingBoxAscent ?? 800) / 1000, descent: (t.fontBoundingBoxDescent ?? 200) / 1000 };
   metricsCache.set(fontFamily, m);
   return m;
+}
+
+// Where a picture goes in its box `r`, and the part of it that shows, as
+// native and preserveAspectRatio in SVG place it.
+function fitPicture(fit, picture, r) {
+  const wide = picture.w / picture.h / (r.w / r.h);
+  if (fit === "contain") {
+    const w = wide > 1 ? r.w : r.w * wide;
+    const h = wide > 1 ? r.h / wide : r.h;
+    return { box: { x: r.x + (r.w - w) / 2, y: r.y + (r.h - h) / 2, w, h }, part: [0, 0, 1, 1] };
+  }
+  if (fit === "stretch") return { box: r, part: [0, 0, 1, 1] };
+  const x = wide > 1 ? (1 - 1 / wide) / 2 : 0;
+  const y = wide > 1 ? 0 : (1 - wide) / 2;
+  return { box: r, part: [x, y, 1 - x, 1 - y] };
+}
+
+// `image`, or a smaller copy when a side is longer than `side` pixels.
+function atMost(image, side) {
+  const k = side / Math.max(image.naturalWidth, image.naturalHeight);
+  if (k >= 1) return image;
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.floor(image.naturalWidth * k));
+  canvas.height = Math.max(1, Math.floor(image.naturalHeight * k));
+  canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+function clamp01(v) {
+  return Math.min(1, Math.max(0, v ?? 1));
 }
 
 function upright(r) {

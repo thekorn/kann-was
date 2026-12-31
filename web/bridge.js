@@ -191,6 +191,12 @@ class Editor {
     return this.#state;
   }
 
+  /** The `data:` URL of the picture on shape `id`. Shapes with the same
+   * picture have the same `image` in state(), which is null without one. */
+  image(id) {
+    return decoder.decode(this.#out(this.#check(this.#x.kw_image(id))));
+  }
+
   // ---- canvas input --------------------------------------------------------
 
   /** `button`: 0 left, 1 right, 2 middle. */

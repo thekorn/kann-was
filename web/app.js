@@ -28,6 +28,8 @@ const fillPresets = ["#1F1B16", "#FFFFFF", "#D9D4CC", "#FF6B4A", "#F5B83D", "#3F
 const kindIcons = {
   rect: '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>',
   ellipse: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/></svg>',
+  // A pencil, as the desktop's icon for vectors.
+  vector: '<svg viewBox="0 0 24 24"><path d="M4 20l1-5L16 4l4 4L9 19z"/><path d="M13.5 6.5l4 4"/></svg>',
   // A line-drawn "Aa", as the desktop's textformat icon.
   text: '<svg viewBox="0 0 24 24"><path d="M2 19L8 5l6 14M4.4 14h7.2"/><circle cx="18.6" cy="16.3" r="2.6"/><path d="M21.2 13v6"/></svg>',
 };
@@ -1021,7 +1023,7 @@ function buildInspector(p) {
   inspectorEl.replaceChildren();
   const n = state.selection.length;
   const header = el("div", "panel-header");
-  header.append(el("span", "", p ? (n > 1 ? `${n} layers` : { rect: "Rectangle", ellipse: "Ellipse", text: "Text" }[p.kind]) : "Inspector"));
+  header.append(el("span", "", p ? (n > 1 ? `${n} layers` : { rect: "Rectangle", ellipse: "Ellipse", text: "Text", vector: "Vector" }[p.kind]) : "Inspector"));
   inspectorEl.append(header);
   if (!p) {
     const empty = el("div", "inspector-empty");
@@ -1404,7 +1406,7 @@ function wirePalette() {
 async function start() {
   try {
     editor = await loadEditor();
-    renderer = createRenderer(canvasEl);
+    renderer = createRenderer(canvasEl, (id) => editor.image(id));
   } catch (e) {
     const box = $("#loading");
     box.classList.add("error");

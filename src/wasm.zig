@@ -79,6 +79,8 @@ pub const Editor = struct {
     owns_edit: bool = false,
     /// Where the canvas last looked at each page not in view, by page id.
     views: std.AutoHashMapUnmanaged(u32, View) = .empty,
+    /// Counts the designs opened, to tell their pictures apart (`writeState`).
+    designs: u32 = 0,
 
     pub const View = struct { pan: Vec2, zoom: f32 };
 
@@ -474,6 +476,7 @@ pub const Editor = struct {
         e.pressing = false;
         e.doc.deinit();
         e.doc = doc;
+        e.designs += 1;
         e.source.destroy();
         e.source = source;
         const space = e.cv.space;
@@ -576,7 +579,9 @@ pub const Editor = struct {
         try j.beginArray();
         const shown = d.shown(e.gpa) catch return error.WriteFailed;
         defer e.gpa.free(shown);
-        for (d.shapes.items, shown) |s, show| try j.write(.{
+        const clips = d.clips(e.gpa) catch return error.WriteFailed;
+        defer e.gpa.free(clips);
+        for (d.shapes.items, shown, clips) |s, show, clip| try j.write(.{
             .id = s.id,
             .kind = s.kind,
             .name = s.name,
@@ -589,6 +594,16 @@ pub const Editor = struct {
             .strokeWidth = s.stroke_width,
             .opacity = s.opacity,
             .cornerRadius = s.corner_radius,
+            // What shows of the shape in frames that clip, or null.
+            .clip = clip,
+            .path = if (s.kind == .vector) s.path else null,
+            .strokeDash = s.stroke_dash,
+            .strokeGap = s.stroke_gap,
+            .strokeRound = s.stroke_round,
+            // The same for every shape with the same picture, whose data
+            // `image` gives: too large to send with every change.
+            .image = if (s.image.len > 0) [2]usize{ e.designs, @intFromPtr(s.image.ptr) } else null,
+            .imageFit = s.image_fit,
             .fade = [4]f32{ s.fade_top, s.fade_bottom, s.fade_left, s.fade_right },
             .text = s.text,
             .fontSize = s.font_size,
@@ -793,6 +808,14 @@ const wasm = struct {
     pub fn state() callconv(.c) i32 {
         clearOut();
         editor.writeState(counter, &out.writer) catch return fail("Out of memory");
+        return @intCast(out.written().len);
+    }
+
+    /// The `data:` URL of shape `id`'s picture. Changes nothing.
+    pub fn image(id: u32) callconv(.c) i32 {
+        clearOut();
+        const i = editor.doc.indexOf(id) orelse return fail("No shape with that id");
+        out.writer.writeAll(editor.doc.shapes.items[i].image) catch return fail("Out of memory");
         return @intCast(out.written().len);
     }
 
@@ -1853,6 +1876,64 @@ test "a layer exports alone, in a picture with room for what it draws past its b
     try testing.expect(wide.value.width > 16000 and wide.value.width <= 16384);
 
     try testing.expectError(error.UnknownShape, e.exportLayer(9999, 1, &out.writer));
+}
+
+test "the state has a vector's path, what clips a shape, and which shapes share a picture" {
+    kwOpen(null);
+    defer kwClose();
+    _ = wasm.init();
+    const design =
+        \\kannwas 2
+        \\images = tokens {a: "data:image/png;base64,AAAA", b: "data:image/png;base64,BBBB"}
+        \\artboard {width: 400, height: 300, background: #FFFFFF}
+        \\crop = frame {
+        \\  left: 10, top: 20, width: 100, height: 50, corner-radius: 6, clip: true
+        \\  one = frame {left: 5, top: 5, width: 200, height: 20, image: images.a, image-fit: .contain}
+        \\}
+        \\two = frame {width: 20, height: 20, image: images.a}
+        \\three = frame {width: 20, height: 20, image: images.b}
+        \\tick = vector {width: 20, height: 20, path: "M0 0L1 1", stroke: #112233, stroke-width: 2, stroke-dash: 3, stroke-gap: 4, stroke-round: true}
+        \\
+    ;
+    const Seen = struct {
+        shapes: []const struct {
+            id: u32,
+            clip: ?struct { x: f32, y: f32, w: f32, h: f32, radius: f32 },
+            image: ?[2]usize,
+            path: ?[]const u8,
+        },
+    };
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    try testing.expectEqual(0, withString(wasm.load, .{ design.ptr, design.len }, "a.kw"));
+    try testing.expect(wasm.state() > 0);
+    for ([_][]const u8{ "\"imageFit\":\"contain\"", "\"strokeDash\":3,", "\"strokeGap\":4,", "\"strokeRound\":true" }) |part| {
+        try testing.expect(std.mem.find(u8, kwOut(), part) != null);
+    }
+    const first = try std.json.parseFromSlice(Seen, testing.allocator, kwOut(), options);
+    defer first.deinit();
+    const crop, const one, const two, const three, const tick = first.value.shapes[0..5].*;
+    try testing.expectEqual(null, crop.clip);
+    try testing.expectEqual(.{ 10, 20, 100, 50, 6 }, .{ one.clip.?.x, one.clip.?.y, one.clip.?.w, one.clip.?.h, one.clip.?.radius });
+    try testing.expectEqual(one.image.?, two.image.?);
+    try testing.expect(!std.meta.eql(two.image, three.image));
+    try testing.expectEqual(null, crop.image);
+    try testing.expectEqual(null, crop.path);
+    try testing.expectEqualStrings("M0 0L1 1", tick.path.?);
+
+    // Asking for a picture is no change.
+    const revision = wasm.revision();
+    try testing.expect(wasm.image(three.id) > 0);
+    try testing.expectEqualStrings("data:image/png;base64,BBBB", kwOut());
+    try testing.expectEqual(revision, wasm.revision());
+    try expectFail(wasm.image(9999), "No shape with that id");
+
+    // Another design's pictures are never taken for this one's, wherever
+    // in memory they land.
+    try testing.expectEqual(0, withString(wasm.load, .{ design.ptr, design.len }, "b.kw"));
+    try testing.expect(wasm.state() > 0);
+    const second = try std.json.parseFromSlice(Seen, testing.allocator, kwOut(), options);
+    defer second.deinit();
+    try testing.expect(second.value.shapes[1].image.?[0] != one.image.?[0]);
 }
 
 // ---- the kw_ exports, on wasm.test_gpa in native tests ---------------------
