@@ -18,38 +18,51 @@ if ! command -v nix >/dev/null; then
   exit 1
 fi
 
-nixpkgs_rev=$(jq -r '.nodes.nixpkgs.locked.rev' devenv.lock)
+scratch=$(mktemp -d -p /dev/shm)
+trap 'rm -rf "$scratch"' EXIT
 
-install_devenv() {
-  if command -v devenv >/dev/null; then
-    devenv version
-    return
-  fi
-  # Same nixpkgs revision as devenv.lock, so devenv and the shell match.
-  nix profile add "github:NixOS/nixpkgs/$nixpkgs_rev#devenv"
+# Same nixpkgs revision as devenv.lock, so devenv and the shell match. Nix would
+# spend 20 seconds more on a github: flake, copying it into its Git cache.
+fetch_nixpkgs() {
+  local rev
+  rev=$(jq -r '.nodes.nixpkgs.locked.rev' devenv.lock)
+  mkdir "$scratch/nixpkgs"
+  curl -fsSL --retry 3 "https://github.com/NixOS/nixpkgs/archive/$rev.tar.gz" |
+    tar -xz -C "$scratch/nixpkgs" --strip-components=1
 }
 
 # Zig first compiles its own build runner, about two minutes on one core in the
-# release mode that later builds use. This takes the shell's Zig straight from
-# nixpkgs, so the compile can start before the shell is built.
-compile_zig_runner() {
+# release mode that later builds use. That and fetching the packages, which
+# listing the steps does, need no devenv shell, so they run while it is built.
+# ZIG_DEBUG_CMD gets a debug runner in seconds to work with meanwhile, but its
+# log is noisy.
+start_zig_early() {
   local zig
   zig=$(nix build --no-link --print-out-paths --impure --expr \
-    "import ./nix/zig.nix (builtins.getFlake \"github:NixOS/nixpkgs/$nixpkgs_rev\").legacyPackages.\${builtins.currentSystem}")
-  "$zig/bin/zig" fetch --help >/dev/null
+    "import ./nix/zig.nix (import $scratch/nixpkgs { })")/bin/zig
+  "$zig" fetch --help >/dev/null &
+  ZIG_DEBUG_CMD=1 "$zig" build --list-steps 2>&1 >/dev/null | sed '/^debug[:(]/d' >&2
 }
 
-# Warms ~/.cache/zig and .zig-cache for the snapshot. ZIG_DEBUG_CMD gets a debug
-# runner in seconds, so the project builds while the release runner compiles;
-# both share the same build cache. A broken build on main must not block orb
-# startup, so this step only warns.
+# Warms ~/.cache/zig and .zig-cache for the snapshot. A broken build on main
+# must not block orb startup, so this step only warns. zig fetch waits for the
+# release runner if it is still compiling, and compiles it if nothing has.
 warm_zig_cache() {
-  devenv shell -- env ZIG_DEBUG_CMD=1 zig build || echo "warning: zig build failed" >&2
-  wait "$zig_runner_pid" || echo "warning: compiling the Zig build runner failed" >&2
+  wait
+  devenv shell -- bash -c '
+    zig fetch --help >/dev/null &
+    ZIG_DEBUG_CMD=1 zig build
+    built=$?
+    wait $! && exit $built
+  ' 2>&1 | sed -u '/^debug[:(]/d' || echo "warning: warming the Zig cache failed" >&2
 }
 
-step "Install devenv" install_devenv
-compile_zig_runner &
-zig_runner_pid=$!
-step "Build devenv shell" devenv shell -- zig version
+if command -v devenv >/dev/null; then
+  devenv version
+else
+  step "Fetch nixpkgs" fetch_nixpkgs
+  start_zig_early &
+  step "Install devenv" nix profile add -f "$scratch/nixpkgs" devenv
+fi
+step "Build devenv shell" devenv --max-jobs 4 shell -- zig version
 step "Warm Zig cache" warm_zig_cache
