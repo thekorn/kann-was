@@ -14,6 +14,7 @@ test {
     _ = @import("storage.zig");
     _ = @import("source.zig");
     _ = @import("svg.zig");
+    _ = @import("png.zig");
     _ = @import("text_layout.zig");
     _ = @import("reflow.zig");
     _ = @import("gradient.zig");
@@ -1331,6 +1332,7 @@ test "file actions ask through the system dialogs and do what the user answered"
     var bufs: [4][256]u8 = undefined;
     const design = try std.mem.print(&bufs[0], ".zig-cache/tmp/{s}/poster.kw", .{tmp.sub_path});
     const svg_path = try std.mem.print(&bufs[1], ".zig-cache/tmp/{s}/poster.svg", .{tmp.sub_path});
+    const png_path = try std.mem.print(&bufs[3], ".zig-cache/tmp/{s}/badge.png", .{tmp.sub_path});
     const legacy = try std.mem.print(&bufs[2], ".zig-cache/tmp/{s}/old.kannwas", .{tmp.sub_path});
 
     var state = try App.init(gpa, io);
@@ -1362,6 +1364,27 @@ test "file actions ask through the system dialogs and do what the user answered"
     const svg_text = try tmp.dir.readFileAlloc(io, "poster.svg", gpa, .unlimited);
     defer gpa.free(svg_text);
     try std.testing.expect(std.mem.startsWith(u8, svg_text, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg "));
+
+    // Export PNG takes one selected layer, named after it without what a
+    // file's name can't hold, and changes nothing in the design.
+    const badge = try state.doc.addShape(.rect, -30, 10, 40, 25);
+    try state.doc.setName(badge, "Badge / new");
+    const revision = state.doc.revision;
+    answers.name = "";
+    answers.save_path = png_path;
+    try state.doc.selectAll();
+    state.perform(.export_png);
+    try std.testing.expectEqualStrings("", answers.name); // not asked
+    try std.testing.expectEqualStrings("Select one layer to export it as PNG", status(&state));
+    try state.doc.select(badge);
+    state.perform(.export_png);
+    try std.testing.expectEqualStrings("Badge - new.png", answers.name);
+    try std.testing.expectEqualStrings("Exported badge.png (80 × 50)", status(&state));
+    const png_bytes = try tmp.dir.readFileAlloc(io, "badge.png", gpa, .unlimited);
+    defer gpa.free(png_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, png_bytes, "\x89PNG\r\n"));
+    try std.testing.expectEqual(revision, state.doc.revision);
+    try state.doc.remove(badge);
 
     // New with unsaved edits asks first; Cancel keeps them, Discard doesn't.
     _ = try state.doc.addShape(.ellipse, 5, 6, 7, 8);

@@ -10,6 +10,7 @@ const canvas = @import("canvas.zig");
 const storage = @import("storage.zig");
 const source = @import("source.zig");
 const svg = @import("svg.zig");
+const png = @import("png.zig");
 const render = @import("render.zig");
 const reflow_mod = @import("reflow.zig");
 const panels_mod = @import("panels.zig");
@@ -27,7 +28,7 @@ const Vec2 = canvas.Vec2;
 
 /// A file action that opens a system dialog or runs git, so it runs
 /// between frames.
-pub const Action = enum { new, open, save, save_as, export_svg, commit, start_tracking, remove_page };
+pub const Action = enum { new, open, save, save_as, export_svg, export_png, commit, start_tracking, remove_page };
 
 /// The system dialogs that ask the user: those of nanoui, unless a test answers
 /// for the user.
@@ -566,6 +567,8 @@ pub const App = struct {
             s.commitEdit();
             s.chat.show();
         }
+        const one = s.doc.selection.items.len == 1;
+        if (iconButton(c, "export-png", icons.export_arrow, if (one) (if (@import("builtin").os.tag == .macos) "Export PNG (⇧⌘E)" else "Export PNG (Ctrl Shift E)") else "Select one layer to export it as PNG", if (one) .normal else .disabled)) s.request(.export_png);
         if (iconButton(c, "properties", icons.settings, "Inspector (Shift+E)", if (s.inspector_open) .active else .normal)) s.toggleInspector(c);
         quick.end();
     }
@@ -624,7 +627,7 @@ pub const App = struct {
     fn selectionBarAt(s: *const App, c: *const ui.Context, fb: canvas.Feedback) ?ui.Rect {
         if (s.pressing or s.editing != null or s.cv.space or s.cv.tool != .select) return null;
         const selection = fb.selection orelse return null;
-        const width = 262;
+        const width = 294;
         const left = s.workspace.x + 64;
         const right = s.workspace.x + s.workspace.w - theme.margin;
         if (right - left < width or selection.x > right or selection.x + selection.w < left) return null;
@@ -747,6 +750,7 @@ pub const App = struct {
         if (c.shortcut(.{ .key = 'o', .cmd = true })) s.request(.open);
         if (c.shortcut(.{ .key = 'n', .cmd = true })) s.request(.new);
         if (c.shortcut(.{ .key = 'e', .cmd = true })) s.request(.export_svg);
+        if (c.shortcut(.{ .key = 'e', .cmd = true, .shift = true })) s.request(.export_png);
         if (c.shortcut(.{ .key = 'k', .cmd = true })) s.findAnywhere();
         if (c.shortcut(.{ .key = 'j', .cmd = true })) s.toggleChat();
         if (c.shortcut(.{ .key = '0', .cmd = true })) s.zoomBy(1 / s.cv.zoom);
@@ -1008,6 +1012,19 @@ pub const App = struct {
                 defer s.gpa.free(path);
                 s.exportSvg(path);
             },
+            .export_png => {
+                if (s.doc.selection.items.len != 1) return s.setStatus("Select one layer to export it as PNG", .{});
+                const layer = s.doc.primarySelected() orelse return;
+                const id = layer.id;
+                var name_buf: [128]u8 = undefined;
+                const path = (s.dialogs.save(s.gpa, .{
+                    .title = "Export PNG",
+                    .name = pngName(&name_buf, layer.name),
+                    .filters = &.{.{ .name = "PNG image", .extensions = &.{"png"} }},
+                }) catch |e| return s.failed(null, "Couldn't show the export dialog: {t}", .{e})) orelse return;
+                defer s.gpa.free(path);
+                s.exportPng(id, path);
+            },
             .commit => s.commitDesign(),
             .remove_page => s.removePage(s.page_to_remove),
             .start_tracking => {
@@ -1186,6 +1203,14 @@ pub const App = struct {
             return s.failed(path, "Couldn't export {s}: {t}", .{ std.Io.Dir.path.basename(path), e });
         s.setStatus("Exported {s}", .{std.Io.Dir.path.basename(path)});
     }
+
+    /// Writes layer `id` with everything in it to a PNG at `path`.
+    pub fn exportPng(s: *App, id: Id, path: []const u8) void {
+        s.commitEdit();
+        const size = writePng(s.io, s.gpa, &s.doc, id, path) catch |e|
+            return s.failed(path, "Couldn't export {s}: {t}", .{ std.Io.Dir.path.basename(path), e });
+        s.setStatus("Exported {s} ({d} × {d})", .{ std.Io.Dir.path.basename(path), size[0], size[1] });
+    }
 };
 
 /// A key pressed without ⌘, Ctrl or ⌥, however the platform delivers it:
@@ -1239,6 +1264,16 @@ fn approaching(selection: canvas.Rect, bar_at: ui.Rect, p: Vec2) bool {
 fn stem(name: []const u8) []const u8 {
     const ext = std.Io.Dir.path.extension(name);
     return name[0 .. name.len - ext.len];
+}
+
+/// The file a layer named `layer` is exported to, without what a file's
+/// name can't hold on every system.
+fn pngName(buf: []u8, layer: []const u8) []const u8 {
+    const name = std.mem.print(buf, "{s}.png", .{layer}) catch return "Untitled.png";
+    for (name) |*ch| if (std.ascii.isControl(ch.*) or std.mem.findScalar(u8, "/\\:*?\"<>|", ch.*) != null) {
+        ch.* = '-';
+    };
+    return name;
 }
 
 const Color = ui.Color;
@@ -1336,6 +1371,16 @@ const icons = struct {
     const minus = head ++ "<path d='M5 12h14'/></svg>";
     const branch = head ++ "<circle cx='6' cy='5' r='2'/><circle cx='6' cy='19' r='2'/><circle cx='18' cy='7' r='2'/><path d='M6 7v10M18 9a7 7 0 0 1-7 7H6.5'/></svg>";
 };
+
+/// Returns the picture's width and height in pixels.
+fn writePng(io: std.Io, gpa: std.mem.Allocator, doc: *const Document, id: Id, path: []const u8) ![2]usize {
+    const picture = try png.render(gpa, doc, id);
+    defer picture.deinit(gpa);
+    const bytes = try png.encode(gpa, picture);
+    defer gpa.free(bytes);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    return .{ picture.width, picture.height };
+}
 
 fn writeSvg(io: std.Io, gpa: std.mem.Allocator, doc: *const Document, path: []const u8) !void {
     const bytes = try svg.allocPrint(gpa, doc);
