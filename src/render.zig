@@ -800,7 +800,7 @@ const Painter = struct {
         const fill = color(s.fill, s.opacity);
         const bw = p.strokeWidth(s, r);
         p.shadow(s, r, @min(r.w, r.h) / 2);
-        if (s.image.len > 0 and p.image(s, r, @min(r.w, r.h) / 2)) {
+        if (s.image.len > 0 and p.image(s, r, 0)) {
             p.ellipse(r, transparent, color(s.stroke, s.opacity), bw);
             return;
         }
@@ -891,7 +891,8 @@ const Painter = struct {
         });
     }
 
-    /// The shape's fill, then its picture over it, cut to `radius`; false
+    /// The shape's fill, then its picture over it, both cut to the ellipse
+    /// `s` is or to a box with corners of `radius`; false
     /// when the picture can't be read, for the caller to draw the fill as
     /// if it had none.
     fn image(p: *Painter, s: *const document.Shape, r: ui.Rect, radius: f32) bool {
@@ -901,7 +902,7 @@ const Painter = struct {
         const size = ui.imageSize(p.c, pic.key, pic.bytes) orelse return false;
         const fill = color(s.fill, s.opacity);
         if (fill.a > 0) {
-            if (s.fades()) p.fadedFill(s, r, if (s.kind == .rect) radius else 0) else quad(p.layer(), r, fill, transparent, 0, radius);
+            if (s.fades()) p.fadedFill(s, r, radius) else if (s.kind == .ellipse) p.ellipse(r, fill, transparent, 0) else quad(p.layer(), r, fill, transparent, 0, radius);
         }
         if (s.gradient.len > 0) p.gradients(s, r);
         const made = p.madeAt(s);
@@ -954,51 +955,55 @@ const Painter = struct {
         // NanoUI makes a picture again for every size it is asked at, in
         // the frame that asks: so most frames of a moving zoom ask for it
         // at a size it already has, scaled by `k` onto its box.
-        var b = r;
+        var w = r.w;
+        var h = r.h;
         var k: f32 = 1;
         if (made) |m| {
-            b.w = m.w;
-            b.h = m.h;
+            w = m.w;
+            h = m.h;
             k = p.view.zoom / m.zoom;
         }
         const ia = size.w / @max(size.h, 1);
-        const ba = b.w / @max(b.h, 1e-3);
-        var part: [4]f32 = .{ 0, 0, 1, 1 };
-        switch (s.image_fit) {
-            .stretch => {},
-            .cover => if (ia > ba) {
-                const f = ba / ia;
-                part = .{ (1 - f) / 2, 0, (1 + f) / 2, 1 };
-            } else {
-                const f = ia / ba;
-                part = .{ 0, (1 - f) / 2, 1, (1 + f) / 2 };
-            },
-            .contain => {
-                const bw = b.w;
-                const bh = b.h;
-                if (ia > ba) {
-                    b.h = bw / ia;
-                    b.y += (bh - b.h) / 2;
-                } else {
-                    b.w = bh * ia;
-                    b.x += (bw - b.w) / 2;
-                }
-            },
-        }
-        // `b` is in points at that size from `r`'s top left, scaled by `k`
-        // about its own top left onto the box. A transform, not `scale`,
-        // which would shrink the clip of the frame it is in along with it.
-        const x = r.x + (b.x - r.x) * k + p.origin.x;
-        const y = r.y + (b.y - r.y) * k + p.origin.y;
-        const holder = p.place(x, y);
+        const ba = w / @max(h, 1e-3);
+        // How many times the box's width and height the picture's are.
+        const across: f32, const down: f32 = switch (s.image_fit) {
+            .stretch => .{ 1, 1 },
+            .cover => if (ia > ba) .{ ia / ba, 1 } else .{ 1, ba / ia },
+            .contain => if (ia > ba) .{ 1, ba / ia } else .{ ia / ba, 1 },
+        };
+        // The part of the picture in the box: past its edges where it leaves
+        // room, which a box around the picture then cuts away.
+        const part: [4]f32 = .{ (1 - 1 / across) / 2, (1 - 1 / down) / 2, (1 + 1 / across) / 2, (1 + 1 / down) / 2 };
+        const x = r.x + p.origin.x;
+        const y = r.y + p.origin.y;
+        const inset: ui.Point = .{ .x = @max(0, (1 - across) / 2 * w * k), .y = @max(0, (1 - down) / 2 * h * k) };
+        const cut: ?ui.Div = if (s.image_fit == .contain)
+            p.place(x + inset.x, y + inset.y).w(w * k - 2 * inset.x).h(h * k - 2 * inset.y).clip()
+        else
+            null;
+        defer if (cut) |d| d.end();
+        const holder = if (cut != null) ui.div(p.c).absolute().offset(-inset.x, -inset.y) else p.place(x, y);
         defer holder.end();
-        if (k != 1) {
+
+        // The longest side NanoUI makes the picture at (`imageSide` there).
+        const longest = @max(w * across, h * down);
+        // It rounds corners evenly, so an ellipse is a circle stretched to
+        // its box, of the diameter that makes the picture at that side.
+        const made_box: ui.Size = if (s.kind == .ellipse) round: {
+            const d = longest / @max(across, down);
+            break :round .{ .w = d, .h = d };
+        } else .{ .w = w, .h = h };
+        // Scaled about its own top left onto the box. A transform, not
+        // `scale`, which would shrink the clip of the frame it is in along
+        // with it.
+        const kx = w * k / made_box.w;
+        const ky = h * k / made_box.h;
+        if (kx != 1 or ky != 1) {
             const ax = p.window.x + x;
             const ay = p.window.y + y;
-            p.c.node(holder.index).style.transform = .{ .a = k, .d = k, .e = ax * (1 - k), .f = ay * (1 - k) };
+            p.c.node(holder.index).style.transform = .{ .a = kx, .d = ky, .e = ax * (1 - kx), .f = ay * (1 - ky) };
         }
-        // The side NanoUI makes it at (`imageSide` there).
-        const side = @max(b.w / @max(part[2] - part[0], 0.01), b.h / @max(part[3] - part[1], 0.01)) * p.c.scale;
+        const side = longest * p.c.scale;
         const source: ui.ImageSource = switch (p.cache.pixels(pic, size, side)) {
             .bytes => .{ .encoded = pic.bytes },
             .pixels => |px| .{ .pixels = px },
@@ -1009,14 +1014,17 @@ const Painter = struct {
                 return true;
             },
         };
-        return ui.image(p.c, .{
+        if (!ui.image(p.c, .{
             .key = pic.key,
             .source = source,
-            .box = .{ .w = b.w, .h = b.h },
-            .radius = if (s.image_fit == .contain) 0 else radius / k,
+            .box = made_box,
+            .radius = if (s.kind == .ellipse) made_box.w / 2 else radius / k,
             .opacity = std.math.clamp(s.opacity, 0, 1),
             .part = part,
-        });
+        })) return false;
+        // Circular arcs, as the fill and stroke have.
+        p.c.node(p.c.node(holder.index).first_child).style.corner_circular = true;
+        return true;
     }
 
     /// A vector drawn as an SVG document of only the part that shows, so
@@ -1771,6 +1779,43 @@ test "an ellipse keeps its outline under a gradient, a fade and its stroke, and 
     try testing.expect(near(pixel(shot, sc, 252, 32), 0x0000FF));
     try testing.expect(near(pixel(shot, sc, 270, 25), 0xFFFFFF));
     try testing.expect(near(pixel(shot, sc, 270, 75), 0xFFFFFF));
+}
+
+test "a picture and its fill keep to their ellipse, also while the zoom moves" {
+    const gpa = testing.allocator;
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    doc.width = 400;
+    doc.height = 300;
+    doc.background = .hex(0xFFFFFF);
+    const blue = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PQQkAAAgAsetfWiP4FgYrsGqeExAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA4LMf88OL0EKXAAAAAAElFTkSuQmCC";
+    // One it covers, and one it is as tall as, a red fill at its sides.
+    _ = try doc.insert(.{ .id = 0, .kind = .ellipse, .name = "", .x = 20, .y = 20, .w = 160, .h = 80, .fill = .hex(0xFF0000), .image = blue });
+    _ = try doc.insert(.{ .id = 0, .kind = .ellipse, .name = "", .x = 200, .y = 20, .w = 160, .h = 80, .fill = .hex(0xFF0000), .image = blue, .image_fit = .contain });
+
+    var s: Scene = .{ .doc = &doc, .cam = .{} };
+    defer s.cache.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, Scene.view), .{ .width = 400, .height = 300 });
+    defer t.deinit();
+    t.settle(0.1);
+    s.cam.zoom = 0.5;
+    t.settle(0.1);
+    t.advance(0.3);
+    // At rest, then scaled from the size they had there.
+    for ([_]f32{ 0.5, 0.9 }) |z| {
+        s.cam.zoom = z;
+        t.frame();
+        const shot = try t.render(gpa);
+        defer shot.deinit(gpa);
+        // 60 across from the middle, the ellipse is 26 tall each way.
+        for ([_][2]f32{ .{ 100, 60 }, .{ 40, 38 }, .{ 160, 82 }, .{ 280, 24 }, .{ 280, 96 }, .{ 246, 60 } }) |in|
+            try testing.expect(near(pixel(shot, t.scale, in[0] * z, in[1] * z), 0x0000FF));
+        for ([_][2]f32{ .{ 40, 29 }, .{ 160, 29 }, .{ 40, 91 }, .{ 160, 91 }, .{ 220, 29 }, .{ 340, 91 }, .{ 243, 22 }, .{ 317, 98 } }) |out|
+            try testing.expect(near(pixel(shot, t.scale, out[0] * z, out[1] * z), 0xFFFFFF));
+        for ([_][2]f32{ .{ 230, 60 }, .{ 330, 60 } }) |side|
+            try testing.expect(near(pixel(shot, t.scale, side[0] * z, side[1] * z), 0xFF0000));
+    }
 }
 
 test "a vector's sharp corner reaches past its box to its tip" {
