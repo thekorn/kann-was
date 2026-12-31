@@ -1,8 +1,12 @@
-//! PNG export of one layer with everything in it, painted offscreen as the
-//! canvas paints it (`render.zig`), in the same fonts, on a transparent
-//! ground: neither the artboard nor the layers around it show.
+//! PNG export of a page, or of one layer with everything in it, painted
+//! offscreen as the canvas paints it (`render.zig`), in the same fonts, on a
+//! transparent ground.
 //!
-//! The picture is the layer's box at as many pixels a design unit as asked,
+//! A page is cut to its artboard, and see-through where that has no
+//! background.
+//!
+//! With a layer, neither the artboard nor the layers around it show. The
+//! picture is the layer's box at as many pixels a design unit as asked,
 //! and larger only where something in the layer draws past that box, such
 //! as a shadow or a child that sticks out. Frames around the layer don't
 //! clip it.
@@ -27,13 +31,16 @@ pub const Picture = struct {
 };
 
 /// Paints layer `id` of `doc` with everything in it, at `pixels` a design
-/// unit. A hidden layer shows; hidden layers inside it don't.
-pub fn render(gpa: Allocator, doc: *const Document, id: document.Id, pixels: f32) !Picture {
+/// unit, or the whole page without `id`. A hidden layer shows; hidden layers
+/// inside it don't.
+pub fn render(gpa: Allocator, doc: *const Document, id: ?document.Id, pixels: f32) !Picture {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var part = try layer.only(arena.allocator(), doc, id);
-    const root = part.find(id).?;
-    const box: canvas.Rect = .fromPoints(.{ .x = root.x, .y = root.y }, .{ .x = root.x + root.w, .y = root.y + root.h });
+    var part = if (id) |one| try layer.only(arena.allocator(), doc, one) else doc.*;
+    const box: canvas.Rect = if (id) |one| box: {
+        const root = part.find(one).?;
+        break :box .fromPoints(.{ .x = root.x, .y = root.y }, .{ .x = root.x + root.w, .y = root.y + root.h });
+    } else .{ .w = doc.width, .h = doc.height };
     var scene: Scene = .{ .doc = &part, .cache = .init(gpa), .box = box };
     defer scene.cache.deinit();
 
@@ -41,7 +48,7 @@ pub fn render(gpa: Allocator, doc: *const Document, id: document.Id, pixels: f32
     var t: ui.Tester = undefined;
     try t.init(gpa, .init(&scene, Scene.view), .{ .width = 1, .height = 1, .scale = pixels });
     defer t.deinit();
-    const frame: layer.Frame = .init(box, scene.extent orelse return error.OutOfMemory, pixels);
+    const frame: layer.Frame = .init(box, if (id == null) box else scene.extent orelse return error.OutOfMemory, pixels);
     t.size = .{ .w = frame.view.w, .h = frame.view.h };
     t.scale = frame.scale;
     t.text.setScale(frame.scale);
@@ -54,9 +61,9 @@ pub fn render(gpa: Allocator, doc: *const Document, id: document.Id, pixels: f32
     const white = try t.render(gpa);
     defer white.deinit(gpa);
 
-    // The layer's box in pixels, then as much around it as was drawn on.
+    // The box in pixels, then as much around a layer's as was drawn on.
     var x0, var y0, var x1, var y1 = frame.edges(black.width, black.height);
-    for (0..black.height) |py| for (0..black.width) |px| {
+    if (id != null) for (0..black.height) |py| for (0..black.width) |px| {
         if (alphaAt(black, white, px, py) == 0) continue;
         x0 = @min(x0, px);
         y0 = @min(y0, py);
@@ -89,12 +96,12 @@ fn alphaAt(black: anytype, white: @TypeOf(black), x: usize, y: usize) u8 {
 const Scene = struct {
     doc: *const Document,
     cache: painting.Cache,
-    /// The layer's own box, and that box grown to hold all it draws, which
-    /// the first frame measures.
+    /// The artboard or the layer's own box, and that box grown to hold all
+    /// that is drawn, which the first frame measures.
     box: canvas.Rect,
     extent: ?canvas.Rect = null,
     view_at: canvas.Canvas = .{},
-    /// What the layer is painted over; null while it is only measured.
+    /// What it is painted over; null while it is only measured.
     ground: ?ui.Color = null,
 
     fn view(s: *Scene, c: *ui.Context) void {
@@ -102,10 +109,10 @@ const Scene = struct {
             s.extent = painting.extent(c, s.doc, &s.cache, s.box) catch null;
             return;
         };
-        painting.paint(c, s.doc, &s.view_at, .{}, .{ .backdrop = ground, .backdrop_bottom = ground, .artboard_edge = .{ .a = 0 } }, &s.cache);
+        painting.paint(c, s.doc, &s.view_at, .{}, .{ .backdrop = ground, .backdrop_bottom = ground, .artboard_shadow = .{ .a = 0 }, .artboard_edge = .{ .a = 0 } }, &s.cache);
     }
 
-    /// Paints the layer over `ground` until every picture in it shows.
+    /// Paints it over `ground` until every picture in it shows.
     fn show(s: *Scene, t: *ui.Tester, ground: ui.Color) error{PicturesTooLarge}!void {
         s.ground = ground;
         t.settle(0.5);
@@ -172,9 +179,9 @@ fn chunk(w: *std.Io.Writer, tag: *const [4]u8, data: []const u8) std.Io.Writer.E
 
 const testing = std.testing;
 
-/// Layer `id` of `doc` exported, then read back from the PNG by NanoUI's
-/// decoder: premultiplied BGRA.
-fn exported(doc: *const Document, id: document.Id, pixels: f32) !ui.DecodedImage {
+/// Layer `id` of `doc`, or all of it, exported, then read back from the PNG
+/// by NanoUI's decoder: premultiplied BGRA.
+fn exported(doc: *const Document, id: ?document.Id, pixels: f32) !ui.DecodedImage {
     const picture = try render(testing.allocator, doc, id, pixels);
     defer picture.deinit(testing.allocator);
     const bytes = try encode(testing.allocator, picture);
@@ -232,6 +239,36 @@ test "a layer exports with what is in it, on a transparent ground, without its s
         try expectPixel(other, 25 * n + n / 2, n / 2, .{ 0, 0, 255, 255 });
     }
     try testing.expectError(error.UnknownShape, render(gpa, &doc, 999, 2));
+}
+
+test "a page exports cut to its artboard, as see-through as that is" {
+    const gpa = testing.allocator;
+    var doc: Document = .init(gpa);
+    defer doc.deinit();
+    doc.width = 40;
+    doc.height = 30;
+    doc.background = .{ .r = 255, .g = 0, .b = 0, .a = 128 };
+    // Over the top right corner of the artboard, and past it.
+    _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 30, .y = -10, .w = 100, .h = 20, .fill = .hex(0x0000FF) });
+    for ([_]usize{ 1, 2, 3 }) |n| {
+        const page = try exported(&doc, null, @floatFromInt(n));
+        defer page.deinit(gpa);
+        try testing.expectEqual(40 * n, page.pixels().width);
+        try testing.expectEqual(30 * n, page.pixels().height);
+        // The background's own color up to every edge, without the shadow
+        // the canvas gives the artboard.
+        for ([_][2]usize{ .{ 0, 0 }, .{ 0, 30 * n - 1 }, .{ 40 * n - 1, 30 * n - 1 }, .{ 30 * n - 1, 0 }, .{ 40 * n - 1, 10 * n } }) |at|
+            try expectPixel(page, at[0], at[1], .{ 128, 0, 0, 128 });
+        for ([_][2]usize{ .{ 30 * n, 0 }, .{ 40 * n - 1, 10 * n - 1 } }) |at|
+            try expectPixel(page, at[0], at[1], .{ 0, 0, 255, 255 });
+    }
+    // Without one, not even the outline the canvas draws instead.
+    doc.background = null;
+    const clear = try exported(&doc, null, 2);
+    defer clear.deinit(gpa);
+    try expectPixel(clear, 0, 0, .{ 0, 0, 0, 0 });
+    try expectPixel(clear, 79, 59, .{ 0, 0, 0, 0 });
+    try expectPixel(clear, 60, 0, .{ 0, 0, 255, 255 });
 }
 
 test "shadows and text past a layer's box are in its export, and frosted glass over nothing stays clear" {
