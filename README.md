@@ -172,6 +172,7 @@ just show examples/pages.kw Welcome --width 60
 just show examples/pages.kw --watch       # draws it again when the file changes
 just show examples/long.kw --width 80 --watch   # a long page, which scrolls
 just show examples/pages.kw --mcp         # and lets agents change the design
+just show examples/pages.kw --split right --size 0.4   # in a new Rex pane
 kann-was-show design.kw                   # where the Nix package is installed
 ```
 
@@ -180,6 +181,8 @@ The whole page fits the window. A long page gets small that way, so `--width` dr
 With `--watch` the page fills the window until Ctrl+C and is drawn again whenever the design, a file it imports or the window's size changes. If a save breaks the design, the last good page stays and the line under it says what is wrong. A page that `--width` makes taller than the window scrolls with the wheel or the arrow keys, and keeps its place when it is drawn again. Afterwards the terminal is as it was before.
 
 `--mcp` does what `--watch` does and also lets agents work on the design, with the same tools and the same `kann-was-mcp` as [the desktop editor](#letting-agents-work-on-a-design-mcp). Each change shows in the terminal right away, but is written to the file only when the agent saves. Until then the line under the page says so, the file isn't read again if something else changes it, and Ctrl+C asks for a second one before it drops the changes. The terminal can't ask you anything else, so agents can't delete a page or discard unsaved changes there. They can change a Figma file you opened but not save it: import it in the desktop editor and save it as a `.kw` design first.
+
+In Rex, `--split right`, `left`, `down` or `up` watches the page in a new pane on that side, as with `--watch`, or `--mcp` if you give that too, and your prompt stays free. `--size` is the share of the space the new pane takes, between 0 and 1, and 0.5 without it. Ctrl+C in the new pane closes it.
 
 The picture travels inside the terminal's own output, so it also shows over SSH. tmux doesn't pass it on, and there `kann-was-show` says that the terminal doesn't support the protocol. It doesn't run on Windows yet.
 

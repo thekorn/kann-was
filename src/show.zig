@@ -23,18 +23,23 @@ pub const std_options: std.Options = .{ .logFn = log.logFn };
 
 const usage =
     \\Usage: kann-was-show DESIGN [PAGE] [--width COLUMNS] [--watch] [--mcp]
+    \\                     [--split DIRECTION [--size FRACTION]]
     \\
     \\Draws a page of a design in the terminal, which must support the kitty
     \\graphics protocol, as Rex, Ghostty and kitty do.
     \\
-    \\  DESIGN           a .kw design, or a Figma .fig file
-    \\  PAGE             the page's title; the first page without it
-    \\  --width COLUMNS  draw the page this wide, however tall that makes it,
-    \\                   instead of fitting all of it in the window
-    \\  --watch          keep the page on the screen and draw it again whenever
-    \\                   the design or a file it imports changes, until Ctrl+C
-    \\  --mcp            like --watch, and let agents read and change the design
-    \\                   over MCP meanwhile; they connect with kann-was-mcp
+    \\  DESIGN             a .kw design, or a Figma .fig file
+    \\  PAGE               the page's title; the first page without it
+    \\  --width COLUMNS    draw the page this wide, however tall that makes it,
+    \\                     instead of fitting all of it in the window
+    \\  --watch            keep the page on the screen and draw it again whenever
+    \\                     the design or a file it imports changes, until Ctrl+C
+    \\  --mcp              like --watch, and let agents read and change the design
+    \\                     over MCP meanwhile; they connect with kann-was-mcp
+    \\  --split DIRECTION  watch the page in a new Rex pane instead of this one:
+    \\                     right, left, down or up
+    \\  --size FRACTION    how much of the space the new pane takes, between 0
+    \\                     and 1; 0.5 without it
     \\
 ;
 
@@ -45,7 +50,12 @@ const Options = struct {
     watch: bool = false,
     /// Watches too: agents have the design while the page is shown.
     mcp: bool = false,
+    split: ?Direction = null,
+    size: ?f32 = null,
 };
+
+/// Where a split puts the new pane.
+const Direction = enum { right, left, down, up };
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -62,6 +72,7 @@ pub fn main(init: std.process.Init) !void {
     defer state.deinit();
     const files = load(&state, opts.design) orelse std.process.exit(1);
     if (opts.page) |title| state.showPage(pageTitled(&state.doc, title) orelse unknownPage(io, &state.doc, title));
+    if (opts.split) |direction| return openSplit(init, opts, direction);
 
     const file = Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .read_write }) catch
         fatal(io, "there is no terminal to draw in", .{});
@@ -104,6 +115,8 @@ fn parse(args: []const [:0]const u8) ?Options {
     var width: ?u16 = null;
     var watching = false;
     var mcp = false;
+    var split: ?Direction = null;
+    var size: ?f32 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -116,6 +129,15 @@ fn parse(args: []const [:0]const u8) ?Options {
             watching = true;
         } else if (std.mem.eql(u8, arg, "--mcp")) {
             mcp = true;
+        } else if (std.mem.eql(u8, arg, "--split")) {
+            i += 1;
+            if (i == args.len) return null;
+            split = std.meta.stringToEnum(Direction, args[i]) orelse return null;
+        } else if (std.mem.eql(u8, arg, "--size")) {
+            i += 1;
+            if (i == args.len) return null;
+            size = std.fmt.parseFloat(f32, args[i]) catch return null;
+            if (!(size.? > 0 and size.? < 1)) return null;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return null;
         } else if (design == null) {
@@ -124,7 +146,8 @@ fn parse(args: []const [:0]const u8) ?Options {
             page = arg;
         } else return null;
     }
-    return .{ .design = design orelse return null, .page = page, .width = width, .watch = watching, .mcp = mcp };
+    if (size != null and split == null) return null;
+    return .{ .design = design orelse return null, .page = page, .width = width, .watch = watching, .mcp = mcp, .split = split, .size = size };
 }
 
 fn fatal(io: Io, comptime format: []const u8, args: anytype) noreturn {
@@ -147,6 +170,54 @@ fn unknownPage(io: Io, doc: *const Document, title: []const u8) noreturn {
 fn pageTitled(doc: *const Document, title: []const u8) ?usize {
     for (0..doc.pageCount()) |i| if (std.mem.eql(u8, doc.pageName(i), title)) return i;
     return null;
+}
+
+// ---- a split -------------------------------------------------------------
+
+/// Watches the page in a new pane beside this one. Rex closes a pane when its
+/// program ends and sizes it only once that runs, so drawing once won't do.
+fn openSplit(init: std.process.Init, opts: Options, direction: Direction) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const pane = init.environ_map.get("REX_BLOCK") orelse fatal(io, "--split works only in Rex", .{});
+    const rex = if (init.environ_map.get("REX_BIN_DIR")) |dir| try Io.Dir.path.join(arena, &.{ dir, "rex" }) else "rex";
+
+    var split: std.ArrayList([]const u8) = .empty;
+    try split.appendSlice(arena, &.{ rex, "split", "--block", pane, "--split", switch (direction) {
+        .right => "right",
+        .left => "left",
+        .down => "below",
+        .up => "above",
+    } });
+    try split.appendSlice(arena, &.{ "--cwd", try std.process.currentPathAlloc(io, arena), "--shell=none", "--" });
+    try split.appendSlice(arena, &.{ try std.process.executablePathAlloc(io, arena), opts.design });
+    if (opts.page) |title| try split.append(arena, title);
+    if (opts.width) |columns| try split.appendSlice(arena, &.{ "--width", try arena.print("{d}", .{columns}) });
+    try split.append(arena, if (opts.mcp) "--mcp" else "--watch");
+    const new = runRex(io, arena, split.items);
+
+    // Not with `rex split --ratio`: Rex evens new splits out by default.
+    const size = opts.size orelse 0.5;
+    const new_first = direction == .left or direction == .up;
+    const border = try arena.print(
+        \\{{"direction":"{s}","before_block_id":"{s}","after_block_id":"{s}","ratio":{d}}}
+    , .{
+        if (direction == .left or direction == .right) "horizontal" else "vertical",
+        if (new_first) new else pane,
+        if (new_first) pane else new,
+        if (new_first) size else 1 - size,
+    });
+    _ = runRex(io, arena, &.{ rex, "api", "call", "--session", pane, "session.resize_pane", border });
+}
+
+/// Runs Rex's command line and returns what it prints; ends the program with
+/// Rex's own message when that fails.
+fn runRex(io: Io, arena: std.mem.Allocator, argv: []const []const u8) []const u8 {
+    const r = std.process.run(arena, io, .{ .argv = argv }) catch |err|
+        fatal(io, "couldn't run {s}: {t}", .{ argv[0], err });
+    if (!std.meta.eql(r.term, .{ .exited = 0 }))
+        fatal(io, "rex {s} failed: {s}", .{ argv[1], std.mem.trim(u8, r.stderr, " \n") });
+    return std.mem.trim(u8, r.stdout, " \n");
 }
 
 // ---- the design's files --------------------------------------------------
@@ -583,8 +654,23 @@ test "the arguments are a design, a page and options, in any order" {
     try testing.expect(!parse(&.{"a.kw"}).?.watch);
     try testing.expect(parse(&.{ "--mcp", "a.kw" }).?.mcp);
     try testing.expect(!parse(&.{ "a.kw", "--watch" }).?.mcp);
-    for ([_][]const [:0]const u8{ &.{}, &.{ "a.kw", "--width" }, &.{ "a.kw", "--width", "0" }, &.{ "a.kw", "--page" }, &.{ "a.kw", "b", "c" } }) |bad|
-        try testing.expectEqual(null, parse(bad));
+    const split = parse(&.{ "--size", "0.3", "a.kw", "--split", "up" }).?;
+    try testing.expectEqual(.up, split.split);
+    try testing.expectEqual(0.3, split.size);
+    for ([_][]const [:0]const u8{
+        &.{},
+        &.{ "a.kw", "--width" },
+        &.{ "a.kw", "--width", "0" },
+        &.{ "a.kw", "--page" },
+        &.{ "a.kw", "b", "c" },
+        &.{ "a.kw", "--split" },
+        &.{ "a.kw", "--split", "below" },
+        // Only a split has a size, and both panes get some of the space.
+        &.{ "a.kw", "--size", "0.3" },
+        &.{ "a.kw", "--split", "up", "--size", "0" },
+        &.{ "a.kw", "--split", "up", "--size", "1" },
+        &.{ "a.kw", "--split", "up", "--size", "nan" },
+    }) |bad| try testing.expectEqual(null, parse(bad));
 }
 
 test "a page fits the window with a row for the prompt, or takes the width asked for" {
