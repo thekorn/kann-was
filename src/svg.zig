@@ -7,6 +7,8 @@
 //!   black), and a stroke is written only when it has a color and a width.
 //! - Shape opacity below 1 becomes `opacity`. Hidden shapes are skipped,
 //!   and so is everything in a hidden frame.
+//! - The stroke of a frame or ellipse lies inside its edge, as the canvas
+//!   draws it; SVG centers strokes, so its outline is drawn half a stroke in.
 //! - Corner radius is clamped to half the shorter side, as SVG does for rx.
 //! - Text hangs from the top of its bounds (dominant-baseline
 //!   text-before-edge), is anchored at the left, center or right of `w`,
@@ -132,6 +134,22 @@ fn writeRect(w: *Writer, x: f32, y: f32, width: f32, height: f32, radius: f32) W
     if (r > 0) try writeAttr(w, "rx", r);
 }
 
+/// `s` with the outline its stroke is centered on, for the stroke to lie
+/// inside its edge. A vector's stroke is centered on its path.
+fn strokeInside(s: Shape) Shape {
+    if (s.kind == .vector or s.stroke == null or s.stroke_width <= 0) return s;
+    var in = s;
+    const half = @min(s.w, s.h) / 2;
+    // From half the shorter side on, the stroke covers the whole shape.
+    in.stroke_width = @min(s.stroke_width, half);
+    in.x += in.stroke_width / 2;
+    in.y += in.stroke_width / 2;
+    in.w -= in.stroke_width;
+    in.h -= in.stroke_width;
+    in.corner_radius = @max(0, @min(s.corner_radius, half) - in.stroke_width / 2);
+    return in;
+}
+
 /// The element of a rect, ellipse or vector, before its style.
 fn writeOutline(w: *Writer, s: Shape) Writer.Error!void {
     switch (s.kind) {
@@ -191,10 +209,13 @@ fn writeShape(gpa: Allocator, w: *Writer, doc: *const Document, s: Shape, defs: 
                 defs.* += 1;
                 try writeFadedFill(w, s, defs.*, shadow_id);
             } else {
-                try writeOutline(w, s);
+                // A solid stroke hides the fill under it, so one element
+                // draws both.
+                const one = s.image.len == 0 and (s.fill == null or s.stroke == null or s.stroke.?.a == 255);
+                try writeOutline(w, if (one) strokeInside(s) else s);
                 if (shadow_id) |id| try w.print(" filter=\"url(#shadow-{d})\"", .{id});
-                if (s.image.len == 0) {
-                    try writeStyle(w, s);
+                if (one) {
+                    try writeStyle(w, strokeInside(s));
                     return w.writeAll("/>\n");
                 }
                 var fill_only = s;
@@ -204,7 +225,7 @@ fn writeShape(gpa: Allocator, w: *Writer, doc: *const Document, s: Shape, defs: 
             }
             if (s.image.len > 0) try writeImage(w, s, defs);
             if (s.stroke != null and s.stroke_width > 0) {
-                var line = s;
+                var line = strokeInside(s);
                 line.fill = null;
                 try writeOutline(w, line);
                 try writeStyle(w, line);
@@ -568,9 +589,11 @@ test "rect: bounds, corner radius clamped to half the shorter side, fill and str
     try expectBody(&.{
         .{ .id = 0, .kind = .rect, .name = "a", .x = 10, .y = 20.25, .w = 30, .h = 40, .fill = .{ .r = 255, .g = 107, .b = 74 }, .corner_radius = 8 },
         .{ .id = 0, .kind = .rect, .name = "b", .x = 0, .y = 0, .w = 30, .h = 10, .stroke = .{ .r = 0, .g = 0, .b = 0 }, .stroke_width = 2.5, .corner_radius = 99 },
+        .{ .id = 0, .kind = .rect, .name = "c", .x = 0, .y = 0, .w = 30, .h = 10, .fill = .{ .r = 1, .g = 2, .b = 3 }, .stroke = .{ .r = 0, .g = 0, .b = 0 }, .stroke_width = 8 },
     },
         \\<rect x="10" y="20.25" width="30" height="40" rx="8" fill="#ff6b4a"/>
-        \\<rect x="0" y="0" width="30" height="10" rx="5" fill="none" stroke="#000000" stroke-width="2.5"/>
+        \\<rect x="1.25" y="1.25" width="27.5" height="7.5" rx="3.75" fill="none" stroke="#000000" stroke-width="2.5"/>
+        \\<rect x="2.5" y="2.5" width="25" height="5" fill="#010203" stroke="#000000" stroke-width="5"/>
         \\
     );
 }
@@ -592,7 +615,8 @@ test "alpha, shape opacity, and strokes without width or color" {
         .{ .id = 0, .kind = .ellipse, .name = "b", .x = 0, .y = 0, .w = 4, .h = 4, .stroke = .{ .r = 9, .g = 9, .b = 9 }, .stroke_width = 0 },
         .{ .id = 0, .kind = .ellipse, .name = "c", .x = 0, .y = 0, .w = 4, .h = 4, .stroke_width = 3, .opacity = 1.5 },
     },
-        \\<rect x="0" y="0" width="4" height="4" fill="#ffffff" fill-opacity="0.502" stroke="#000000" stroke-opacity="0.749" stroke-width="1" opacity="0.4"/>
+        \\<rect x="0" y="0" width="4" height="4" fill="#ffffff" fill-opacity="0.502" opacity="0.4"/>
+        \\<rect x="0.5" y="0.5" width="3" height="3" fill="none" stroke="#000000" stroke-opacity="0.749" stroke-width="1" opacity="0.4"/>
         \\<ellipse cx="2" cy="2" rx="2" ry="2" fill="none"/>
         \\<ellipse cx="2" cy="2" rx="2" ry="2" fill="none"/>
         \\
@@ -647,7 +671,7 @@ test "gradients export as SVG gradients over the fill, the stroke above them" {
         \\<rect x="10" y="20" width="100" height="50" fill="url(#gradient-1)"/>
         \\<radialGradient id="gradient-2" gradientUnits="userSpaceOnUse" cx="60" cy="70" r="50" gradientTransform="matrix(1 0 0 0.2 0 56)"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></radialGradient>
         \\<rect x="10" y="20" width="100" height="50" fill="url(#gradient-2)"/>
-        \\<rect x="10" y="20" width="100" height="50" fill="none" stroke="#000000" stroke-width="1"/>
+        \\<rect x="10.5" y="20.5" width="99" height="49" fill="none" stroke="#000000" stroke-width="1"/>
         \\
     );
 }
@@ -660,7 +684,7 @@ test "gradients over a fill that fades stay solid, as the canvas draws them" {
         \\<rect x="0" y="0" width="100" height="50" fill="url(#fade-1)"/>
         \\<linearGradient id="gradient-2" gradientUnits="userSpaceOnUse" x1="0" y1="25" x2="100" y2="25"><stop offset="0" stop-color="#000000"/><stop offset="1" stop-color="#0000ff"/></linearGradient>
         \\<rect x="0" y="0" width="100" height="50" fill="url(#gradient-2)"/>
-        \\<rect x="0" y="0" width="100" height="50" fill="none" stroke="#000000" stroke-width="1"/>
+        \\<rect x="0.5" y="0.5" width="99" height="49" fill="none" stroke="#000000" stroke-width="1"/>
         \\
     );
 }
@@ -843,7 +867,7 @@ test "clipping frames, vectors, shadows, pictures, fonts and indents export as S
         \\<ellipse cx="20" cy="30" rx="10" ry="10" fill="none"/>
         \\<clipPath id="image-3"><ellipse cx="20" cy="30" rx="10" ry="10"/></clipPath>
         \\<image x="10" y="20" width="20" height="20" preserveAspectRatio="xMidYMid meet" clip-path="url(#image-3)" href="data:image/png;base64,iVBORw0KGgo="/>
-        \\<ellipse cx="20" cy="30" rx="10" ry="10" fill="none" stroke="#ffffff" stroke-width="1"/>
+        \\<ellipse cx="20" cy="30" rx="9.5" ry="9.5" fill="none" stroke="#ffffff" stroke-width="1"/>
         \\<text xml:space="preserve" x="44" y="20" font-size="16" font-family="Roboto, Inter, Helvetica, Arial, sans-serif" font-weight="600" font-style="italic" letter-spacing="-0.5" text-anchor="start" dominant-baseline="text-before-edge" fill="#000000">Hi</text>
         \\</g>
         \\<path d="M0 100.5L300 100.5" stroke-dasharray="6 5" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke="#b3b3b3" stroke-width="1"/>
@@ -868,7 +892,7 @@ test "a fill that fades is a gradient of its color, below a solid stroke" {
     try testing.expectEqualStrings(
         \\<linearGradient id="fade-1" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="200"><stop offset="0" stop-color="#1d2a3c" stop-opacity="0"/><stop offset="0.4" stop-color="#1d2a3c" stop-opacity="0.8"/><stop offset="1" stop-color="#1d2a3c" stop-opacity="0.8"/></linearGradient>
         \\<rect x="0" y="0" width="100" height="200" fill="url(#fade-1)"/>
-        \\<rect x="0" y="0" width="100" height="200" fill="none" stroke="#ffffff" stroke-width="2"/>
+        \\<rect x="1" y="1" width="98" height="198" fill="none" stroke="#ffffff" stroke-width="2"/>
         \\<linearGradient id="fade-2" gradientUnits="userSpaceOnUse" x1="200" y1="0" x2="200" y2="50"><stop offset="0" stop-color="#000000"/><stop offset="0.5" stop-color="#000000"/><stop offset="1" stop-color="#000000" stop-opacity="0"/></linearGradient>
         \\<linearGradient id="fade-2-x" gradientUnits="userSpaceOnUse" x1="200" y1="0" x2="300" y2="0"><stop offset="0" stop-color="#ffffff" stop-opacity="0"/><stop offset="0.5" stop-color="#ffffff" stop-opacity="0.833"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
         \\<mask id="fade-2-mask"><rect x="200" y="0" width="100" height="50" fill="url(#fade-2-x)"/></mask>
