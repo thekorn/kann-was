@@ -1,7 +1,7 @@
 // Draws the film's frames in Chrome: CHROME, or the one agent-browser installed.
-// It draws the teaser, index.html, or with FILM=boarding-pass that film, in 9:16 with
-// VERTICAL=1. Each goes into its own folder: out/wide, out/vertical, out/boarding-pass
-// or out/boarding-pass-vertical.
+// It draws the teaser, index.html, or with FILM=boarding-pass or FILM=rex that film, the
+// first two in 9:16 with VERTICAL=1. Each goes into its own folder: out/wide, out/vertical,
+// out/boarding-pass, out/boarding-pass-vertical or out/rex.
 //   node render.mjs stills 0.5 1.2 …    → stills/*.jpg, at these seconds
 //   node render.mjs frames from to  →    frames/*.jpg, 8 samples a frame
 //   node render.mjs smooth from to      → smooth/*.jpg, 32 samples a frame

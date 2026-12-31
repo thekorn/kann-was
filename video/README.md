@@ -1,6 +1,6 @@
 # Films
 
-Both are 60 fps with sound, on one 96 BPM beat, with the same look and ending.
+All are 60 fps with sound, on one 96 BPM beat, with the same look and ending.
 
 The 20-second "Coming soon" teaser, `index.html`, `film.js` and `music.py`:
 
@@ -12,11 +12,17 @@ The 25-second boarding pass film, `boarding-pass.html`, `boarding-pass.js` and `
 - `kann-was-boarding-pass.mp4` is 1920 × 1080.
 - `kann-was-boarding-pass-vertical.mp4` is 1080 × 1920.
 
+The 42-second Rex film, `rex.html`, `rex.js` and `rex.py`, shows the boarding pass with `kann-was-cli terminal` in [Rex](https://superlogical.com/rex): in a split on any side, drawn again after an edit, as a single frame, changed by an agent, and opened from the file browser as a block that is back after Rex restarts:
+
+- `kann-was-rex.mp4` is 1920 × 1080.
+
 The headlines of the vertical films stay clear of what Reels, Shorts and TikTok lay over a video. `P(wide, vertical)` in a film's `.js` file holds what differs between its two layouts.
 
-The `.js` file of a film animates its page on one timeline and the `.py` file synthesizes its soundtrack, so a change to the timing in one needs the same change in the other. `film.css`, `kit.js` and `kit.py` hold what the films share. The editor in the films is a simplified copy drawn in HTML, not a recording of the app.
+The `.js` file of a film animates its page on one timeline and the `.py` file synthesizes its soundtrack, so a change to the timing in one needs the same change in the other. `film.css`, `kit.js` and `kit.py` hold what the films share, and `pass.js` the boarding pass and the edits made to it. The editor and Rex's window in the films are simplified copies drawn in HTML, not recordings of the apps.
 
 `boarding-pass.svg` is `examples/Boarding Pass.fig` as kann-was imports and exports it, with one difference: the airline's logo, plane and flight number are replaced with neutral ones, because the film is advertising and the airline isn't part of it. The chat's two edits, the lines of the diff and their count come from making the same edits in the app, with mock replies instead of a live model.
+
+Everything `kann-was-cli terminal` does in the Rex film was run first in Rex 1.0.2 for Mac with Rex Server 1.1.0-preview.4, on that design: the panes and their sizes, the lines under the page, the file browser, the command palette and the restart match what it showed. The agent's chat is made up; its edits were made there through `kann-was-mcp`, without a live model.
 
 To render them again you need Node, [uv](https://docs.astral.sh/uv/), ffmpeg and Chrome, which Amp orbs have. Elsewhere, set `CHROME` to the browser's path:
 
@@ -27,6 +33,7 @@ pnpm install
 VERTICAL=1 ./render.sh kann-was-coming-soon-vertical.mp4
 FILM=boarding-pass ./render.sh kann-was-boarding-pass.mp4
 FILM=boarding-pass VERTICAL=1 ./render.sh kann-was-boarding-pass-vertical.mp4
+FILM=rex ./render.sh kann-was-rex.mp4
 ```
 
-To look at single moments, `node render.mjs stills 5.4 17.6` writes them to `out/wide/stills/`, and with `FILM=boarding-pass` to `out/boarding-pass/stills/`.
+To look at single moments, `node render.mjs stills 5.4 17.6` writes them to `out/wide/stills/`, and with `FILM=boarding-pass` or `FILM=rex` to `out/boarding-pass/stills/` or `out/rex/stills/`.
