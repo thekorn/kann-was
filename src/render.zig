@@ -26,6 +26,8 @@ const reflow = @import("reflow.zig");
 
 pub const Theme = struct {
     backdrop: ui.Color = theme.canvas_bg,
+    /// What the backdrop shades into at the bottom.
+    backdrop_bottom: ui.Color = theme.canvas_bottom,
     accent: ui.Color = theme.accent,
     handle_fill: ui.Color = .hex(0xFFFFFF),
     artboard_shadow: ui.Color = .{ .a = 0.1 },
@@ -52,7 +54,7 @@ const min_text_size = 1;
 /// pointer. The text shape in `fb.edit_text` is left out, for the editor's
 /// text field to sit in its place. Shapes off screen are left out too.
 pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.Canvas, fb: canvas.Feedback, th: Theme, cache: *Cache) void {
-    const root = ui.div(c).sizeFull().clip().bg(th.backdrop).gradient(theme.canvas_bottom);
+    const root = ui.div(c).sizeFull().clip().bg(th.backdrop).gradient(th.backdrop_bottom);
     defer root.end();
     // Vectors and pictures up to the window's size, several at once.
     ui.imageLimits(c, .{ .picture_side = 4096, .atlas_side = 8192, .decoded_bytes = 64 << 20 });
@@ -252,6 +254,54 @@ pub fn textLayout(c: *ui.Context, doc: *const document.Document, cache: *Cache, 
             try marks.append(a, .{ .name = try a.dupe(u8, seg.text), .x = x + seg.x, .line = i });
     }
     return .{ .lines = lines.len, .marks = try marks.toOwnedSlice(a) };
+}
+
+/// `box` grown to hold everything `doc`'s shown shapes draw, with room to
+/// spare: their strokes and shadows, and text that runs past its own box.
+/// In design units.
+pub fn extent(c: *ui.Context, doc: *const document.Document, cache: *Cache, box: canvas.Rect) std.mem.Allocator.Error!canvas.Rect {
+    const clips = try doc.clips(c.alloc());
+    const shown = try doc.shown(c.alloc());
+    var all = box;
+    for (doc.shapes.items, clips, shown) |*s, clip, shows| {
+        if (!shows) continue;
+        var r = Painter.upright(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h });
+        if (s.kind == .text) {
+            const styles = textStyles(s.*, 1);
+            r = textBounds(s, cache.lines(c, doc, s) orelse return error.OutOfMemory, @max(styles[0].line_height, styles[1].line_height), 1, r);
+        } else r = outset(r, reachOf(s, 1));
+        if (clip) |cl| r = intersect(r, .{ .x = cl.x, .y = cl.y, .w = cl.w, .h = cl.h });
+        if (r.w > 0 and r.h > 0) all = all.merge(.{ .x = r.x, .y = r.y, .w = r.w, .h = r.h });
+    }
+    return all;
+}
+
+/// How far shape `s` (not text) draws past its box at `zoom`, at most: a
+/// vector's stroke is centered on its outline; a shadow spreads by its blur.
+fn reachOf(s: *const document.Shape, zoom: f32) f32 {
+    var m = s.stroke_width * zoom + 2;
+    if (s.shadow != null) m += (2 * s.shadow_blur + @max(@abs(s.shadow_x), @abs(s.shadow_y))) * zoom;
+    return m;
+}
+
+/// What `lines` of text shape `s`, whose box is `r` at `zoom`, can cover:
+/// a line's and a letter's room around them for what glyphs reach past.
+fn textBounds(s: *const document.Shape, lines: []const text_layout.Line, line_height: f32, zoom: f32, r: ui.Rect) ui.Rect {
+    const anchor = switch (s.text_align) {
+        .left => r.x,
+        .center => r.x + r.w / 2,
+        .right => r.x + r.w,
+    };
+    const shift = @abs(s.firstLineShift() * zoom);
+    const size = s.font_size * zoom;
+    var reach = size + shift;
+    for (lines) |line| reach = @max(reach, line.w * zoom + size + shift);
+    return .{
+        .x = anchor - reach,
+        .y = r.y - line_height,
+        .w = 2 * reach,
+        .h = (@as(f32, @floatFromInt(lines.len)) + 2) * line_height,
+    };
 }
 
 /// What painting worked out once and keeps from frame to frame, so a
@@ -664,13 +714,8 @@ const Painter = struct {
     /// Whether nothing of shape `s` (not text), its stroke and shadow
     /// included, lands on screen.
     fn offscreen(p: *const Painter, s: *const document.Shape) bool {
-        const z = p.view.zoom;
-        // A vector's stroke is centered on its outline; a shadow spreads
-        // by its blur.
-        var m = s.stroke_width * z + 2;
-        if (s.shadow != null) m += (2 * s.shadow_blur + @max(@abs(s.shadow_x), @abs(s.shadow_y))) * z;
         const r = upright(p.view.rectToScreen(.{ .x = s.x, .y = s.y, .w = s.w, .h = s.h }));
-        const out = intersect(.{ .x = r.x - m, .y = r.y - m, .w = r.w + 2 * m, .h = r.h + 2 * m }, p.screen);
+        const out = intersect(outset(r, reachOf(s, p.view.zoom)), p.screen);
         return out.w <= 0 or out.h <= 0;
     }
 
@@ -1148,18 +1193,9 @@ const Painter = struct {
             .right => r.x + r.w,
         };
         var shift = s.firstLineShift() * z;
-        // Nothing to draw when all its lines are off screen, with a line's
-        // and a letter's room around them for what glyphs reach past.
+        // Nothing to draw when all its lines are off screen.
         const line_height = @max(style.line_height, strong.line_height);
-        var reach = size + @abs(shift);
-        for (lines) |line| reach = @max(reach, line.w * z + size + @abs(shift));
-        const bounds: ui.Rect = .{
-            .x = anchor - reach,
-            .y = r.y - line_height,
-            .w = 2 * reach,
-            .h = (@as(f32, @floatFromInt(lines.len)) + 2) * line_height,
-        };
-        const in_view = intersect(bounds, p.visible);
+        const in_view = intersect(textBounds(s, lines, line_height, z, r), p.visible);
         if (in_view.w <= 0 or in_view.h <= 0) return false;
         p.cv = null;
         var y = r.y;
@@ -1383,6 +1419,11 @@ fn decodeDataUrl(a: std.mem.Allocator, url: []const u8) ?[]const u8 {
     const out = a.alloc(u8, n) catch return null;
     dec.decode(out, data) catch return null;
     return out;
+}
+
+/// `r` grown by `m` on every side.
+fn outset(r: ui.Rect, m: f32) ui.Rect {
+    return .{ .x = r.x - m, .y = r.y - m, .w = r.w + 2 * m, .h = r.h + 2 * m };
 }
 
 fn intersect(a: ui.Rect, b: ui.Rect) ui.Rect {
