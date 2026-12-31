@@ -16,12 +16,13 @@ const App = @import("app.zig").App;
 const Document = @import("document.zig").Document;
 const render = @import("render.zig");
 const log = @import("log.zig");
+const mcp_desktop = @import("mcp_desktop.zig");
 
 /// As in the editor (main.zig), so that `log.silence` covers nanoui too.
 pub const std_options: std.Options = .{ .logFn = log.logFn };
 
 const usage =
-    \\Usage: kann-was-show DESIGN [PAGE] [--width COLUMNS] [--watch]
+    \\Usage: kann-was-show DESIGN [PAGE] [--width COLUMNS] [--watch] [--mcp]
     \\
     \\Draws a page of a design in the terminal, which must support the kitty
     \\graphics protocol, as Rex, Ghostty and kitty do.
@@ -32,6 +33,8 @@ const usage =
     \\                   instead of fitting all of it in the window
     \\  --watch          keep the page on the screen and draw it again whenever
     \\                   the design or a file it imports changes, until Ctrl+C
+    \\  --mcp            like --watch, and let agents read and change the design
+    \\                   over MCP meanwhile; they connect with kann-was-mcp
     \\
 ;
 
@@ -40,6 +43,8 @@ const Options = struct {
     page: ?[]const u8 = null,
     width: ?u16 = null,
     watch: bool = false,
+    /// Watches too: agents have the design while the page is shown.
+    mcp: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -69,7 +74,11 @@ pub fn main(init: std.process.Init) !void {
         fatal(io, "this terminal doesn't support the kitty graphics protocol; Rex, Ghostty and kitty do", .{});
     const cell = cellSize(about) orelse fatal(io, "this terminal doesn't say how large its cells are", .{});
     const window = tty.size() orelse fatal(io, "this terminal doesn't say how large it is", .{});
-    if (opts.watch) return watch(init.gpa, &state, tty, opts, files, cell);
+    const server = if (opts.mcp) mcp_desktop.Server.start(init.gpa, &state, .{
+        .runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR"),
+    }, .own) catch |e| fatal(io, "MCP access couldn't start: {t}", .{e}) else null;
+    defer if (server) |s| s.stop();
+    if (opts.watch or opts.mcp) return watch(init.gpa, &state, tty, opts, files, cell, server);
 
     const columns = columnsFor(state.doc.width / state.doc.height, window, cell, opts.width);
     const pixels = try draw(init.gpa, &state, @as(f32, @floatFromInt(columns)) * cell.w);
@@ -94,6 +103,7 @@ fn parse(args: []const [:0]const u8) ?Options {
     var page: ?[]const u8 = null;
     var width: ?u16 = null;
     var watching = false;
+    var mcp = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -104,6 +114,8 @@ fn parse(args: []const [:0]const u8) ?Options {
             if (width == 0) return null;
         } else if (std.mem.eql(u8, arg, "--watch")) {
             watching = true;
+        } else if (std.mem.eql(u8, arg, "--mcp")) {
+            mcp = true;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return null;
         } else if (design == null) {
@@ -112,7 +124,7 @@ fn parse(args: []const [:0]const u8) ?Options {
             page = arg;
         } else return null;
     }
-    return .{ .design = design orelse return null, .page = page, .width = width, .watch = watching };
+    return .{ .design = design orelse return null, .page = page, .width = width, .watch = watching, .mcp = mcp };
 }
 
 fn fatal(io: Io, comptime format: []const u8, args: anytype) noreturn {
@@ -154,8 +166,9 @@ fn load(app: *App, path: []const u8) ?u64 {
 }
 
 /// A number that changes when the design at `path` or a file it imports is
-/// written, replaced or removed.
-fn stamp(app: *const App, path: []const u8) u64 {
+/// written, replaced or removed. A design without a file has 0.
+fn stamp(app: *const App, file: ?[]const u8) u64 {
+    const path = file orelse return 0;
     var hash: std.hash.Wyhash = .init(0);
     stampFile(&hash, app.io, path);
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
@@ -220,7 +233,11 @@ const PageView = struct {
 /// it comes from changes. `files` is the `stamp` the design was opened at.
 /// While it can't be drawn, as when a save broke it, the page drawn last
 /// stays, with the reason under it.
-fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64, cell_then: Cell) !void {
+///
+/// With `server`, agents' calls run in between, and what they change is drawn
+/// too. Their changes are in no file until they save: until then, a file that
+/// changes isn't read, and Ctrl+C asks for another before it drops them.
+fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64, cell_then: Cell, server: ?*mcp_desktop.Server) !void {
     const before = try posix.tcgetattr(tty.file.handle);
     // Reads wait a tenth of a second: how often the files are looked at.
     try posix.tcsetattr(tty.file.handle, .DRAIN, rawMode(before, 1));
@@ -235,6 +252,17 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
     const Seen = struct { files: u64, window: posix.winsize };
     var seen: Seen = .{ .files = files, .window = tty.size() orelse return };
     var read: ?u64 = files;
+    // The design's file and the page to show of it, which agents can switch.
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var path: ?[]const u8 = opts.design;
+    var title_buf: std.ArrayList(u8) = .empty;
+    defer title_buf.deinit(gpa);
+    var title = opts.page;
+    // `doc.revision` as the file has it.
+    var opened = app.doc.revision;
+    var outdated = false;
+    var stopping = false;
+    var refresh = false;
     var sized: ?posix.winsize = null;
     var cell = cell_then;
     var has_page = true;
@@ -246,26 +274,54 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
     defer out.deinit();
     var buf: [4096]u8 = undefined;
     while (true) {
-        const now: Seen = .{ .files = stamp(app, opts.design), .window = tty.size() orelse return };
+        var redraw = false;
+        var stop = false;
+        if (server) |s| {
+            const files_then = stamp(app, path);
+            const shown = [2]u64{ app.design, app.doc.revision };
+            if (s.runWaiting()) {
+                refresh = true;
+                path = if (app.path) |p| std.mem.print(&path_buf, "{s}", .{p}) catch unreachable else if (app.import_name != null) opts.design else null;
+                // A file an agent saved or opened is the design as it is now.
+                // Reading it again would give the layers other ids.
+                if (path == null or read == files_then) read = stamp(app, path);
+                if (!std.mem.eql(u64, &shown, &.{ app.design, app.doc.revision })) {
+                    redraw = true;
+                    if (!has_page) problem = null;
+                    has_page = true;
+                    if (title != null or app.doc.page != 0) {
+                        title_buf.clearRetainingCapacity();
+                        try title_buf.appendSlice(gpa, app.doc.pageName(app.doc.page));
+                        title = title_buf.items;
+                    }
+                }
+            }
+        }
+        const now: Seen = .{ .files = stamp(app, path), .window = tty.size() orelse return };
         // Not in the middle of a save or of dragging the window's edge.
         const settled = std.meta.eql(now, seen);
         seen = now;
-        var redraw = false;
-        var refresh = false;
+        const changed = unsaved(app, opened);
+        if (settled and outdated != (changed and read != now.files)) {
+            outdated = !outdated;
+            refresh = true;
+        }
         // A failed read is tried again even so: what broke it may be in a
         // file it imports only since, which isn't watched yet.
-        if (settled and read != now.files) {
-            read = load(app, opts.design);
+        if (settled and !changed and read != now.files) {
+            read = load(app, path.?);
             if (read != null) {
-                const page = if (opts.page) |title| pageTitled(&app.doc, title) else 0;
+                opened = app.doc.revision;
+                const page = if (title) |t| pageTitled(&app.doc, t) else 0;
                 has_page = page != null;
                 if (page) |i| app.showPage(i);
                 redraw = has_page;
             }
             problem = if (read == null)
-                app.status_buf[0..app.status_len]
+                // A copy, as agents' calls change the status too.
+                std.mem.print(&problem_buf, "{s}", .{app.status_buf[0..app.status_len]}) catch unreachable
             else if (!has_page)
-                std.mem.print(&problem_buf, "The design has no page \"{s}\"", .{opts.page.?}) catch "The design doesn't have the page"
+                std.mem.print(&problem_buf, "The design has no page \"{s}\"", .{title.?}) catch "The design doesn't have the page"
             else
                 null;
             refresh = true;
@@ -273,7 +329,7 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
         if (settled and !std.meta.eql(sized, now.window)) {
             sized = now.window;
             const about = try tty.ask("\x1b[16t", &buf);
-            if (std.mem.findScalar(u8, about, ctrl_c) != null) return;
+            if (std.mem.findScalar(u8, about, ctrl_c) != null) stop = true;
             cell = cellSize(about) orelse cell;
             redraw = has_page;
             refresh = true;
@@ -295,7 +351,7 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
             var keys: [16]u8 = undefined;
             try writeImage(gpa, &out.writer, pixels, try std.mem.print(&keys, "a=t,i={d}", .{next.id}));
             const answer = try tty.ask(out.written(), &buf);
-            if (std.mem.findScalar(u8, answer, ctrl_c) != null) return;
+            if (std.mem.findScalar(u8, answer, ctrl_c) != null) stop = true;
             const drawn = graphicsReply(answer) orelse "no answer";
             if (std.mem.eql(u8, drawn, "OK")) {
                 picture = next;
@@ -314,15 +370,31 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
                 try out.writer.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{p.other()});
             }
             try out.writer.print("\x1b[{d}H", .{now.window.row});
-            if (problem) |why| try out.writer.writeAll(why) else {
-                try out.writer.print("Watching {s}. Ctrl+C stops.", .{Io.Dir.path.basename(opts.design)});
+            const name = if (path) |p| Io.Dir.path.basename(p) else "a new design";
+            if (stopping) {
+                try out.writer.writeAll("An agent's changes aren't saved. Ctrl+C again drops them.");
+            } else if (problem) |why| {
+                try out.writer.writeAll(why);
+            } else if (outdated) {
+                try out.writer.print("{s} changed on disk, but this shows an agent's unsaved changes. Saving them replaces the file.", .{name});
+            } else {
+                try out.writer.print("Watching {s}{s}. Ctrl+C stops.", .{ name, if (changed) ", with an agent's unsaved changes" else "" });
                 if (picture) |p| if (p.rows > high) try out.writer.writeAll(" ↑ and ↓ scroll.");
+                if (server) |s| try out.writer.print(" MCP access is on at {s}.", .{s.path()});
             }
             try tty.file.writeStreamingAll(tty.io, out.written());
+            refresh = false;
         }
 
         const typed = buf[0..try posix.read(tty.file.handle, &buf)];
-        if (std.mem.findScalar(u8, typed, ctrl_c) != null) return;
+        if (stop or std.mem.findScalar(u8, typed, ctrl_c) != null) {
+            if (stopping or !changed) return;
+            stopping = true;
+            refresh = true;
+        } else if (stopping and !changed) {
+            stopping = false;
+            refresh = true;
+        }
         const p = picture orelse continue;
         const to = scrolled(top, typed, high, p.rows -| high);
         if (to == top) continue;
@@ -334,6 +406,12 @@ fn watch(gpa: std.mem.Allocator, app: *App, tty: Tty, opts: Options, files: u64,
 }
 
 const ctrl_c = 3;
+
+/// Whether agents changed the design since it was read, at revision
+/// `opened`, or saved. A Figma file is unsaved from the start.
+fn unsaved(app: *const App, opened: u64) bool {
+    return app.dirty() and (app.import_name == null or app.doc.revision != opened);
+}
 
 /// The page as the terminal holds it: `row` of its pixels to a row.
 const Picture = struct {
@@ -503,6 +581,8 @@ test "the arguments are a design, a page and options, in any order" {
     try testing.expect(o.watch);
     try testing.expectEqual(null, parse(&.{"a.kw"}).?.page);
     try testing.expect(!parse(&.{"a.kw"}).?.watch);
+    try testing.expect(parse(&.{ "--mcp", "a.kw" }).?.mcp);
+    try testing.expect(!parse(&.{ "a.kw", "--watch" }).?.mcp);
     for ([_][]const [:0]const u8{ &.{}, &.{ "a.kw", "--width" }, &.{ "a.kw", "--width", "0" }, &.{ "a.kw", "--page" }, &.{ "a.kw", "b", "c" } }) |bad|
         try testing.expectEqual(null, parse(bad));
 }

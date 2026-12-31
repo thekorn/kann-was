@@ -171,12 +171,15 @@ just show examples/pages.kw "Sign in"     # the page with that title
 just show examples/pages.kw Welcome --width 60
 just show examples/pages.kw --watch       # draws it again when the file changes
 just show examples/long.kw --width 80 --watch   # a long page, which scrolls
+just show examples/pages.kw --mcp         # and lets agents change the design
 kann-was-show design.kw                   # where the Nix package is installed
 ```
 
-The whole page fits the window. A long page gets small that way, so `--width` draws it that many columns wide instead, and you scroll back to its top. Pages you drew before stay in the scrollback. The design is only read, and Figma's `.fig` files work too. A title the design doesn't have lists the ones it has.
+The whole page fits the window. A long page gets small that way, so `--width` draws it that many columns wide instead, and you scroll back to its top. Pages you drew before stay in the scrollback. Without `--mcp` the design is only read. Figma's `.fig` files work too. A title the design doesn't have lists the ones it has.
 
 With `--watch` the page fills the window until Ctrl+C and is drawn again whenever the design, a file it imports or the window's size changes. If a save breaks the design, the last good page stays and the line under it says what is wrong. A page that `--width` makes taller than the window scrolls with the wheel or the arrow keys, and keeps its place when it is drawn again. Afterwards the terminal is as it was before.
+
+`--mcp` does what `--watch` does and also lets agents work on the design, with the same tools and the same `kann-was-mcp` as [the desktop editor](#letting-agents-work-on-a-design-mcp). Each change shows in the terminal right away, but is written to the file only when the agent saves. Until then the line under the page says so, the file isn't read again if something else changes it, and Ctrl+C asks for a second one before it drops the changes. The terminal can't ask you anything else, so agents can't delete a page or discard unsaved changes there. They can change a Figma file you opened but not save it: import it in the desktop editor and save it as a `.kw` design first.
 
 The picture travels inside the terminal's own output, so it also shows over SSH. tmux doesn't pass it on, and there `kann-was-show` says that the terminal doesn't support the protocol. It doesn't run on Windows yet.
 
@@ -403,6 +406,7 @@ MCP access is off unless you turn it on for one run of the editor:
 ```sh
 kann-was --mcp design.kw      # or KANN_WAS_MCP=1 kann-was design.kw
 just run-app --mcp design.kw  # from a checkout
+kann-was-show --mcp design.kw # in the terminal, without the editor's window
 ```
 
 The status bar then says "MCP access is on", and the editor prints the socket path. It listens on a Unix socket, `<pid>.sock` in `$XDG_RUNTIME_DIR/kann-was` (otherwise `/tmp/kann-was-<uid>`). The editor refuses a directory another user could enter, and the socket is readable only by you. No network port is opened. Closing the editor removes the socket, and so do Ctrl+C, `kill` and logging out.
@@ -437,7 +441,7 @@ Layers are named by the numeric `id` the read tools report, or by their path in 
 - **Files:** agents open, save and export only in folders where you opened or saved a design during this run, including one named on the command line. `list_designs` shows them. They can't follow links out of those folders, and they need `overwrite: true` to replace another file there. A new design you haven't saved yet can't be saved by an agent until you choose its file once.
 - **Unsaved work:** `new_design`, `open_design` and `replace_design` refuse while the design has unsaved changes. If the agent asks to discard them, the editor asks you, and Keep Changes is the default. Replacing or opening a design can't be undone.
 - **Sharing the window:** a call waits while you drag on the canvas or a dialog is open, then runs. Text you are typing on the canvas or in the inspector is committed as its own undo step before an agent's edit.
-- **Where:** the desktop editor on Linux and macOS (tested on Linux). The web editor and Windows have no MCP access. Each editor serves the one design in its window, to up to 8 clients at once.
+- **Where:** the desktop editor and [`kann-was-show`](#show-a-page-in-the-terminal) on Linux and macOS (tested on Linux). The web editor and Windows have no MCP access. Each editor serves the one design in its window, to up to 8 clients at once.
 - The edits follow the kannwas 2 rules: layers nest only in plain frames, not in instances, and a layer the file already places keeps its parent.
 
 ## Development environment

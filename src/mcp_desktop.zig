@@ -1,5 +1,5 @@
 //! The desktop editor's MCP server, on only when the editor starts with
-//! `--mcp` (or `KANN_WAS_MCP=1`).
+//! `--mcp` (or `KANN_WAS_MCP=1`). `kann-was-show --mcp` runs it too.
 //!
 //! It listens on a Unix socket in a directory only this user can enter
 //! (`mcp_socket.zig`); `kann-was-mcp` relays an MCP client's stdio to it.
@@ -475,9 +475,14 @@ fn boolean(args: json.Value, key: []const u8) bool {
 /// How many MCP clients may be connected at once; more are turned away.
 pub const max_clients = 8;
 
+/// How calls reach the UI thread: through the main loop of nanoui, or, in a
+/// program that doesn't run it, when that calls `Server.runWaiting`.
+pub const Loop = enum { nanoui, own };
+
 pub const Server = struct {
     gpa: Allocator,
     app: *App,
+    loop: Loop,
     /// The server's own threads' I/O, apart from the UI's.
     threaded: Io.Threaded,
     listener: Io.net.Server,
@@ -493,13 +498,14 @@ pub const Server = struct {
         Io.net.UnixAddress.ListenError || std.Thread.SpawnError;
 
     /// Starts listening on this editor's socket in the private directory.
-    pub fn start(gpa: Allocator, app: *App, env: mcp_socket.Env) StartError!*Server {
+    pub fn start(gpa: Allocator, app: *App, env: mcp_socket.Env, loop: Loop) StartError!*Server {
         if (comptime !mcp_socket.supported) return error.Unsupported;
         const s = try gpa.create(Server);
         errdefer gpa.destroy(s);
         s.* = .{
             .gpa = gpa,
             .app = app,
+            .loop = loop,
             .threaded = .init(gpa, .{}),
             .listener = undefined,
             .path_buf = undefined,
@@ -533,6 +539,21 @@ pub const Server = struct {
     /// The socket clients connect to.
     pub fn path(s: *const Server) [:0]const u8 {
         return s.path_buf[0..s.path_len :0];
+    }
+
+    /// Runs the calls that wait for the UI thread, which must be this one, and
+    /// says whether there were any. Only for `Loop.own`.
+    pub fn runWaiting(s: *Server) bool {
+        var ran = false;
+        for (&s.clients) |*client| {
+            s.lock();
+            const waiting = client.pending;
+            s.unlock();
+            if (!waiting) continue;
+            Client.run(client);
+            ran = true;
+        }
+        return ran;
     }
 
     /// Stops accepting, ends every connection, answers calls still waiting
@@ -684,7 +705,7 @@ const Client = struct {
         cl.done = .unset;
         cl.pending = true;
         s.unlock();
-        if (!nanoui.App.onMain(cl, run)) {
+        if (s.loop == .nanoui and !nanoui.App.onMain(cl, run)) {
             s.lock();
             defer s.unlock();
             cl.pending = false;
@@ -1007,7 +1028,7 @@ test "the socket answers clients in the private directory and is removed on stop
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const server = try Server.start(testing.allocator, &f.app, .{ .runtime_dir = f.root });
+    const server = try Server.start(testing.allocator, &f.app, .{ .runtime_dir = f.root }, .own);
     var stopped = false;
     defer if (!stopped) server.stop();
     const sock = try f.arena.allocator().dupeSentinel(u8, server.path(), 0);
@@ -1038,6 +1059,18 @@ test "the socket answers clients in the private directory and is removed on stop
     const listed = list.object.get("result").?.object.get("tools").?.array.items;
     try testing.expectEqual(tools.len, listed.len);
     try testing.expectEqualStrings("list_designs", listed[0].object.get("name").?.string);
+
+    // A call runs on this thread, when it asks for the calls waiting.
+    try testing.expect(!server.runWaiting());
+    try writer.interface.writeAll(
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add_page","arguments":{"name":"From an agent"}}}
+        \\
+    );
+    try writer.interface.flush();
+    while (!server.runWaiting()) try testing.io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expectEqualStrings("From an agent", f.app.doc.pageName(f.app.doc.page));
+    const called = try json.parseFromSliceLeaky(json.Value, a, (try mcp.readLine(&reader.interface, &line, mcp.max_message)).?, .{});
+    try testing.expect(!called.object.get("result").?.object.get("isError").?.bool);
 
     // Stopping ends the connection and removes the socket.
     server.stop();
