@@ -1,6 +1,6 @@
 # Films
 
-All are 60 fps with sound, on one 96 BPM beat, with the same look and ending.
+All are 60 fps with sound, on one 96 BPM beat, with the same look. They end on the logo over "Coming soon", and the Rex film on the logo over www.kann-was.design.
 
 The 20-second "Coming soon" teaser, `index.html`, `film.js` and `music.py`:
 

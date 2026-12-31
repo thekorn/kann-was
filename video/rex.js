@@ -448,7 +448,7 @@ sticker("It’s back.", 70, 800, -5, 190, 35.9375, 37.9);
 tl.to(cam, { z: 1.56, duration: 2.4, ease: "sine.inOut" }, 35.9);
 
 // ---- the logo, 38.75 to 42.5 -----------------------------------------------
-logo(38.75);
+logo(38.75, "www.kann-was.design");
 tl.set({}, {}, 42.5);
 
 // ---- drawing what isn't a plain tween --------------------------------------

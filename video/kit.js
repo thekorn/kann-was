@@ -79,9 +79,9 @@ function sticker(text, x, y, rot, size, a, b) {
   tl.set(e, { visibility: "hidden" }, b + 0.25);
 }
 
-// ---- the logo, landing at `at` for 3.75 s ----------------------------------
+// ---- the logo, landing at `at` for 3.75 s, over a pill with `words` ---------
 const reveal = { r: 0, shake: 0 };
-function logo(at) {
+function logo(at, words = "Coming soon") {
   $("#s6").innerHTML = `
     <svg id="rays"></svg>
     <div id="confetti"></div>
@@ -159,7 +159,7 @@ function logo(at) {
   );
   letters.forEach((l, i) => tl.set(l, { opacity: 1 }, at + 0.78 + i * 0.045));
   const soon = $("#soon");
-  soon.innerHTML = [..."Coming soon"].map((c) => `<span>${c}</span>`).join("");
+  soon.innerHTML = [...words].map((c) => `<span>${c}</span>`).join("");
   ft(
     soon,
     { xPercent: -50, scale: 3.2, rotation: 9, opacity: 0 },
@@ -173,11 +173,12 @@ function logo(at) {
     { shake: 0, duration: 0.45, ease: "power2.out", immediateRender: false },
     at + 1.25,
   );
+  const lag = 0.28 / (words.length - 1); // so that long words land before the end too
   [at + 2.5, at + 3.125].forEach((hop) =>
     $$("span", soon).forEach((s, i) =>
       tl
-        .to(s, { y: -20, duration: 0.11, ease: "power2.out" }, hop + i * 0.028)
-        .to(s, { y: 0, duration: 0.32, ease: "bounce.out" }, hop + i * 0.028 + 0.11),
+        .to(s, { y: -20, duration: 0.11, ease: "power2.out" }, hop + i * lag)
+        .to(s, { y: 0, duration: 0.32, ease: "bounce.out" }, hop + i * lag + 0.11),
     ),
   );
   tl.to("#m-pencil", { rotation: 10, duration: 0.12, ease: "power2.out" }, at + 2.5).to(
