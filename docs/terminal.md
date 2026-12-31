@@ -9,7 +9,7 @@ just show examples/pages.kw               # the first page
 just show examples/pages.kw "Sign in"     # the page with that title
 just show examples/pages.kw "Sign in" --frame email   # only that frame of the page
 just show examples/components.kw --frame card/actions # a frame in another frame
-just show examples/components.kw --list-frames        # the paths --frame takes there
+just show examples/pages.kw --list-frames             # every page's frames, for --frame
 just show examples/pages.kw Welcome --width 60
 just show examples/pages.kw --watch       # draws it again when the file changes
 just show examples/long.kw --width 80 --watch   # a long page, which scrolls
@@ -20,7 +20,7 @@ kann-was-show design.kw                   # where the Nix package is installed
 
 The whole page fits the window. A long page gets small that way, so `--width` draws it that many columns wide instead, and you scroll back to its top. Pages you drew before stay in the scrollback. Without `--mcp` the design is only read. Figma's `.fig` files work too. A title the design doesn't have lists the ones it has.
 
-`--frame` takes the frame's name in the design file, after the names of the frames it is in, as in `card/actions`. `--list-frames` prints the path of every frame on the page, one a line, instead of drawing it, and works in any terminal and in pipes. The frame looks as it does on the page, with what is under and over it, and a shadow outside its edges is cut off. It works with all the other options. With `--watch` or `--mcp`, a page that doesn't have the frame, because you switched pages or the frame was deleted, shows whole, and the line under it says so.
+`--frame` takes the frame's name in the design file, after the names of the frames it is in, as in `card/actions`. `--list-frames` prints the path of every frame on the page, one a line, instead of drawing it; without a page title it lists every page's, indented under the page's title if the design has several. It works in any terminal and in pipes. The frame looks as it does on the page, with what is under and over it, and a shadow outside its edges is cut off. `--frame` works with all the other options. With `--watch` or `--mcp`, a page that doesn't have the frame, because you switched pages or the frame was deleted, shows whole, and the line under it says so.
 
 With `--watch` the page fills the window until Ctrl+C and is drawn again whenever the design, a file it imports or the window's size changes. The left and right arrow keys switch to the design's other pages, and the line under the page says which one it is. If a save breaks the design, the last good page stays and the line under it says what is wrong. A page that `--width` makes taller than the window scrolls with the wheel or the up and down arrow keys, and keeps its place when it is drawn again. Afterwards the terminal is as it was before.
 

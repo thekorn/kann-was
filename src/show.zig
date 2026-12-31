@@ -42,7 +42,8 @@ const usage =
     \\  --frame PATH       draw only this frame of the page: its name in the design
     \\                     file, after those of the frames it is in, as card/actions
     \\  --list-frames      print the path of every frame on the page, one a line,
-    \\                     instead of drawing it; needs no graphics
+    \\                     instead of drawing it; without PAGE, those of every
+    \\                     page under its title; needs no graphics
     \\  --width COLUMNS    draw the page this wide, however tall that makes it,
     \\                     instead of fitting all of it in the window
     \\  --watch            keep the page on the screen and draw it again whenever
@@ -97,7 +98,13 @@ pub fn main(init: std.process.Init) !void {
     if (opts.list_frames) {
         var buf: [1024]u8 = undefined;
         var w = Io.File.stdout().writerStreaming(io, &buf);
-        try writeFrames(&w.interface, &state, "");
+        if (opts.page != null or state.doc.pageCount() == 1) {
+            try writeFrames(&w.interface, &state, "");
+        } else for (0..state.doc.pageCount()) |i| {
+            state.showPage(i);
+            try w.interface.print("{s}\n", .{state.doc.pageName(i)});
+            try writeFrames(&w.interface, &state, "  ");
+        }
         return w.interface.flush();
     }
     if (opts.frame) |path| if (frameAt(&state, path) == null) unknownFrame(io, &state, path);
