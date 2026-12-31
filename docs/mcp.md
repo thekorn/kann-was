@@ -2,7 +2,7 @@
 
 The desktop editor can let AI agents such as Amp, Claude Code or Zed's agent read and change the design open in its window over the [Model Context Protocol](https://modelcontextprotocol.io). Agents see unsaved changes too. Every change shows on the canvas right away, and you can undo it with Ctrl+Z like your own.
 
-![Your agent talks to kann-was-mcp over stdio, which talks over a socket to the design open in kann-was or kann-was-show. You edit and undo in the same open design, and saving writes it to design.kw.](diagrams/mcp.excalidraw.svg)
+![Your agent talks to kann-was-mcp over stdio, which talks over a socket to the design open in kann-was or kann-was-cli. You edit and undo in the same open design, and saving writes it to design.kw.](diagrams/mcp.excalidraw.svg)
 
 ## Connect an agent
 
@@ -11,9 +11,9 @@ If you use the [Mac app](getting-started.md#mac-app), follow the instructions th
 MCP access is off unless you turn it on for one run of the editor:
 
 ```sh
-kann-was --mcp design.kw      # or KANN_WAS_MCP=1 kann-was design.kw
-just run-app --mcp design.kw  # from a checkout
-kann-was-show --mcp design.kw # in the terminal, without the editor's window
+kann-was --mcp design.kw               # or KANN_WAS_MCP=1 kann-was design.kw
+just run-app --mcp design.kw           # from a checkout
+kann-was-cli terminal --mcp design.kw  # in the terminal, without the editor's window
 ```
 
 The status bar then says "MCP access is on", and the editor prints the socket path. It listens on a Unix socket, `<pid>.sock` in `$XDG_RUNTIME_DIR/kann-was` (otherwise `/tmp/kann-was-<uid>`). The editor refuses a directory another user could enter, and the socket is readable only by you. No network port is opened. Closing the editor removes the socket, and so do Ctrl+C, `kill` and logging out.
@@ -57,5 +57,5 @@ Layers are named by the numeric `id` the read tools report, or by their path in 
 - **Files:** agents open, save and export only in folders where you opened or saved a design during this run, including one named on the command line. `list_designs` shows them. They can't follow links out of those folders, and they need `overwrite: true` to replace another file there. A new design you haven't saved yet can't be saved by an agent until you choose its file once.
 - **Unsaved work:** `new_design`, `open_design` and `replace_design` refuse while the design has unsaved changes. If the agent asks to discard them, the editor asks you, and Keep Changes is the default. Replacing or opening a design can't be undone.
 - **Sharing the window:** a call waits while you drag on the canvas or a dialog is open, then runs. Text you are typing on the canvas or in the inspector is committed as its own undo step before an agent's edit.
-- **Where:** the desktop editor and [`kann-was-show`](terminal.md) on Linux and macOS (tested on Linux). The web editor and Windows have no MCP access. Each editor serves the one design in its window, to up to 8 clients at once.
+- **Where:** the desktop editor and [`kann-was-cli terminal`](terminal.md) on Linux and macOS (tested on Linux). The web editor and Windows have no MCP access. Each editor serves the one design in its window, to up to 8 clients at once.
 - The edits follow the kannwas 2 rules: layers nest only in plain frames, not in instances, and a layer the file already places keeps its parent.

@@ -1,12 +1,13 @@
-//! The Rex block `design.kann-was.show`: `kann-was-show --rex-plugin`, which
-//! Rex runs once for all of them when its init.lua has
+//! The Rex block `design.kann-was.show`: `kann-was-cli terminal --rex-plugin`,
+//! which Rex runs once for all of them when its init.lua has
 //!
-//!     rex.plugin{ name = "kann-was", command = { "/path/to/kann-was-show", "--rex-plugin" } }
+//!     rex.plugin{ name = "kann-was", command = { "/path/to/kann-was-cli", "terminal", "--rex-plugin" } }
 //!
 //! Rex and its plugins exchange JSON messages, one to a line, over two pipes.
 //! What a block shows goes to a socket instead, as the output of a terminal
 //! program, and what is typed in it comes back there. So each block runs
-//! `kann-was-show --watch` in a terminal of its own, and this passes both on.
+//! `kann-was-cli terminal --watch` in a terminal of its own, and this passes
+//! both on.
 //!
 //! Rex doesn't document this yet. It is what Rex 1.1.0-preview.4 does with
 //! its own plugins, at the API revision below. Later versions of Rex go on
@@ -206,7 +207,7 @@ const Plugin = struct {
             return .{ .code = "invalid_input", .message = "path must be absolute, and width at least 1" };
         }
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
-        try argv.appendSlice(arena, &.{ p.exe, try arena.dupeSentinel(u8, options.path, 0) });
+        try argv.appendSlice(arena, &.{ p.exe, "terminal", try arena.dupeSentinel(u8, options.path, 0) });
         if (options.page) |page| try argv.append(arena, try arena.dupeSentinel(u8, page, 0));
         if (options.frame) |path| try argv.appendSlice(arena, &.{ "--frame", try arena.dupeSentinel(u8, path, 0) });
         if (options.width) |width| try argv.appendSlice(arena, &.{ "--width", try arena.printSentinel("{d}", .{width}, 0) });
@@ -415,7 +416,7 @@ fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
 
 const testing = std.testing;
 
-/// Rex's side of a plugin that runs `script` in place of kann-was-show.
+/// Rex's side of a plugin that runs `script` in place of kann-was-cli.
 const FakeRex = struct {
     tmp: testing.TmpDir,
     listening: Io.net.Server,
@@ -427,7 +428,7 @@ const FakeRex = struct {
     fn start(rex: *FakeRex, arena: Allocator, script: []const u8) !void {
         const io = testing.io;
         rex.tmp = testing.tmpDir(.{});
-        try rex.tmp.dir.writeFile(io, .{ .sub_path = "show", .data = script, .flags = .{ .permissions = .executable_file } });
+        try rex.tmp.dir.writeFile(io, .{ .sub_path = "cli", .data = script, .flags = .{ .permissions = .executable_file } });
         const dir = try rex.tmp.dir.realPathFileAlloc(io, ".", arena);
         const endpoint = try arena.print("{s}/s", .{dir});
         rex.listening = try (try Io.net.UnixAddress.init(endpoint)).listen(io, .{});
@@ -438,7 +439,7 @@ const FakeRex = struct {
         for (down ++ up) |fd| keepFromChildren(fd);
         rex.to = down[1];
         rex.from = up[0];
-        rex.plugin = .{ .gpa = testing.allocator, .io = io, .exe = try arena.printSentinel("{s}/show", .{dir}, 0), .in = down[0], .out = up[1] };
+        rex.plugin = .{ .gpa = testing.allocator, .io = io, .exe = try arena.printSentinel("{s}/cli", .{dir}, 0), .in = down[0], .out = up[1] };
         rex.thread = try .spawn(.{}, Plugin.serve, .{&rex.plugin});
         try rex.say(try arena.print("{{\"type\":\"hello\",\"api_revision\":70,\"data_endpoint\":\"{s}\"}}", .{endpoint}));
     }
@@ -483,7 +484,7 @@ fn expectShown(fd: posix.fd_t, arena: Allocator, end: []const u8) ![]const u8 {
     return shown.items;
 }
 
-test "a block runs kann-was-show in Rex's terminal, tries again when it fails and closes when it stops" {
+test "a block runs kann-was-cli in Rex's terminal, tries again when it fails and closes when it stops" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -523,7 +524,7 @@ test "a block runs kann-was-show in Rex's terminal, tries again when it fails an
     try writeAll(screen, "\x03\x00\x00\x00\x01\x01\x01\x00\x00");
     try writeAll(screen, "\x00\x01\r");
     const again = try expectShown(screen, arena, "24 80\r\n");
-    try testing.expect(std.mem.endsWith(u8, again, "/x/a.kw|Sign in|--frame|card/ok|--width|30|--watch|24 80\r\n"));
+    try testing.expect(std.mem.endsWith(u8, again, "terminal|/x/a.kw|Sign in|--frame|card/ok|--width|30|--watch|24 80\r\n"));
     try writeAll(screen, "\x02\x00\x00\x00\x10\x00\x00\x00\x32\x00\x00\x00\x0a\x00\x00\x00\x08\x00\x00\x00\x10");
     try writeAll(screen, "\x01\x00\x00\x00\x03hi\r");
     const resized = try expectShown(screen, arena, "10 50\r\n");

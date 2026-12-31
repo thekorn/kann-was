@@ -78,19 +78,19 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(mcp_bridge);
     macApp(b, target, exe, mcp_bridge);
 
-    // Draws a page of a design in a terminal such as Rex, over the kitty
-    // graphics protocol: `just show design.kw "Page"`.
-    const show = b.addExecutable(.{
-        .name = "kann-was-show",
+    // Works with designs from the command line, such as to draw a page in a
+    // terminal such as Rex: `just cli terminal design.kw "Page"`.
+    const cli = b.addExecutable(.{
+        .name = "kann-was-cli",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/show.zig"),
+            .root_source_file = b.path("src/cli.zig"),
             .target = target,
             .optimize = optimize,
             .imports = imports,
         }),
     });
-    b.installArtifact(show);
-    b.step("show", "Build the terminal page viewer into zig-out/bin/").dependOn(&b.addInstallArtifact(show, .{}).step);
+    b.installArtifact(cli);
+    b.step("cli", "Build the command line tool into zig-out/bin/").dependOn(&b.addInstallArtifact(cli, .{}).step);
 
     // The editor rendered offscreen to a PNG: `zig build snapshot -- out.png`.
     const snapshot = b.addRunArtifact(b.addExecutable(.{

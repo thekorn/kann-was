@@ -1,8 +1,8 @@
 kannwas 2
 
 // A page much taller than a window, to try scrolling with: in a terminal,
-// `just show examples/long.kw --width 80 --watch` keeps its place while you
-// edit it.
+// `just cli terminal examples/long.kw --width 80 --watch` keeps its place
+// while you edit it.
 colors = tokens {
   paper: #F5F1EA,
   card: #FFFFFF,

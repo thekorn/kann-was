@@ -27,11 +27,11 @@ coverage *args:
 run-app *args:
     LD_LIBRARY_PATH="${KANN_WAS_LIBRARY_PATH:-}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" zig build run -Doptimize="${KANN_WAS_OPTIMIZE:-ReleaseFast}" -- {{ args }}
 
-# Draw a page of a design, or a frame on it with --frame, in this terminal, which must support the kitty graphics protocol, as Rex does: just show design.kw "Page title" --width 100
+# Run kann-was-cli, optimized, such as to draw a page of a design in this terminal, which must support the kitty graphics protocol, as Rex does: just cli terminal design.kw "Page title" --width 100
 [no-exit-message, positional-arguments]
-show design *args:
-    @zig build show -Doptimize=ReleaseFast
-    @zig-out/bin/kann-was-show "$@"
+cli *args:
+    @zig build cli -Doptimize=ReleaseFast
+    @zig-out/bin/kann-was-cli "$@"
 
 # Build the Mac app, zig-out/KannWas.app, for macOS 13 and later and sign it ad hoc (macOS only)
 mac-app:

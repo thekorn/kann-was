@@ -1,26 +1,26 @@
 # Show a page or frame in the terminal
 
-`kann-was-show` draws one page of a design, or one frame on it, right in the terminal, as the canvas shows it and cut to its artboard or to the frame. The terminal must support the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), as [Rex](https://superlogical.com/rex), Ghostty and kitty do.
+`kann-was-cli terminal` draws one page of a design, or one frame on it, right in the terminal, as the canvas shows it and cut to its artboard or to the frame. The terminal must support the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), as [Rex](https://superlogical.com/rex), Ghostty and kitty do.
 
-Run these examples from the repository root in the [devenv shell](development.md), or use `kann-was-show` directly with the Nix package:
+Run these examples from the repository root in the [devenv shell](development.md), or use `kann-was-cli` directly with the Nix package:
 
 ```sh
-just show examples/pages.kw               # the first page
-just show examples/pages.kw "Sign in"     # the page with that title
-just show examples/pages.kw "Sign in" --frame email   # only that frame of the page
-just show examples/components.kw --frame card/actions # a frame in another frame
-just show examples/pages.kw --list-frames             # every page's frames, for --frame
-just show examples/pages.kw Welcome --width 60
-just show examples/pages.kw --watch       # draws it again when the file changes
-just show examples/long.kw --width 80 --watch   # a long page, which scrolls
-just show examples/pages.kw --mcp         # and lets agents change the design
-just show examples/pages.kw --split right --size 0.4   # in a new Rex pane
-kann-was-show design.kw                   # where the Nix package is installed
+just cli terminal examples/pages.kw               # the first page
+just cli terminal examples/pages.kw "Sign in"     # the page with that title
+just cli terminal examples/pages.kw "Sign in" --frame email   # only that frame of the page
+just cli terminal examples/components.kw --frame card/actions # a frame in another frame
+just cli --list-frames examples/pages.kw          # every page's frames, for --frame
+just cli terminal examples/pages.kw Welcome --width 60
+just cli terminal examples/pages.kw --watch       # draws it again when the file changes
+just cli terminal examples/long.kw --width 80 --watch   # a long page, which scrolls
+just cli terminal examples/pages.kw --mcp         # and lets agents change the design
+just cli terminal examples/pages.kw --split right --size 0.4   # in a new Rex pane
+kann-was-cli terminal design.kw                   # where the Nix package is installed
 ```
 
 The whole page fits the window. A long page gets small that way, so `--width` draws it that many columns wide instead, and you scroll back to its top. Pages you drew before stay in the scrollback. Without `--mcp` the design is only read. Figma's `.fig` files work too. A title the design doesn't have lists the ones it has.
 
-`--frame` takes the frame's name in the design file, after the names of the frames it is in, as in `card/actions`. `--list-frames` prints the path of every frame on the page, one a line, instead of drawing it; without a page title it lists every page's, indented under the page's title if the design has several. It works in any terminal and in pipes. The frame looks as it does on the page, with what is under and over it, and a shadow outside its edges is cut off. `--frame` works with all the other options. With `--watch` or `--mcp`, a page that doesn't have the frame, because you switched pages or the frame was deleted, shows whole, and the line under it says so.
+`--frame` takes the frame's name in the design file, after the names of the frames it is in, as in `card/actions`. `kann-was-cli --list-frames`, without `terminal`, prints the path of every frame on a page, one a line; without a page title it lists every page's, indented under the page's title if the design has several. It draws nothing, so it works in any terminal and in pipes. The frame looks as it does on the page, with what is under and over it, and a shadow outside its edges is cut off. `--frame` works with all the other options of `terminal`. With `--watch` or `--mcp`, a page that doesn't have the frame, because you switched pages or the frame was deleted, shows whole, and the line under it says so.
 
 With `--watch` the page fills the window until Ctrl+C and is drawn again whenever the design, a file it imports or the window's size changes. The left and right arrow keys switch to the design's other pages, and the line under the page says which one it is. If a save breaks the design, the last good page stays and the line under it says what is wrong. A page that `--width` makes taller than the window scrolls with the wheel or the up and down arrow keys, and keeps its place when it is drawn again. Afterwards the terminal is as it was before.
 
@@ -28,15 +28,15 @@ With `--watch` the page fills the window until Ctrl+C and is drawn again wheneve
 
 In Rex, `--split right`, `left`, `down` or `up` watches the page in a new pane on that side, as with `--watch`, or `--mcp` if you give that too, and your prompt keeps the focus. `--size` is the share of the space the new pane takes, from 0.2 to 0.95, and 0.5 without it. Ctrl+C in the new pane closes it.
 
-The picture travels inside the terminal's own output, so it also shows over SSH. tmux doesn't pass it on, and there `kann-was-show` says that the terminal doesn't support the protocol. It doesn't run on Windows yet.
+The picture travels inside the terminal's own output, so it also shows over SSH. tmux doesn't pass it on, and there `kann-was-cli terminal` says that the terminal doesn't support the protocol. It doesn't run on Windows yet.
 
 ## As a block of its own in Rex
 
-Rex can also run `kann-was-show` as a plugin. `--split` then opens a block of the type `design.kann-was.show` instead of a terminal: the pane is named after the design and comes back when Rex restarts, on the page it was opened with. The keys, `--mcp` and Ctrl+C work as above. This needs Rex Server 1.1.0-preview.4 or later. Add this to `~/.config/rex/init.lua`, with the path of your `kann-was-show`, and run `rex config reload`:
+Rex can also run `kann-was-cli terminal` as a plugin. `--split` then opens a block of the type `design.kann-was.show` instead of a terminal: the pane is named after the design and comes back when Rex restarts, on the page it was opened with. The keys, `--mcp` and Ctrl+C work as above. This needs Rex Server 1.1.0-preview.4 or later. Add this to `~/.config/rex/init.lua`, with the path of your `kann-was-cli`, and run `rex config reload`:
 
 ```lua
 if rex.plugin then -- not in older versions of Rex
-  rex.plugin{ name = "kann-was", command = { "/path/to/kann-was-show", "--rex-plugin" } }
+  rex.plugin{ name = "kann-was", command = { "/path/to/kann-was-cli", "terminal", "--rex-plugin" } }
 end
 ```
 

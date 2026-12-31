@@ -1,5 +1,5 @@
 //! The desktop editor's MCP server, on only when the editor starts with
-//! `--mcp` (or `KANN_WAS_MCP=1`). `kann-was-show --mcp` runs it too.
+//! `--mcp` (or `KANN_WAS_MCP=1`). `kann-was-cli terminal --mcp` runs it too.
 //!
 //! It listens on a Unix socket in a directory only this user can enter
 //! (`mcp_socket.zig`); `kann-was-mcp` relays an MCP client's stdio to it.

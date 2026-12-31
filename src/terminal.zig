@@ -1,5 +1,5 @@
-//! kann-was-show: draws one page of a design, or a frame on it, in the
-//! terminal it runs in, with the kitty graphics protocol, which Rex,
+//! `kann-was-cli terminal`: draws one page of a design, or a frame on it, in
+//! the terminal it runs in, with the kitty graphics protocol, which Rex,
 //! Ghostty, kitty and other terminals understand
 //! (https://sw.kovidgoyal.net/kitty/graphics-protocol/).
 //!
@@ -14,25 +14,22 @@ const posix = std.posix;
 const flate = std.compress.flate;
 const ui = @import("nanoui").ui;
 const App = @import("app.zig").App;
+const cli = @import("cli.zig");
+const fatal = cli.fatal;
+const pageTitled = cli.pageTitled;
 const document = @import("document.zig");
-const Document = document.Document;
 const canvas = @import("canvas.zig");
 const render = @import("render.zig");
 const log = @import("log.zig");
 const mcp_desktop = @import("mcp_desktop.zig");
 const mcp_read = @import("mcp_read.zig");
 const rex_block = @import("rex_block.zig");
-const source = @import("source.zig");
-
-/// As in the editor (main.zig), so that `log.silence` covers nanoui too.
-pub const std_options: std.Options = .{ .logFn = log.logFn };
 
 const usage =
-    \\Usage: kann-was-show DESIGN [PAGE] [--frame PATH] [--width COLUMNS]
-    \\                     [--watch] [--mcp]
-    \\                     [--split DIRECTION [--size FRACTION]]
-    \\       kann-was-show DESIGN [PAGE] --list-frames
-    \\       kann-was-show --rex-plugin
+    \\Usage: kann-was-cli terminal DESIGN [PAGE] [--frame PATH] [--width COLUMNS]
+    \\                             [--watch] [--mcp]
+    \\                             [--split DIRECTION [--size FRACTION]]
+    \\       kann-was-cli terminal --rex-plugin
     \\
     \\Draws a page of a design in the terminal, which must support the kitty
     \\graphics protocol, as Rex, Ghostty and kitty do.
@@ -40,10 +37,8 @@ const usage =
     \\  DESIGN             a .kw design, or a Figma .fig file
     \\  PAGE               the page's title; the first page without it
     \\  --frame PATH       draw only this frame of the page: its name in the design
-    \\                     file, after those of the frames it is in, as card/actions
-    \\  --list-frames      print the path of every frame on the page, one a line,
-    \\                     instead of drawing it; without PAGE, those of every
-    \\                     page under its title; needs no graphics
+    \\                     file, after those of the frames it is in, as
+    \\                     card/actions; kann-was-cli --list-frames prints them
     \\  --width COLUMNS    draw the page this wide, however tall that makes it,
     \\                     instead of fitting all of it in the window
     \\  --watch            keep the page on the screen and draw it again whenever
@@ -66,8 +61,6 @@ const Options = struct {
     page: ?[]const u8 = null,
     /// The path of the frame to draw instead of the whole page.
     frame: ?[]const u8 = null,
-    /// Print the paths `frame` takes and draw nothing.
-    list_frames: bool = false,
     width: ?u16 = null,
     watch: bool = false,
     /// Watches too: agents have the design while the page is shown.
@@ -79,13 +72,13 @@ const Options = struct {
 /// Where a split puts the new pane.
 const Direction = enum { right, left, down, up };
 
-pub fn main(init: std.process.Init) !void {
+/// Runs the command with the `args` after its name.
+pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const io = init.io;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    for (args[1..]) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h"))
+    for (args) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h"))
         return Io.File.stdout().writeStreamingAll(io, usage);
-    if (comptime builtin.os.tag != .windows) if (args.len == 2 and std.mem.eql(u8, args[1], "--rex-plugin")) return rex_block.run(init);
-    const opts = parse(args[1..]) orelse {
+    if (comptime builtin.os.tag != .windows) if (args.len == 1 and std.mem.eql(u8, args[0], "--rex-plugin")) return rex_block.run(init);
+    const opts = parse(args) orelse {
         try Io.File.stderr().writeStreamingAll(io, usage);
         std.process.exit(2);
     };
@@ -94,19 +87,7 @@ pub fn main(init: std.process.Init) !void {
     var state = try App.init(init.gpa, io);
     defer state.deinit();
     const files = load(&state, opts.design) orelse std.process.exit(1);
-    if (opts.page) |title| state.showPage(pageTitled(&state.doc, title) orelse unknownPage(io, &state.doc, title));
-    if (opts.list_frames) {
-        var buf: [1024]u8 = undefined;
-        var w = Io.File.stdout().writerStreaming(io, &buf);
-        if (opts.page != null or state.doc.pageCount() == 1) {
-            try writeFrames(&w.interface, &state, "");
-        } else for (0..state.doc.pageCount()) |i| {
-            state.showPage(i);
-            try w.interface.print("{s}\n", .{state.doc.pageName(i)});
-            try writeFrames(&w.interface, &state, "  ");
-        }
-        return w.interface.flush();
-    }
+    if (opts.page) |title| state.showPage(pageTitled(&state.doc, title) orelse cli.unknownPage(io, &state.doc, title));
     if (opts.frame) |path| if (frameAt(&state, path) == null) unknownFrame(io, &state, path);
     if (opts.split) |direction| return openSplit(init, opts, direction);
 
@@ -150,7 +131,6 @@ fn parse(args: []const [:0]const u8) ?Options {
     var design: ?[]const u8 = null;
     var page: ?[]const u8 = null;
     var frame: ?[]const u8 = null;
-    var list_frames = false;
     var width: ?u16 = null;
     var watching = false;
     var mcp = false;
@@ -163,8 +143,6 @@ fn parse(args: []const [:0]const u8) ?Options {
             i += 1;
             if (i == args.len) return null;
             frame = args[i];
-        } else if (std.mem.eql(u8, arg, "--list-frames")) {
-            list_frames = true;
         } else if (std.mem.eql(u8, arg, "--width")) {
             i += 1;
             if (i == args.len) return null;
@@ -192,57 +170,16 @@ fn parse(args: []const [:0]const u8) ?Options {
         } else return null;
     }
     if (size != null and split == null) return null;
-    return .{ .design = design orelse return null, .page = page, .frame = frame, .list_frames = list_frames, .width = width, .watch = watching, .mcp = mcp, .split = split, .size = size };
-}
-
-fn fatal(io: Io, comptime format: []const u8, args: anytype) noreturn {
-    var buf: [256]u8 = undefined;
-    var w = Io.File.stderr().writerStreaming(io, &buf);
-    w.interface.print("kann-was-show: " ++ format ++ "\n", args) catch {};
-    w.interface.flush() catch {};
-    std.process.exit(1);
-}
-
-fn unknownPage(io: Io, doc: *const Document, title: []const u8) noreturn {
-    var buf: [256]u8 = undefined;
-    var w = Io.File.stderr().writerStreaming(io, &buf);
-    w.interface.print("kann-was-show: the design has no page \"{s}\". Its pages:\n", .{title}) catch {};
-    for (0..doc.pageCount()) |i| w.interface.print("  {s}\n", .{doc.pageName(i)}) catch {};
-    w.interface.flush() catch {};
-    std.process.exit(1);
-}
-
-fn pageTitled(doc: *const Document, title: []const u8) ?usize {
-    for (0..doc.pageCount()) |i| if (std.mem.eql(u8, doc.pageName(i), title)) return i;
-    return null;
+    return .{ .design = design orelse return null, .page = page, .frame = frame, .width = width, .watch = watching, .mcp = mcp, .split = split, .size = size };
 }
 
 fn unknownFrame(io: Io, app: *App, path: []const u8) noreturn {
     var buf: [256]u8 = undefined;
     var w = Io.File.stderr().writerStreaming(io, &buf);
-    w.interface.print("kann-was-show: the page \"{s}\" has no frame \"{s}\". Its frames:\n", .{ app.doc.pageName(app.doc.page), path }) catch {};
-    writeFrames(&w.interface, app, "  ") catch {};
+    w.interface.print("kann-was-cli: the page \"{s}\" has no frame \"{s}\". Its frames:\n", .{ app.doc.pageName(app.doc.page), path }) catch {};
+    cli.writeFrames(&w.interface, app, "  ") catch {};
     w.interface.flush() catch {};
     std.process.exit(1);
-}
-
-/// Writes the path of each frame on the page shown on a line of its own,
-/// after `indent`.
-fn writeFrames(w: *Io.Writer, app: *App, indent: []const u8) Io.Writer.Error!void {
-    for (app.doc.shapes.items) |s| if (s.kind == .rect) {
-        try w.writeAll(indent);
-        try writePath(w, app, s);
-        try w.writeAll("\n");
-    };
-}
-
-/// Writes the path `frameAt` finds `s` by.
-fn writePath(w: *Io.Writer, app: *App, s: document.Shape) Io.Writer.Error!void {
-    if (s.parent) |id| if (app.doc.find(id)) |parent| {
-        try writePath(w, app, parent.*);
-        try w.writeAll("/");
-    };
-    try w.writeAll(if (source.layerInfo(app.source, s.id)) |l| l.name else s.name);
 }
 
 /// The frame at `path` on the page shown.
@@ -285,7 +222,7 @@ fn openSplit(init: std.process.Init, opts: Options, direction: Direction) !void 
         try split.appendSlice(arena, &.{ rex_block.flavor, try std.json.Stringify.valueAlloc(arena, options, .{ .emit_null_optional_fields = false }) });
     } else {
         try split.appendSlice(arena, &.{ "--cwd", cwd, "--shell=none", "--" });
-        try split.appendSlice(arena, &.{ try std.process.executablePathAlloc(io, arena), opts.design });
+        try split.appendSlice(arena, &.{ try std.process.executablePathAlloc(io, arena), "terminal", opts.design });
         if (opts.page) |title| try split.append(arena, title);
         if (opts.frame) |path| try split.appendSlice(arena, &.{ "--frame", path });
         if (opts.width) |columns| try split.appendSlice(arena, &.{ "--width", try arena.print("{d}", .{columns}) });
@@ -307,7 +244,7 @@ fn openSplit(init: std.process.Init, opts: Options, direction: Direction) !void 
     _ = runRex(io, arena, &.{ rex, "api", "call", "--session", pane, "session.resize_pane", border });
 }
 
-/// Whether Rex runs kann-was-show as a plugin. Versions without plugins don't
+/// Whether Rex runs kann-was-cli as a plugin. Versions without plugins don't
 /// know the command.
 fn hasBlock(io: Io, arena: std.mem.Allocator, rex: []const u8) bool {
     const r = std.process.run(arena, io, .{ .argv = &.{ rex, "block", "types", "--json" } }) catch return false;
@@ -329,7 +266,7 @@ fn runRex(io: Io, arena: std.mem.Allocator, argv: []const []const u8) []const u8
 /// Opens the design at `path` and returns the `stamp` of the files it was
 /// read from; null when it can't be read, which `openPath` logs and says in
 /// the status, keeping the design open before.
-fn load(app: *App, path: []const u8) ?u64 {
+pub fn load(app: *App, path: []const u8) ?u64 {
     while (true) {
         const before = stamp(app, path);
         const design = app.design;
@@ -808,8 +745,6 @@ test "the arguments are a design, a page and options, in any order" {
     try testing.expect(o.watch);
     try testing.expectEqual(null, parse(&.{"a.kw"}).?.page);
     try testing.expectEqual(null, parse(&.{"a.kw"}).?.frame);
-    try testing.expect(parse(&.{ "a.kw", "--list-frames", "Sign in" }).?.list_frames);
-    try testing.expect(!parse(&.{"a.kw"}).?.list_frames);
     try testing.expect(!parse(&.{"a.kw"}).?.watch);
     try testing.expect(parse(&.{ "--mcp", "a.kw" }).?.mcp);
     try testing.expect(!parse(&.{ "a.kw", "--watch" }).?.mcp);
@@ -958,7 +893,7 @@ test "a frame is drawn as the page shows it there, cut to where wrapped text put
     // The paths it does have are listed, frames only.
     var list: [64]u8 = undefined;
     var w: Io.Writer = .fixed(&list);
-    try writeFrames(&w, &app, "");
+    try cli.writeFrames(&w, &app, "");
     try testing.expectEqualStrings("card\ncard/bar\nover\n", w.buffered());
     // Such a page is drawn whole.
     try testing.expectEqual(canvas.Rect{ .w = 400, .h = 400 }, try boxOf(gpa, &app, "other"));

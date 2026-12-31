@@ -24,8 +24,8 @@ pub fn setVerbose(on: bool) void {
     threshold = if (on) .debug else .err;
 }
 
-/// Writes nothing from now on, not even errors: for `kann-was-show --watch`,
-/// which draws on the terminal stderr goes to.
+/// Writes nothing from now on, not even errors: for `kann-was-cli terminal
+/// --watch`, which draws on the terminal stderr goes to.
 pub fn silence() void {
     threshold = null;
 }
