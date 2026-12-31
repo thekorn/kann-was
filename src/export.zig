@@ -1,6 +1,6 @@
-//! `kann-was-cli export`: writes a page of a design, or a frame on it, to an
-//! SVG or PNG file, as the editor exports designs and layers. It needs no
-//! window or terminal.
+//! `kann-was-cli export`: writes a page of a design, a frame on it or every
+//! page to SVG or PNG files, as the editor exports designs and layers. It
+//! needs no window or terminal.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -17,6 +17,7 @@ const text_layout = @import("text_layout.zig");
 
 const usage =
     \\Usage: kann-was-cli export DESIGN [PAGE] FILE [--frame PATH] [--scale N]
+    \\       kann-was-cli export DESIGN FOLDER --all [--format F] [--scale N]
     \\
     \\Writes a page of a design to a file, cut to its artboard and see-through
     \\where that has no background.
@@ -25,6 +26,10 @@ const usage =
     \\  PAGE               the page's title; the first page without it
     \\  FILE               the file to write or replace; its name ends in .svg or
     \\                     .png, which picks the format
+    \\  --all              write every page into FOLDER, which is made if it isn't
+    \\                     there, each to a file named after the page's title;
+    \\                     files of the same names are replaced
+    \\  --format F         what --all writes: png or svg; png without it
     \\  --frame PATH       write only this frame of the page, by itself on a
     \\                     transparent ground, with what it draws past its edges,
     \\                     such as a shadow; its path is its name in the design
@@ -38,13 +43,18 @@ const usage =
 const Options = struct {
     design: []const u8,
     page: ?[]const u8 = null,
+    /// With `all`, the folder.
     file: []const u8,
-    format: enum { svg, png },
+    format: Format,
+    /// Write every page.
+    all: bool = false,
     /// The path of the frame to write instead of the whole page.
     frame: ?[]const u8 = null,
     /// Pixels a design unit in a PNG.
     scale: u8 = 2,
 };
+
+const Format = enum { svg, png };
 
 /// Runs the command with the `args` after its name.
 pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
@@ -62,24 +72,64 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     _ = terminal.load(&state, opts.design) orelse std.process.exit(1);
     if (opts.page) |title| state.showPage(cli.pageTitled(&state.doc, title) orelse cli.unknownPage(io, &state.doc, title));
     const frame = if (opts.frame) |path| cli.frameAt(&state, path) orelse cli.unknownFrame(io, &state, path) else null;
-    const size = write(&state, opts, frame) catch |e| cli.fatal(io, "couldn't export {s}: {t}", .{ opts.file, e });
+    if (!opts.all) return writeAndSay(&state, opts, frame);
+
+    Io.Dir.cwd().createDirPath(io, opts.file) catch |e| cli.fatal(io, "couldn't make the folder {s}: {t}", .{ opts.file, e });
+    const arena = init.arena.allocator();
+    for (try fileNames(arena, &state.doc, opts.format), 0..) |name, i| {
+        state.showPage(i);
+        var page = opts;
+        page.file = try Io.Dir.path.join(arena, &.{ opts.file, name });
+        try writeAndSay(&state, page, null);
+    }
+}
+
+/// Writes one file as `write` does and says so, or ends the program and says
+/// why it can't.
+fn writeAndSay(app: *App, opts: Options, frame: ?document.Id) !void {
+    const size = write(app, opts, frame) catch |e| cli.fatal(app.io, "couldn't export {s}: {t}", .{ opts.file, e });
     var buf: [256]u8 = undefined;
-    var w = Io.File.stdout().writerStreaming(io, &buf);
+    var w = Io.File.stdout().writerStreaming(app.io, &buf);
     try w.interface.print("Exported {s}", .{opts.file});
     if (size) |s| try w.interface.print(" ({d} × {d})", .{ s[0], s[1] });
     try w.interface.writeAll("\n");
     try w.interface.flush();
 }
 
+/// What each page of `doc` is written to in a folder: its title with an
+/// extension. Titles can differ only in what a file's name can't hold, or in
+/// case, which some systems ignore; the later page then gets a number.
+fn fileNames(arena: std.mem.Allocator, doc: *const document.Document, format: Format) ![]const []const u8 {
+    const names = try arena.alloc([]const u8, doc.pageCount());
+    for (names, 0..) |*name, i| {
+        const title = try arena.dupe(u8, doc.pageName(i));
+        app_mod.cleanFileName(title);
+        name.* = try arena.print("{s}.{t}", .{ title, format });
+        var n: usize = 2;
+        while (for (names[0..i]) |other| {
+            if (std.ascii.eqlIgnoreCase(other, name.*)) break true;
+        } else false) : (n += 1) name.* = try arena.print("{s} {d}.{t}", .{ title, n, format });
+    }
+    return names;
+}
+
 fn parse(args: []const [:0]const u8) ?Options {
     var names: [3][]const u8 = undefined;
     var count: usize = 0;
+    var all = false;
+    var format: ?Format = null;
     var frame: ?[]const u8 = null;
     var scale: ?u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--frame")) {
+        if (std.mem.eql(u8, arg, "--all")) {
+            all = true;
+        } else if (std.mem.eql(u8, arg, "--format")) {
+            i += 1;
+            if (i == args.len) return null;
+            format = std.meta.stringToEnum(Format, args[i]) orelse return null;
+        } else if (std.mem.eql(u8, arg, "--frame")) {
             i += 1;
             if (i == args.len) return null;
             frame = args[i];
@@ -97,14 +147,21 @@ fn parse(args: []const [:0]const u8) ?Options {
     }
     if (count < 2) return null;
     const file = names[count - 1];
-    const is_svg = std.ascii.endsWithIgnoreCase(file, ".svg");
-    if (!is_svg and !std.ascii.endsWithIgnoreCase(file, ".png")) return null;
-    if (is_svg and scale != null) return null;
+    if (all) {
+        if (count == 3 or frame != null) return null;
+        format = format orelse .png;
+    } else {
+        // The file's name says it.
+        if (format != null) return null;
+        format = if (std.ascii.endsWithIgnoreCase(file, ".svg")) .svg else if (std.ascii.endsWithIgnoreCase(file, ".png")) .png else return null;
+    }
+    if (format == .svg and scale != null) return null;
     return .{
         .design = names[0],
         .page = if (count == 3) names[1] else null,
         .file = file,
-        .format = if (is_svg) .svg else .png,
+        .format = format.?,
+        .all = all,
         .frame = frame,
         .scale = scale orelse 2,
     };
@@ -172,7 +229,46 @@ test "export takes a design, a page and last the file, whose name picks the form
         &.{ "a.kw", "b.svg", "--scale", "2" },
         &.{ "a.kw", "b.png", "--frame" },
         &.{ "a.kw", "b.png", "--width", "80" },
+        // The file's name picks the format, and --all takes a folder only.
+        &.{ "a.kw", "b.png", "--format", "png" },
+        &.{ "a.kw", "--all" },
+        &.{ "a.kw", "Sign in", "out", "--all" },
+        &.{ "a.kw", "out", "--all", "--frame", "card" },
+        &.{ "a.kw", "out", "--all", "--format" },
+        &.{ "a.kw", "out", "--all", "--format", "jpg" },
+        &.{ "a.kw", "out", "--all", "--format", "svg", "--scale", "2" },
     }) |bad| try testing.expectEqual(null, parse(bad));
+
+    const all = parse(&.{ "a.kw", "--all", "out", "--scale", "1" }).?;
+    try testing.expect(all.all and !short.all);
+    try testing.expectEqualStrings("out", all.file);
+    try testing.expectEqual(.png, all.format);
+    try testing.expectEqual(1, all.scale);
+    try testing.expectEqual(.svg, parse(&.{ "--format", "svg", "--all", "a.kw", "out" }).?.format);
+}
+
+test "every page has a file of its own, named after its title" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const design =
+        \\kannwas 2
+        \\page "Sign in" {}
+        \\page "Flow / Step 1" {}
+        \\page "Flow - Step 1" {}
+        \\page "sign in" {}
+        \\page "Sign in 2" {}
+        \\page "Café" {}
+        \\
+    ;
+    var opened = try @import("storage.zig").open(testing.allocator, design, null);
+    defer opened.deinit();
+    const names = try fileNames(arena.allocator(), &opened.doc, .svg);
+    for ([_][]const u8{ "Sign in.svg", "Flow - Step 1.svg", "Flow - Step 1 2.svg", "sign in 2.svg", "Sign in 2 2.svg", "Café.svg" }, names) |want, name|
+        try testing.expectEqualStrings(want, name);
+
+    var plain = try @import("storage.zig").open(testing.allocator, "kannwas 2\n", null);
+    defer plain.deinit();
+    try testing.expectEqualStrings("Page 1.png", (try fileNames(arena.allocator(), &plain.doc, .png))[0]);
 }
 
 test "the page shown is written, with its layers where wrapped text puts them" {

@@ -19,12 +19,14 @@ pub const std_options: std.Options = .{ .logFn = log.logFn };
 const usage =
     \\Usage: kann-was-cli terminal DESIGN [PAGE] [OPTIONS]
     \\       kann-was-cli export DESIGN [PAGE] FILE [--frame PATH] [--scale N]
+    \\       kann-was-cli export DESIGN FOLDER --all [--format F] [--scale N]
     \\       kann-was-cli --list-frames DESIGN [PAGE]
     \\
     \\  terminal           draw a page of the design in the terminal;
     \\                     kann-was-cli terminal --help lists the options
     \\  export             write a page of the design, or a frame on it, to FILE,
-    \\                     as SVG or PNG; kann-was-cli export --help says more
+    \\                     or every page into FOLDER, as SVG or PNG;
+    \\                     kann-was-cli export --help says more
     \\  --list-frames      print the path of every frame on the page, one a line;
     \\                     without PAGE, those of every page under its title
     \\

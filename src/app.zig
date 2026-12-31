@@ -1321,10 +1321,16 @@ fn stem(name: []const u8) []const u8 {
 /// name can't hold on every system.
 fn pngName(buf: []u8, layer: []const u8) []const u8 {
     const name = std.mem.print(buf, "{s}.png", .{layer}) catch return "Untitled.png";
+    cleanFileName(name);
+    return name;
+}
+
+/// Puts a - for each character that a file's name can't hold on every
+/// system.
+pub fn cleanFileName(name: []u8) void {
     for (name) |*ch| if (std.ascii.isControl(ch.*) or std.mem.findScalar(u8, "/\\:*?\"<>|", ch.*) != null) {
         ch.* = '-';
     };
-    return name;
 }
 
 const Color = ui.Color;
