@@ -276,12 +276,9 @@ pub fn extent(c: *ui.Context, doc: *const document.Document, cache: *Cache, box:
     return all;
 }
 
-/// How far shape `s` (not text) draws past its box at `zoom`, at most: a
-/// vector's stroke is centered on its outline; a shadow spreads by its blur.
+/// How far shape `s` (not text) draws past its box at `zoom`, at most.
 fn reachOf(s: *const document.Shape, zoom: f32) f32 {
-    var m = s.stroke_width * zoom + 2;
-    if (s.shadow != null) m += (2 * s.shadow_blur + @max(@abs(s.shadow_x), @abs(s.shadow_y))) * zoom;
-    return m;
+    return s.reach() * zoom + 2;
 }
 
 /// What `lines` of text shape `s`, whose box is `r` at `zoom`, can cover:

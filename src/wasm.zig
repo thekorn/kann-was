@@ -20,6 +20,8 @@ const document = @import("document.zig");
 const canvas = @import("canvas.zig");
 const storage = @import("storage.zig");
 const svg = @import("svg.zig");
+const layer = @import("layer.zig");
+const text_layout = @import("text_layout.zig");
 const layer_search = @import("search.zig");
 
 const Allocator = std.mem.Allocator;
@@ -30,8 +32,8 @@ const Id = document.Id;
 const Vec2 = canvas.Vec2;
 
 /// What a key did: nothing, an edit, or a file action JavaScript must run
-/// (it owns the file pickers), as native ⌘N, ⌘O, ⌘S, ⇧⌘S and ⌘E do.
-pub const KeyResult = enum(i32) { unhandled, handled, new, open, save, save_as, export_svg };
+/// (it owns the file pickers), as native ⌘N, ⌘O, ⌘S, ⇧⌘S, ⌘E and ⇧⌘E do.
+pub const KeyResult = enum(i32) { unhandled, handled, new, open, save, save_as, export_svg, export_png };
 
 /// Modifier keys of a key press; `ctrl` is Ctrl or ⌘.
 pub const KeyMods = struct { shift: bool = false, alt: bool = false, ctrl: bool = false };
@@ -339,7 +341,7 @@ pub const Editor = struct {
         const cmd = m.ctrl and !m.alt;
         const plain = !m.ctrl and !m.alt;
         if (cmd) {
-            const file: ?KeyResult = if (is(k, "s")) (if (m.shift) .save_as else .save) else if (m.shift) null else if (is(k, "o")) .open else if (is(k, "n")) .new else if (is(k, "e")) .export_svg else null;
+            const file: ?KeyResult = if (is(k, "s")) (if (m.shift) .save_as else .save) else if (m.shift and is(k, "e")) .export_png else if (m.shift) null else if (is(k, "o")) .open else if (is(k, "n")) .new else if (is(k, "e")) .export_svg else null;
             if (file) |f| {
                 e.settle();
                 return f;
@@ -524,6 +526,31 @@ pub const Editor = struct {
             error.OutOfMemory => return error.WriteFailed,
             else => |we| return we,
         };
+    }
+
+    /// Layer `id` with everything in it, for JavaScript to draw as a PNG at
+    /// `pixels` a design unit: an SVG with room for all the layer draws, its
+    /// `width` and `height`, and the edges of the layer's own `box` in it.
+    /// The picture is cut to that box and whatever is drawn around it.
+    pub fn exportLayer(e: *Editor, id: Id, pixels: f32, w: *std.Io.Writer) Document.Error!void {
+        e.settle();
+        var arena: std.heap.ArenaAllocator = .init(e.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var part = try layer.only(a, &e.doc, id);
+        // Text without a fill takes the ink renderer.js gives it.
+        for (part.shapes.items) |*s| if (s.kind == .text and s.fill == null) {
+            s.fill = .hex(0x111111);
+        };
+        const root = part.find(id).?;
+        const box: canvas.Rect = .fromPoints(.{ .x = root.x, .y = root.y }, .{ .x = root.x + root.w, .y = root.y + root.h });
+        const frame: layer.Frame = .init(box, try svg.extent(a, &part, box, fonts), pixels);
+        const width: usize = @intFromFloat(@round(frame.view.w * frame.scale));
+        const height: usize = @intFromFloat(@round(frame.view.h * frame.scale));
+        var drawn: std.Io.Writer.Allocating = .init(a);
+        svg.writeView(a, &drawn.writer, &part, frame.view, frame.scale, fonts) catch return error.OutOfMemory;
+        var j: std.json.Stringify = .{ .writer = w };
+        j.write(.{ .width = width, .height = height, .box = frame.edges(width, height), .svg = drawn.written() }) catch return error.OutOfMemory;
     }
 
     // ---- state ---------------------------------------------------------------
@@ -966,7 +993,32 @@ const wasm = struct {
     pub fn exportSvg() callconv(.c) i32 {
         return produce(Editor.exportSvg);
     }
+    pub fn exportLayer(id: u32, pixels: f32) callconv(.c) i32 {
+        changed();
+        clearOut();
+        editor.exportLayer(id, pixels, &out.writer) catch |e| return status(e);
+        return @intCast(out.written().len);
+    }
 };
+
+/// What JavaScript measures in the fonts an exported layer is drawn in, in
+/// CSS pixels: the width of `text`, and how far below the top of a line
+/// `line` high the baseline is.
+extern "env" fn kw_measure(text: [*]const u8, len: usize, family: [*]const u8, family_len: usize, size: f32, weight: f32, italic: bool) f32;
+extern "env" fn kw_baseline(family: [*]const u8, family_len: usize, size: f32, weight: f32, italic: bool, line: f32) f32;
+
+const fonts: svg.Fonts = if (builtin.target.cpu.arch.isWasm()) .{ .width = measuredWidth, .baseline = measuredBaseline } else .{ .width = text_layout.estimate };
+
+fn measuredWidth(s: *const Shape, text: []const u8, strong: bool) f32 {
+    const family = if (strong and s.strong_family.len > 0) s.strong_family else s.font_family;
+    const size = if (strong and s.strong_size > 0) s.strong_size else s.font_size;
+    const n: f32 = @floatFromInt(std.unicode.utf8CountCodepoints(text) catch text.len);
+    return kw_measure(text.ptr, text.len, family.ptr, family.len, size, if (strong) s.strong_weight else s.font_weight, s.italic) + n * s.letter_spacing;
+}
+
+fn measuredBaseline(s: *const Shape) f32 {
+    return kw_baseline(s.font_family.ptr, s.font_family.len, s.font_size, s.font_weight, s.italic, s.line_height * s.font_size);
+}
 
 comptime {
     if (builtin.target.cpu.arch.isWasm()) {
@@ -1071,6 +1123,7 @@ test "keys follow the native shortcut table" {
     try testing.expectEqual(-30, e.doc.find(id).?.x);
     try testing.expectEqual(.save_as, try e.key("S", .{ .ctrl = true, .shift = true }, vp));
     try testing.expectEqual(.export_svg, try e.key("e", .{ .ctrl = true }, vp));
+    try testing.expectEqual(.export_png, try e.key("E", .{ .ctrl = true, .shift = true }, vp));
     try testing.expectEqual(.handled, try e.key("Backspace", .{}, vp));
     try testing.expectEqual(0, e.doc.shapes.items.len);
 }
@@ -1310,7 +1363,7 @@ test "export numbers match what web/bridge.js sends" {
     inline for (.{ "forward", "backward", "front", "back" }, 0..) |a, i| try testing.expectEqual(i, @intFromEnum(@field(document.Arrange, a)));
     inline for (.{ "left", "center", "right" }, 0..) |a, i| try testing.expectEqual(i, @intFromEnum(@field(document.TextAlign, a)));
     // keyActions: 0 is unhandled, 1 handled, then the file actions.
-    inline for (.{ "unhandled", "handled", "new", "open", "save", "save_as", "export_svg" }, 0..) |r, i| try testing.expectEqual(i, @intFromEnum(@field(KeyResult, r)));
+    inline for (.{ "unhandled", "handled", "new", "open", "save", "save_as", "export_svg", "export_png" }, 0..) |r, i| try testing.expectEqual(i, @intFromEnum(@field(KeyResult, r)));
     // modBits: shift 1, alt 2, ctrl or meta 4, space 8.
     try testing.expectEqual(canvas.Mods{ .shift = true, .ctrl = true, .space = true }, wasm.mods(1 | 4 | 8));
     try testing.expectEqual(canvas.Mods{ .alt = true }, wasm.mods(2));
@@ -1750,6 +1803,58 @@ test "saving and SVG export commit the open text field first" {
     try testing.expectEqualStrings("Exported & escaped", e.doc.find(t).?.text);
 }
 
+test "a layer exports alone, in a picture with room for what it draws past its box" {
+    var e = try Editor.init(testing.allocator);
+    defer e.deinit();
+    var message: std.Io.Writer.Discarding = .init(&.{});
+    try e.load(
+        \\kannwas 2
+        \\artboard {width: 400, height: 300, background: #ABCDEF}
+        \\around = frame {
+        \\  left: 50, top: 50, width: 30, height: 30, clip: true, fill: #111111
+        \\  card = frame {
+        \\    left: 10.3, top: 5, width: 40, height: 20, fill: #222222, shadow: #000000, shadow-y: 10, shadow-blur: 0
+        \\    dot = ellipse {left: -7, top: 0, width: 10, height: 10, fill: #333333}
+        \\    off = ellipse {left: -100, top: 0, width: 10, height: 10, fill: #444444, visible: false}
+        \\  }
+        \\}
+        \\wide = frame {left: 0, top: 200, width: 20000, height: 10, fill: #555555}
+        \\
+    , "a.kw", &message.writer);
+    const named = struct {
+        fn id(d: *const Document, name: []const u8) Id {
+            for (d.shapes.items) |s| if (std.mem.eql(u8, s.name, name)) return s.id;
+            unreachable;
+        }
+    };
+    const Exported = struct { width: usize, height: usize, box: [4]usize, svg: []const u8 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try e.exportLayer(named.id(&e.doc, "card"), 3, &out.writer);
+    const card = try std.json.parseFromSlice(Exported, testing.allocator, out.written(), .{});
+    defer card.deinit();
+    const c = card.value;
+    // 40 × 20 at three pixels a unit, on whole pixels, with the dot's 7
+    // units on its left and the shadow's 10 below it in the picture.
+    try testing.expectEqual(120, c.box[2] - c.box[0]);
+    try testing.expectEqual(60, c.box[3] - c.box[1]);
+    try testing.expect(c.box[0] >= 7 * 3 and c.box[0] % 3 == 0);
+    try testing.expect(c.height >= c.box[3] + 10 * 3);
+    try testing.expect(std.mem.find(u8, c.svg, "#222222") != null);
+    try testing.expect(std.mem.find(u8, c.svg, "#333333") != null);
+    for ([_][]const u8{ "#abcdef", "#111111", "#444444", "#555555", "clip-path" }) |other| try testing.expectEqual(null, std.mem.find(u8, c.svg, other));
+
+    // Too wide for three pixels a unit: as many as fit.
+    out.clearRetainingCapacity();
+    try e.exportLayer(named.id(&e.doc, "wide"), 3, &out.writer);
+    const wide = try std.json.parseFromSlice(Exported, testing.allocator, out.written(), .{});
+    defer wide.deinit();
+    try testing.expect(wide.value.width > 16000 and wide.value.width <= 16384);
+
+    try testing.expectError(error.UnknownShape, e.exportLayer(9999, 1, &out.writer));
+}
+
 // ---- the kw_ exports, on wasm.test_gpa in native tests ---------------------
 
 /// A fresh export instance whose allocator fails after `allocations`
@@ -2049,6 +2154,9 @@ test "kw_ files: a failed open leaves its message, save and export fill the buff
 
     try testing.expect(wasm.exportSvg() > 0);
     try testing.expect(std.mem.find(u8, kwOut(), "<svg") != null);
+    try testing.expect(wasm.exportLayer(d.shapes.items[0].id, 2) > 0);
+    try testing.expect(std.mem.startsWith(u8, kwOut(), "{\"width\":"));
+    try expectFail(wasm.exportLayer(9999, 2), "No shape with that id");
 
     try testing.expectEqual(0, wasm.newDocument());
     try testing.expectEqual(0, wasm.editor.doc.shapes.items.len);

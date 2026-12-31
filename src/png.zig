@@ -10,14 +10,10 @@ const std = @import("std");
 const ui = @import("nanoui").ui;
 const document = @import("document.zig");
 const canvas = @import("canvas.zig");
+const layer = @import("layer.zig");
 const painting = @import("render.zig");
 const Document = document.Document;
 const Allocator = std.mem.Allocator;
-
-/// The longest side in pixels, as large as Metal draws, and the most pixels
-/// in all: a larger layer gets fewer pixels a design unit.
-const max_side = 16384;
-const max_pixels = 64 << 20;
 
 /// Straight RGBA pixels, top row first.
 pub const Picture = struct {
@@ -35,7 +31,7 @@ pub const Picture = struct {
 pub fn render(gpa: Allocator, doc: *const Document, id: document.Id, pixels: f32) !Picture {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var part = try only(arena.allocator(), doc, id);
+    var part = try layer.only(arena.allocator(), doc, id);
     const root = part.find(id).?;
     const box: canvas.Rect = .fromPoints(.{ .x = root.x, .y = root.y }, .{ .x = root.x + root.w, .y = root.y + root.h });
     var scene: Scene = .{ .doc = &part, .cache = .init(gpa), .box = box };
@@ -45,16 +41,11 @@ pub fn render(gpa: Allocator, doc: *const Document, id: document.Id, pixels: f32
     var t: ui.Tester = undefined;
     try t.init(gpa, .init(&scene, Scene.view), .{ .width = 1, .height = 1, .scale = pixels });
     defer t.deinit();
-    const ext = scene.extent orelse return error.OutOfMemory;
-    // Room around the layer's box in whole units, so its edges stay on
-    // whole pixels.
-    const left = @ceil(box.x - ext.x);
-    const top = @ceil(box.y - ext.y);
-    t.size = .{ .w = left + @ceil(@max(1, ext.x + ext.w - box.x)), .h = top + @ceil(@max(1, ext.y + ext.h - box.y)) };
-    const scale = @min(pixels, max_side / @max(t.size.w, t.size.h), @sqrt(max_pixels / (t.size.w * t.size.h)));
-    t.scale = scale;
-    t.text.setScale(scale);
-    scene.view_at.pan = .{ .x = left - box.x, .y = top - box.y };
+    const frame: layer.Frame = .init(box, scene.extent orelse return error.OutOfMemory, pixels);
+    t.size = .{ .w = frame.view.w, .h = frame.view.h };
+    t.scale = frame.scale;
+    t.text.setScale(frame.scale);
+    scene.view_at.pan = .{ .x = -frame.view.x, .y = -frame.view.y };
 
     try scene.show(&t, .black);
     const black = try t.render(gpa);
@@ -64,10 +55,7 @@ pub fn render(gpa: Allocator, doc: *const Document, id: document.Id, pixels: f32
     defer white.deinit(gpa);
 
     // The layer's box in pixels, then as much around it as was drawn on.
-    var x0: usize = @intFromFloat(@round(left * scale));
-    var y0: usize = @intFromFloat(@round(top * scale));
-    var x1 = @min(black.width, @max(x0 + 1, @as(usize, @intFromFloat(@round((left + box.w) * scale)))));
-    var y1 = @min(black.height, @max(y0 + 1, @as(usize, @intFromFloat(@round((top + box.h) * scale)))));
+    var x0, var y0, var x1, var y1 = frame.edges(black.width, black.height);
     for (0..black.height) |py| for (0..black.width) |px| {
         if (alphaAt(black, white, px, py) == 0) continue;
         x0 = @min(x0, px);
@@ -96,30 +84,6 @@ fn alphaAt(black: anytype, white: @TypeOf(black), x: usize, y: usize) u8 {
     var least: u8 = 255;
     for (black.bytes[i..][0..3], white.bytes[i..][0..3]) |b, w| least = @min(least, w -| b);
     return 255 - least;
-}
-
-/// A document of layer `id` and what is in it, as they are placed in `doc`,
-/// with no artboard. It borrows `doc`'s strings: `a` is an arena, and the
-/// document is never freed.
-fn only(a: Allocator, doc: *const Document, id: document.Id) !Document {
-    var part: Document = .init(a);
-    part.width = 0;
-    part.height = 0;
-    part.background = null;
-    const root = doc.shapes.items[doc.indexOf(id) orelse return error.NoSuchLayer];
-    for (doc.shapes.items) |s| {
-        var copy = s;
-        if (s.id == id) {
-            copy.parent = null;
-            copy.visible = true;
-        } else if (root.kind == .text and s.@"inline" and std.meta.eql(s.parent, root.parent)) {
-            // A mark beside the text: not drawn, but its words leave it room.
-            copy.parent = null;
-            copy.visible = false;
-        } else if (!doc.isDescendant(s.id, id)) continue;
-        try part.shapes.append(a, copy);
-    }
-    return part;
 }
 
 const Scene = struct {
@@ -267,7 +231,7 @@ test "a layer exports with what is in it, on a transparent ground, without its s
         try expectPixel(other, 30 * n, 15 * n, .{ 128, 0, 0, 128 });
         try expectPixel(other, 25 * n + n / 2, n / 2, .{ 0, 0, 255, 255 });
     }
-    try testing.expectError(error.NoSuchLayer, render(gpa, &doc, 999, 2));
+    try testing.expectError(error.UnknownShape, render(gpa, &doc, 999, 2));
 }
 
 test "shadows and text past a layer's box are in its export, and frosted glass over nothing stays clear" {

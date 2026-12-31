@@ -66,9 +66,17 @@
 
 <aside id="inspector" aria-hidden="true"></aside>
 
-<!-- Shown under the selection: arrange, duplicate, delete and the inspector. -->
+<!-- Shown under the selection: arrange, duplicate, delete, PNG export, which
+     asks for its size in place of the first three, and the inspector. -->
 <div class="island" id="selection-bar" hidden>
   <div class="arrange" id="selection-arrange"></div>
+  <div id="png-scales" hidden>
+    <span>Export PNG</span>
+    <button data-scale="1">1×</button>
+    <button data-scale="2">2×</button>
+    <button data-scale="3">3×</button>
+  </div>
+  <button class="icon-button" data-cmd="choosePngScale"><svg viewBox="0 0 24 24"><path d="M6 18L18 6M7 6h11v11"/></svg></button>
   <button class="icon-button" data-cmd="inspector" title="Inspector (Shift+E)"><svg viewBox="0 0 24 24"><path d="M3 8h4m6 0h8M3 16h8m6 0h4"/><circle cx="10" cy="8" r="3"/><circle cx="14" cy="16" r="3"/></svg></button>
 </div>
 

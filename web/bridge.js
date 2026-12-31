@@ -15,7 +15,7 @@ const tools = ['select', 'rect', 'ellipse', 'text'];
 const selectModes = ['replace', 'add', 'toggle', 'range'];
 const arrangements = ['forward', 'backward', 'front', 'back'];
 const aligns = ['left', 'center', 'right'];
-const keyActions = [null, null, 'new', 'open', 'save', 'saveAs', 'exportSvg'];
+const keyActions = [null, null, 'new', 'open', 'save', 'saveAs', 'exportSvg', 'exportPng'];
 
 // Property numbers of `Prop` in src/wasm.zig, by their state() names.
 const props = {
@@ -39,25 +39,57 @@ const props = {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+// What the core asks of the fonts an exported layer is drawn in, which
+// svg.zig names: the width of `text`, and how far below the top of a line
+// `line` high the baseline is, the glyphs centered in it as renderer.js does.
+let measureCtx;
+function setFont(family, size, weight, italic) {
+  measureCtx ??= document.createElement('canvas').getContext('2d');
+  const font = (families) => `${italic ? 'italic ' : ''}${weight} ${size}px ${families}`;
+  measureCtx.font = font('Inter, Helvetica, Arial, sans-serif');
+  // A family that isn't valid CSS leaves the font as it is.
+  if (family) measureCtx.font = font(`${family}, Inter, Helvetica, Arial, sans-serif`);
+}
+function measureText(text, family, size, weight, italic) {
+  setFont(family, size, weight, italic);
+  return measureCtx.measureText(text).width;
+}
+function baseline(family, size, weight, italic, line) {
+  // Browsers round these to whole pixels, so measure them large.
+  setFont(family, 1000, weight, italic);
+  const m = measureCtx.measureText('Hg');
+  const ascent = (m.fontBoundingBoxAscent * size) / 1000;
+  const descent = (m.fontBoundingBoxDescent * size) / 1000;
+  return (line - Math.ceil(ascent + descent)) / 2 + ascent;
+}
+
 /** Loads the core. `source` is a URL of kann-was.wasm (default: next to
  * this module), its bytes, or a compiled WebAssembly.Module. */
 export async function loadEditor(source = new URL('kann-was.wasm', import.meta.url)) {
   let instance;
+  // An empty text's pointer may lie outside the memory.
+  const read = (ptr, len) => (len === 0 ? '' : decoder.decode(new Uint8Array(instance.exports.memory.buffer, ptr, len)));
+  const imports = {
+    env: {
+      kw_measure: (text, len, family, familyLen, size, weight, italic) => measureText(read(text, len), read(family, familyLen), size, weight, italic),
+      kw_baseline: (family, familyLen, size, weight, italic, line) => baseline(read(family, familyLen), size, weight, italic, line),
+    },
+  };
   if (source instanceof WebAssembly.Module) {
-    instance = await WebAssembly.instantiate(source, {});
+    instance = await WebAssembly.instantiate(source, imports);
   } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
-    ({ instance } = await WebAssembly.instantiate(source, {}));
+    ({ instance } = await WebAssembly.instantiate(source, imports));
   } else {
     const response = fetch(source);
     if (WebAssembly.instantiateStreaming) {
       try {
-        ({ instance } = await WebAssembly.instantiateStreaming(response, {}));
+        ({ instance } = await WebAssembly.instantiateStreaming(response, imports));
       } catch {
         // Served without the application/wasm type: compile the bytes instead.
-        ({ instance } = await WebAssembly.instantiate(await (await response).arrayBuffer(), {}));
+        ({ instance } = await WebAssembly.instantiate(await (await response).arrayBuffer(), imports));
       }
     } else {
-      ({ instance } = await WebAssembly.instantiate(await (await response).arrayBuffer(), {}));
+      ({ instance } = await WebAssembly.instantiate(await (await response).arrayBuffer(), imports));
     }
   }
   return new Editor(instance.exports);
@@ -181,8 +213,8 @@ class Editor {
   /** The native shortcut table for one key press. `key` is
    * `KeyboardEvent.key`; the view size is for zoom shortcuts, by default the
    * last one passed to a zoom call. Returns
-   * `{handled, action}`, where `action` is 'new', 'open', 'save', 'saveAs'
-   * or 'exportSvg' for a file action the UI runs. */
+   * `{handled, action}`, where `action` is 'new', 'open', 'save', 'saveAs',
+   * 'exportSvg' or 'exportPng' for a file action the UI runs. */
   keyDown(key, mods, viewW = this.#view[0], viewH = this.#view[1]) {
     const r = this.#check(this.#withBytes(key, (p, n) => this.#x.kw_key_down(p, n, modBits(mods), viewW, viewH)));
     if (r !== 0) this.#changed();
@@ -332,4 +364,12 @@ class Editor {
   markSaved() { this.#run('kw_mark_saved'); }
   /** The design as a standalone SVG document. */
   exportSvg() { return this.#produce('kw_export_svg'); }
+  /** Layer `id` with everything in it, to be drawn as a picture `scale`
+   * pixels a design unit: `{width, height, box, svg}`. The SVG has room for
+   * all the layer draws; `box` is the layer's own [left, top, right, bottom]
+   * in it, in pixels. */
+  exportLayer(id, scale) {
+    const len = this.#run('kw_export_layer', id, scale);
+    return JSON.parse(decoder.decode(this.#out(len)));
+  }
 }

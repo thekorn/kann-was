@@ -31,6 +31,7 @@ const document = @import("document.zig");
 const path = @import("path.zig");
 const text_layout = @import("text_layout.zig");
 const gradient = @import("gradient.zig");
+const canvas = @import("canvas.zig");
 const Document = document.Document;
 const Shape = document.Shape;
 const Color = document.Color;
@@ -42,28 +43,44 @@ pub const font_family = "Inter, Helvetica, Arial, sans-serif";
 /// The attributes of a stroke whose ends and corners are round.
 pub const round_stroke = " stroke-linecap=\"round\" stroke-linejoin=\"round\"";
 
-/// Writes `doc` as a standalone SVG document.
+/// What is known of the fonts text is drawn in.
+pub const Fonts = struct {
+    /// The width of `text` in text shape `s`, which breaks its lines.
+    width: *const fn (s: *const Shape, text: []const u8, strong: bool) f32,
+    /// How far below the top of a line of `s` its baseline is. Without it
+    /// text hangs from the top of its glyphs, which Safari ignores in spans.
+    baseline: ?*const fn (s: *const Shape) f32 = null,
+};
+
+/// Writes `doc` as a standalone SVG document. No font is at hand here, so
+/// wrapped lines break where estimated widths say.
 pub fn write(gpa: Allocator, w: *Writer, doc: *const Document) (Writer.Error || Allocator.Error)!void {
+    return writeView(gpa, w, doc, .{ .x = 0, .y = 0, .w = doc.width, .h = doc.height }, 1, .{ .width = text_layout.estimate });
+}
+
+/// Writes what `view` shows of `doc`, `scale` pixels a design unit.
+pub fn writeView(gpa: Allocator, w: *Writer, doc: *const Document, view: canvas.Rect, scale: f32, fonts: Fonts) (Writer.Error || Allocator.Error)!void {
     const clips = try doc.clips(gpa);
     defer gpa.free(clips);
     const shown = try doc.shown(gpa);
     defer gpa.free(shown);
     try w.writeAll("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"");
-    try writeNum(w, doc.width);
+    try writeNum(w, view.w * scale);
     try w.writeAll("\" height=\"");
-    try writeNum(w, doc.height);
-    try w.writeAll("\" viewBox=\"0 0 ");
-    try writeNum(w, doc.width);
-    try w.writeAll(" ");
-    try writeNum(w, doc.height);
+    try writeNum(w, view.h * scale);
+    try w.writeAll("\" viewBox=\"");
+    for ([_]f32{ view.x, view.y, view.w, view.h }, 0..) |v, i| {
+        if (i > 0) try w.writeAll(" ");
+        try writeNum(w, v);
+    }
     try w.writeAll("\">\n");
     var defs: usize = 0;
-    try writeScene(gpa, w, doc, clips, shown, doc.shapes.items.len, &defs);
+    try writeScene(gpa, w, doc, clips, shown, doc.shapes.items.len, &defs, fonts);
     try w.writeAll("</svg>\n");
 }
 
 /// The background and the shapes below index `end`, in paint order.
-fn writeScene(gpa: Allocator, w: *Writer, doc: *const Document, clips: []const ?Clip, shown: []const bool, end: usize, defs: *usize) (Writer.Error || Allocator.Error)!void {
+fn writeScene(gpa: Allocator, w: *Writer, doc: *const Document, clips: []const ?Clip, shown: []const bool, end: usize, defs: *usize, fonts: Fonts) (Writer.Error || Allocator.Error)!void {
     if (doc.background) |bg| {
         try w.writeAll("<rect width=\"100%\" height=\"100%\"");
         try writePaint(w, "fill", bg);
@@ -108,10 +125,10 @@ fn writeScene(gpa: Allocator, w: *Writer, doc: *const Document, clips: []const ?
             try w.writeAll(">");
             if (across) try w.print("<g mask=\"url(#fade-{d}-blur-x-mask)\">", .{id});
             try w.print("<g filter=\"url(#backdrop-{d})\">\n", .{id});
-            try writeScene(gpa, w, doc, clips, shown, i, defs);
+            try writeScene(gpa, w, doc, clips, shown, i, defs, fonts);
             try w.writeAll(if (across) "</g></g></g>\n" else "</g></g>\n");
         }
-        try writeShape(gpa, w, doc, s, defs);
+        try writeShape(gpa, w, doc, s, defs, fonts);
     }
     if (open != null) try w.writeAll("</g>\n");
 }
@@ -122,6 +139,64 @@ pub fn allocPrint(gpa: std.mem.Allocator, doc: *const Document) std.mem.Allocato
     defer out.deinit();
     write(gpa, &out.writer, doc) catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+/// `box` grown to hold everything `doc`'s shown shapes draw, with room to
+/// spare, as `render.zig`'s `extent` measures it with the canvas's fonts.
+pub fn extent(a: Allocator, doc: *const Document, box: canvas.Rect, fonts: Fonts) Allocator.Error!canvas.Rect {
+    const clips = try doc.clips(a);
+    const shown = try doc.shown(a);
+    var x0, var y0, var x1, var y1 = .{ box.x, box.y, box.x + box.w, box.y + box.h };
+    for (doc.shapes.items, clips, shown) |*s, clip, shows| {
+        if (!shows) continue;
+        var l, var t, var r, var b = .{ s.x, s.y, s.x + s.w, s.y + s.h };
+        if (s.kind == .text) {
+            // A line and a letter around them for what glyphs reach past.
+            const lines = try textLines(a, doc, s, fonts);
+            const size = @max(s.font_size, s.strong_size);
+            var reach: f32 = 0;
+            for (lines) |line| reach = @max(reach, line.w);
+            reach += size + @abs(s.firstLineShift());
+            const anchor = switch (s.text_align) {
+                .left => s.x,
+                .center => s.x + s.w / 2,
+                .right => s.x + s.w,
+            };
+            const line_height = size * @max(1.2, s.line_height);
+            l, r = .{ anchor - reach, anchor + reach };
+            t, b = .{ s.y - line_height, s.y + (@as(f32, @floatFromInt(lines.len)) + 1) * line_height };
+        } else {
+            const reach = s.reach() + 2;
+            l, t, r, b = .{ l - reach, t - reach, r + reach, b + reach };
+        }
+        if (clip) |c| {
+            l, t = .{ @max(l, c.x), @max(t, c.y) };
+            r, b = .{ @min(r, c.x + c.w), @min(b, c.y + c.h) };
+        }
+        if (r <= l or b <= t) continue;
+        x0, y0 = .{ @min(x0, l), @min(y0, t) };
+        x1, y1 = .{ @max(x1, r), @max(y1, b) };
+    }
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+/// The lines of text shape `s`, broken as the canvas breaks them.
+fn textLines(a: Allocator, doc: *const Document, s: *const Shape, fonts: Fonts) Allocator.Error![]text_layout.Line {
+    const Measured = struct {
+        doc: *const Document,
+        s: *const Shape,
+        fonts: Fonts,
+        fn width(ctx: *const anyopaque, text: []const u8, strong: bool) f32 {
+            const m: *const @This() = @ptrCast(@alignCast(ctx));
+            return m.fonts.width(m.s, text, strong);
+        }
+        fn mark(ctx: *const anyopaque, name: []const u8) ?f32 {
+            const m: *const @This() = @ptrCast(@alignCast(ctx));
+            return (m.doc.inlineMark(m.s.*, name) orelse return null).w;
+        }
+    };
+    const m: Measured = .{ .doc = doc, .s = s, .fonts = fonts };
+    return text_layout.layout(a, s.*, s.w, s.text_indent, .{ .ctx = &m, .width = Measured.width, .mark = Measured.mark });
 }
 
 fn writeRect(w: *Writer, x: f32, y: f32, width: f32, height: f32, radius: f32) Writer.Error!void {
@@ -182,7 +257,7 @@ fn writeOutline(w: *Writer, s: Shape) Writer.Error!void {
     }
 }
 
-fn writeShape(gpa: Allocator, w: *Writer, doc: *const Document, s: Shape, defs: *usize) (Writer.Error || Allocator.Error)!void {
+fn writeShape(gpa: Allocator, w: *Writer, doc: *const Document, s: Shape, defs: *usize, fonts: Fonts) (Writer.Error || Allocator.Error)!void {
     switch (s.kind) {
         .rect, .ellipse, .vector => {
             const shadow = s.shadow != null and s.shadow.?.a > 0;
@@ -241,9 +316,10 @@ fn writeShape(gpa: Allocator, w: *Writer, doc: *const Document, s: Shape, defs: 
             };
             try w.writeAll("<text xml:space=\"preserve\"");
             try writeAttr(w, "x", anchor_x + s.firstLineShift());
-            // The glyphs sit where they do at 1.2, moved by half of the
-            // extra room a larger line height adds, as CSS centers them.
-            try writeAttr(w, "y", s.y + (s.line_height - 1.2) * s.font_size / 2);
+            // Without a font, the glyphs sit where they do at 1.2, moved by
+            // half of the extra room a larger line height adds, as CSS
+            // centers them.
+            try writeAttr(w, "y", s.y + if (fonts.baseline) |f| f(&s) else (s.line_height - 1.2) * s.font_size / 2);
             try writeAttr(w, "font-size", s.font_size);
             try w.writeAll(" font-family=\"");
             if (s.font_family.len > 0) {
@@ -254,30 +330,15 @@ fn writeShape(gpa: Allocator, w: *Writer, doc: *const Document, s: Shape, defs: 
             if (s.font_weight != 400) try writeAttr(w, "font-weight", s.font_weight);
             if (s.italic) try w.writeAll(" font-style=\"italic\"");
             if (s.letter_spacing != 0) try writeAttr(w, "letter-spacing", s.letter_spacing);
-            try w.print(" text-anchor=\"{s}\" dominant-baseline=\"text-before-edge\"", .{anchor});
+            try w.print(" text-anchor=\"{s}\"", .{anchor});
+            if (fonts.baseline == null) try w.writeAll(" dominant-baseline=\"text-before-edge\"");
         },
     }
     try writeStyle(w, s);
     try w.writeAll(">");
-    // Lines broken as the canvas breaks them, but with widths estimated:
-    // no font is at hand here.
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const Marks = struct {
-        doc: *const Document,
-        s: *const Shape,
-        fn width(ctx: *const anyopaque, text: []const u8, strong: bool) f32 {
-            const m: *const @This() = @ptrCast(@alignCast(ctx));
-            const e = text_layout.estimate(m.s);
-            return e.width(e.ctx, text, strong);
-        }
-        fn mark(ctx: *const anyopaque, name: []const u8) ?f32 {
-            const m: *const @This() = @ptrCast(@alignCast(ctx));
-            return (m.doc.inlineMark(m.s.*, name) orelse return null).w;
-        }
-    };
-    const marks: Marks = .{ .doc = doc, .s = &s };
-    const lines = try text_layout.layout(arena.allocator(), s, s.w, s.text_indent, .{ .ctx = &marks, .width = Marks.width, .mark = Marks.mark });
+    const lines = try textLines(arena.allocator(), doc, &s, fonts);
     if (lines.len == 1) {
         try writeSegments(w, s, lines[0]);
     } else {

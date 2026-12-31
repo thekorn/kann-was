@@ -78,6 +78,10 @@ let panTool = false;
 let pressing = false;
 // The pointer over the canvas, in canvas pixels; null off it.
 let pointerAt = null;
+// The layer whose bar asks how large to export it as PNG, or null, and the
+// pixels a design unit gets, as last picked.
+let exportingId = null;
+let pngScale = 2;
 // Whether the last frame paused the hover on the way to the selection bar.
 let approached = false;
 
@@ -249,6 +253,10 @@ const commands = {
   open: () => runAction("open"),
   save: () => runAction("save"),
   exportSvg: () => runAction("exportSvg"),
+  choosePngScale: () => {
+    exportingId = exportingId === null ? state.selection[0] : null;
+    schedule();
+  },
   layers: toggleLayers,
   inspector: toggleInspector,
   undo: () => { commitText(); editor.undo(); },
@@ -283,6 +291,10 @@ function wireBars() {
   arrangeRow($("#selection-arrange"));
   for (const b of document.querySelectorAll("[data-tool]")) b.addEventListener("click", () => chooseTool(b.dataset.tool));
   for (const b of document.querySelectorAll("[data-cmd]")) b.addEventListener("click", () => commands[b.dataset.cmd]());
+  for (const b of document.querySelectorAll("[data-scale]")) b.addEventListener("click", () => {
+    pngScale = Number(b.dataset.scale);
+    runAction("exportPng");
+  });
   $("#find").addEventListener("click", openSearch);
   // Buttons never keep the keyboard, so shortcuts keep working after a click.
   for (const b of document.querySelectorAll("button")) b.addEventListener("mousedown", (e) => e.preventDefault());
@@ -297,6 +309,60 @@ function download(name, data, type) {
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// Draws layer `id` with everything in it on a clear ground, cut to its box
+// and whatever shows around that, as png.zig does on the desktop.
+async function layerPng(id) {
+  const { width, height, box, svg } = editor.exportLayer(id, pngScale);
+  const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    ctx.drawImage(image, 0, 0, width, height);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  let [x0, y0, x1, y1] = box;
+  const { data } = ctx.getImageData(0, 0, width, height);
+  for (let y = 0, i = 3; y < height; y++) {
+    for (let x = 0; x < width; x++, i += 4) {
+      if (data[i] === 0) continue;
+      if (x < x0) x0 = x;
+      if (x >= x1) x1 = x + 1;
+      if (y < y0) y0 = y;
+      if (y >= y1) y1 = y + 1;
+    }
+  }
+  const cut = document.createElement("canvas");
+  cut.width = x1 - x0;
+  cut.height = y1 - y0;
+  cut.getContext("2d").drawImage(canvas, -x0, -y0);
+  const blob = await new Promise((done) => cut.toBlob(done, "image/png"));
+  if (!blob) throw new Error("the picture is too large for this browser");
+  return { blob, width: cut.width, height: cut.height };
+}
+
+// The bar keeps asking for a size after an export, so that a second click
+// doesn't land on an action the choice covers, such as Delete.
+async function exportPng() {
+  const { selection, shapes } = editor.state();
+  if (selection.length !== 1) return setStatus("Select one layer to export it as PNG");
+  const layer = shapes.find((s) => s.id === selection[0]);
+  // Without what a file's name can't hold on every system.
+  const name = `${layer.name.replace(/[\x00-\x1f\x7f/\\:*?"<>|]/g, "-")}.png`;
+  try {
+    const { blob, width, height } = await layerPng(layer.id);
+    download(name, blob, "image/png");
+    setStatus(`Exported ${name} (${width} × ${height})`);
+  } catch (e) {
+    setStatus(`Couldn't export ${name}: ${e.message}`);
+  }
 }
 
 function discardOk() {
@@ -334,6 +400,9 @@ function runAction(action) {
       setStatus(`Exported ${name}`);
       break;
     }
+    case "exportPng":
+      exportPng();
+      break;
   }
   schedule();
 }
@@ -392,6 +461,7 @@ function wireCanvas() {
     // A click on the canvas ends typing in a panel field or the text field.
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     statusText = "";
+    exportingId = null;
     canvasEl.setPointerCapture(e.pointerId);
     pressing = true;
     // DOM buttons are 0 left, 1 middle, 2 right; the core takes 1 right, 2 middle.
@@ -469,6 +539,12 @@ function wireKeys() {
       else toggleInspector();
       return;
     }
+    if (e.key === "Escape" && exportingId !== null && !pressing) {
+      e.preventDefault();
+      exportingId = null;
+      schedule();
+      return;
+    }
     if (e.key === " ") spaceDown = true;
     const r = editor.keyDown(e.key, mods(e), ...zoomView());
     if (!r.handled) return;
@@ -501,7 +577,7 @@ function selectionBarAt() {
   const sel = state.feedback.selection;
   if (pressing || state.editing || panTool || spaceDown || state.tool !== "select" || !sel) return null;
   const ws = workspace();
-  const width = 226;
+  const width = 272;
   const left = ws.x + 64;
   const right = ws.x + ws.w - margin;
   if (right - left < width || sel.x > right || sel.x + sel.w < left) return null;
@@ -532,6 +608,20 @@ function approachingBar() {
 function updateSelectionBar() {
   const bar = $("#selection-bar");
   const at = selectionBarAt();
+  const one = state.selection.length === 1;
+  if (!one || state.selection[0] !== exportingId) exportingId = null;
+  const asking = exportingId !== null;
+  $("#selection-arrange").hidden = asking;
+  $("#png-scales").hidden = !asking;
+  const png = $('[data-cmd="choosePngScale"]');
+  png.disabled = !one;
+  png.classList.toggle("on", asking);
+  png.title = one ? "Export PNG" : "Select one layer to export it as PNG";
+  for (const b of document.querySelectorAll("[data-scale]")) {
+    const n = Number(b.dataset.scale);
+    b.classList.toggle("on", n === pngScale);
+    b.title = `${n} pixel${n === 1 ? "" : "s"} per unit${n === pngScale ? " (⇧⌘E)" : ""}`;
+  }
   bar.hidden = !at;
   if (at) {
     bar.style.left = `${at.x}px`;

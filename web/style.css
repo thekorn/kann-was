@@ -294,7 +294,7 @@ body.layers-open #tools { left: calc(var(--layers-width) + 2 * var(--margin)); }
 .arrange button:disabled { color: rgba(104, 117, 128, 0.4); }
 
 #selection-bar {
-  width: 226px;
+  width: 272px;
   height: 36px;
   border-radius: 999px;
   padding-right: 3px;
@@ -303,6 +303,11 @@ body.layers-open #tools { left: calc(var(--layers-width) + 2 * var(--margin)); }
   z-index: 15;
 }
 #selection-bar .arrange { flex: 1; }
+#png-scales { flex: 1; display: flex; align-items: center; gap: 2px; padding: 0 4px 0 14px; white-space: nowrap; }
+#png-scales span { flex: 1; font-weight: 500; }
+#png-scales button { width: 32px; height: 26px; border-radius: 8px; color: var(--muted); }
+#png-scales button.on { background: var(--input-bg); color: var(--text); font-weight: 500; }
+#png-scales button:hover { background: var(--hover-bg); }
 
 /* ---- inspector ----------------------------------------------------------- */
 

@@ -426,19 +426,15 @@ fn atomLength(t: []const u8) usize {
     return i;
 }
 
-/// A measure for when no font is at hand, such as SVG export: an average
-/// advance per character, wider when strong, plus the letter spacing.
-pub fn estimate(s: *const Shape) Measure {
-    return .{ .ctx = s, .width = struct {
-        fn f(ctx: *const anyopaque, text: []const u8, strong: bool) f32 {
-            const sh: *const Shape = @ptrCast(@alignCast(ctx));
-            const n: f32 = @floatFromInt(std.unicode.utf8CountCodepoints(text) catch text.len);
-            const weight = if (strong) sh.strong_weight else sh.font_weight;
-            const size = if (strong and sh.strong_size > 0) sh.strong_size else sh.font_size;
-            const advance = size * (0.5 + 0.06 * std.math.clamp((weight - 400) / 300, -1, 1));
-            return n * (advance + sh.letter_spacing);
-        }
-    }.f };
+/// The width of `text` in shape `s` for when no font is at hand, such as SVG
+/// export: an average advance per character, wider when strong, plus the
+/// letter spacing.
+pub fn estimate(s: *const Shape, text: []const u8, strong: bool) f32 {
+    const n: f32 = @floatFromInt(std.unicode.utf8CountCodepoints(text) catch text.len);
+    const weight = if (strong) s.strong_weight else s.font_weight;
+    const size = if (strong and s.strong_size > 0) s.strong_size else s.font_size;
+    const advance = size * (0.5 + 0.06 * std.math.clamp((weight - 400) / 300, -1, 1));
+    return n * (advance + s.letter_spacing);
 }
 
 const testing = std.testing;

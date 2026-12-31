@@ -209,6 +209,13 @@ pub const Shape = struct {
         return dx * dx + dy * dy <= 1;
     }
 
+    /// How far the shape's stroke and shadow draw past its box, at most: a
+    /// vector's stroke is centered on its outline; a shadow spreads by its
+    /// blur.
+    pub fn reach(s: Shape) f32 {
+        return s.stroke_width + if (s.shadow != null) 2 * s.shadow_blur + @max(@abs(s.shadow_x), @abs(s.shadow_y)) else 0;
+    }
+
     pub fn fades(s: Shape) bool {
         return s.fade_top > 0 or s.fade_bottom > 0 or s.fade_left > 0 or s.fade_right > 0;
     }
