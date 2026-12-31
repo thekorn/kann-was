@@ -55,6 +55,7 @@ In this repository, `just show ARGS…` builds it and runs `zig-out/bin/kann-was
 
 - Read: `get_design` (start here), `get_selection`, `list_layers`, `get_layers`, `find_layers`, `list_tokens`, `list_components`, `get_source` (the full kannwas 2 text, including unsaved work).
 - Edit: `create_layer`, `update_layer`, `move_layers`, `set_parent`, `reorder_layer`, `duplicate_layers`, `delete_layers`, `set_selection`, `set_canvas`, `undo`, `redo`, `apply_batch` (one undo step; nothing changes if one edit fails).
+- Set a color, number, text or name to a design token with `{"token": "colors.primary"}`, such as `"fill": {"token": "colors.primary"}`. When the user names a token, or the design has one for the value, set the token, never its hex value.
 - Files and pages: `list_designs`, `new_design`, `open_design`, `save_design`, `export_svg`, `replace_design`, `show_page`, `add_page`, `rename_page`, `delete_page`.
 - Name layers by the numeric `id` the read tools report, or by path, such as `"card/ok/label"`. Ids reset when another design opens.
 - In a design with pages, the tools work on the page shown; switch with `show_page`.

@@ -24,6 +24,8 @@ const TextAlign = document.TextAlign;
 const Id = document.Id;
 const source = @import("source.zig");
 const storage = @import("storage.zig");
+const Key = source.Key;
+const mcp_read = @import("mcp_read.zig");
 const mcp_tool = @import("mcp_tool.zig");
 const Live = mcp_tool.Live;
 const Tool = mcp_tool.Tool;
@@ -55,7 +57,7 @@ pub const tools: []const Tool = &.{
         .title = "Create a layer",
         .description = "Adds a frame, ellipse or text layer on top of the design, or on top of the children of `parent`, and selects it. " ++
             "Positions are absolute document units. Unset properties take the editor's defaults for the kind. " ++
-            "`children` creates layers inside a new frame, later ones on top. Returns the new `id` and every created id in `ids`.",
+            token_help ++ "`children` creates layers inside a new frame, later ones on top. Returns the new `id` and every created id in `ids`.",
         .input_schema = obj(create_props, "[\"kind\"]"),
         .read_only = false,
         .call = callFor(.create_layer),
@@ -65,7 +67,8 @@ pub const tools: []const Tool = &.{
         .title = "Change a layer",
         .description = "Sets any of a layer's properties: name, text, style, position or size. " ++
             "Setting x or y moves the layer's children with it; width and height do not scale them. " ++
-            "corner_radius applies to frames only; text, font_size and align to text only. Returns the layer.",
+            "corner_radius applies to frames only; text, font_size and align to text only. " ++ token_help ++
+            "Returns the layer, with the tokens its properties refer to in `tokens`.",
         .input_schema = obj(layer_target ++ "," ++ style_props, "[]"),
         .read_only = false,
         .idempotent = true,
@@ -154,7 +157,7 @@ pub const tools: []const Tool = &.{
     .{
         .name = "set_canvas",
         .title = "Set up the artboard",
-        .description = "Sets the width, height and background color of the artboard (null for transparent).",
+        .description = "Sets the width, height and background color of the artboard (null for transparent). " ++ token_help,
         .input_schema = obj(canvas_props, "[]"),
         .read_only = false,
         .idempotent = true,
@@ -205,24 +208,33 @@ const layer_target =
     \\,"path":{"type":"string","description":"The layer's v2 path, in place of id"}
 ;
 
-const color =
+const token_help = "Any color, number, text or name can be a design token from list_tokens instead of a plain value, as in " ++
+    "\"fill\":{\"token\":\"colors.primary\"}: the design then refers to the token. Prefer a token over its value when the design has one. ";
+
+/// The schema of a property that takes `plain` or a design token.
+fn orToken(comptime plain: []const u8) []const u8 {
+    return "{\"oneOf\":[" ++ plain ++
+        \\,{"type":"object","properties":{"token":{"type":"string","description":"A token such as \"colors.primary\""}},"required":["token"],"additionalProperties":false}]}
+    ;
+}
+
+const number = orToken("{\"type\":\"number\"}");
+const from_zero = orToken("{\"type\":\"number\",\"minimum\":0}");
+const above_zero = orToken("{\"type\":\"number\",\"exclusiveMinimum\":0}");
+const color = orToken(
     \\{"type":["string","null"],"pattern":"^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$","description":"#RRGGBB or #RRGGBBAA, or null for none"}
-;
+);
 
 const style_props =
-    \\"name":{"type":"string","minLength":1},
-    \\"x":{"type":"number"},"y":{"type":"number"},
-    \\"width":{"type":"number","minimum":0},"height":{"type":"number","minimum":0},
-    \\"fill":
-++ color ++
-    \\,"stroke":
-++ color ++
-    \\,"stroke_width":{"type":"number","minimum":0},
-    \\"opacity":{"type":"number","minimum":0,"maximum":1},
-    \\"corner_radius":{"type":"number","minimum":0,"description":"Frames only"},
-    \\"text":{"type":"string","description":"Text layers only"},
-    \\"font_size":{"type":"number","exclusiveMinimum":0,"description":"Text layers only"},
-    \\"align":{"enum":["left","center","right"],"description":"Text layers only"},
+    "\"name\":" ++ orToken("{\"type\":\"string\",\"minLength\":1}") ++
+    ",\"x\":" ++ number ++ ",\"y\":" ++ number ++
+    ",\"width\":" ++ from_zero ++ ",\"height\":" ++ from_zero ++
+    ",\"fill\":" ++ color ++ ",\"stroke\":" ++ color ++ ",\"stroke_width\":" ++ from_zero ++
+    ",\"opacity\":" ++ orToken("{\"type\":\"number\",\"minimum\":0,\"maximum\":1}") ++
+    ",\"corner_radius\":" ++ orToken("{\"type\":\"number\",\"minimum\":0,\"description\":\"Frames only\"}") ++
+    ",\"text\":" ++ orToken("{\"type\":\"string\",\"description\":\"Text layers only\"}") ++
+    ",\"font_size\":" ++ orToken("{\"type\":\"number\",\"exclusiveMinimum\":0,\"description\":\"Text layers only\"}") ++
+    \\,"align":{"enum":["left","center","right"],"description":"Text layers only"},
     \\"visible":{"type":"boolean"},"locked":{"type":"boolean"}
 ;
 
@@ -234,9 +246,7 @@ const create_props =
     \\"children":{"type":"array","items":{"type":"object"},"description":"create_layer arguments for layers inside this frame, without parent"},
 ++ style_props;
 
-const canvas_props =
-    \\"width":{"type":"number","exclusiveMinimum":0},"height":{"type":"number","exclusiveMinimum":0},"background":
-++ color;
+const canvas_props = "\"width\":" ++ above_zero ++ ",\"height\":" ++ above_zero ++ ",\"background\":" ++ color;
 
 fn obj(comptime props: []const u8, comptime required: []const u8) []const u8 {
     return "{\"type\":\"object\",\"properties\":{" ++ props ++ "},\"required\":" ++ required ++ ",\"additionalProperties\":false}";
@@ -322,6 +332,19 @@ fn dispatch(c: *Ctx, op: Op, value: json.Value) Failure!void {
 
 // ---- arguments ---------------------------------------------------------
 
+/// A token given for a property.
+const Pick = struct { key: Key, token: []const u8 };
+
+/// The argument that sets `key`. x and y are absolute; as a token, each is
+/// the layer's distance from its parent, as the design file has it.
+fn argName(key: Key) []const u8 {
+    return switch (key) {
+        .left => "x",
+        .top => "y",
+        else => mcp_read.fieldName(key),
+    };
+}
+
 const Args = struct {
     c: *Ctx,
     map: ?json.ObjectMap,
@@ -393,7 +416,42 @@ const Args = struct {
         const v = a.get(key) orelse return null;
         if (v == .null) return @as(?Color, null);
         if (v == .string) if (source.parseColor(v.string)) |col| return col;
-        return a.c.fail("{s} must be a color such as \"#FF6B4A\" or \"#FF6B4A80\", or null", .{key});
+        return a.c.fail("{s} must be a color such as \"#FF6B4A\" or \"#FF6B4A80\", a token such as {{\"token\":\"colors.primary\"}}, or null", .{key});
+    }
+
+    /// The token given for `key` in place of a value, or null when it is
+    /// absent or a plain value.
+    fn token(a: Args, key: Key) Failure!?struct { []const u8, source.TokenValue } {
+        const name = argName(key);
+        const v = a.get(name) orelse return null;
+        if (v != .object) return null;
+        const t = v.object.get("token") orelse json.Value.null;
+        if (t != .string or v.object.count() != 1) return a.c.fail("{s} takes a plain value or a token such as {{\"token\":\"colors.primary\"}}", .{name});
+        const value = source.tokenValue(a.c.live.source, t.string) orelse
+            return a.c.fail("the design has no token \"{s}\"; list_tokens lists its tokens", .{t.string});
+        const want = @tagName(key.valueType());
+        if (!std.mem.eql(u8, @tagName(value), want))
+            return a.c.fail("{s} needs a {s}, and the token {s} is a {s}", .{ name, want, t.string, @tagName(value) });
+        return .{ t.string, value };
+    }
+
+    /// These arguments with each token given for one of `keys` replaced by
+    /// its value, so it is checked and set as a plain one is, and the tokens,
+    /// to pick once their values are set. `s` is the layer they are for.
+    fn withoutTokens(a: Args, keys: []const Key, s: ?Shape) Failure!struct { Args, []const Pick } {
+        var out = a;
+        if (a.map) |m| out.map = try m.clone(a.c.a);
+        var picks: std.ArrayList(Pick) = .empty;
+        for (keys) |key| {
+            const name, const value = try a.token(key) orelse continue;
+            try picks.append(a.c.a, .{ .key = key, .token = name });
+            try out.map.?.put(a.c.a, argName(key), switch (value) {
+                .number => |x| .{ .float = x + if (s) |l| source.placement(a.c.doc, l, key) else 0 },
+                .string => |x| .{ .string = x },
+                .color => |x| if (x) |col| .{ .string = try a.c.a.print("#{X:0>2}{X:0>2}{X:0>2}{X:0>2}", .{ col.r, col.g, col.b, col.a }) } else .null,
+            });
+        }
+        return .{ out, picks.items };
     }
 
     /// The layer an argument names, or null when it is absent or null.
@@ -513,16 +571,12 @@ fn create(c: *Ctx, args: Args, parent_frame: ?Id, ids: *std.ArrayList(Id)) Failu
     const ref = try args.string("ref");
     if (ref) |r| if (c.refs.contains(r)) return c.fail("the ref \"{s}\" is already taken", .{r});
 
-    const x = try args.number("x") orelse 0;
-    const y = try args.number("y") orelse 0;
-    const w = try args.atLeast("width", 0, false) orelse if (kind == .text) @as(f32, 240) else 100;
-    const h = try args.atLeast("height", 0, false) orelse if (kind == .text) @as(f32, 32) else 100;
-    const id = try d.addShape(kind, x, y, w, h);
-    try applyStyle(c, args, id);
+    const id = try d.addShape(kind, 0, 0, if (kind == .text) 240 else 100, if (kind == .text) 32 else 100);
     if (parent) |p| {
         (try must(d.edit(id))).parent = p;
         try moveBlock(c, id, p, true);
     }
+    try applyStyle(c, args, id);
     if (ref) |r| try c.refs.put(c.a, r, id);
     try ids.append(c.a, id);
 
@@ -534,9 +588,10 @@ fn create(c: *Ctx, args: Args, parent_frame: ?Id, ids: *std.ArrayList(Id)) Failu
     return id;
 }
 
-fn applyStyle(c: *Ctx, args: Args, id: Id) Failure!void {
+fn applyStyle(c: *Ctx, given: Args, id: Id) Failure!void {
     const d = c.doc;
     const kind = shapeOf(c, id).kind;
+    const args, const picks = try given.withoutTokens(Key.fields(kind), shapeOf(c, id).*);
     if (kind != .rect and args.get("corner_radius") != null) return c.fail("corner_radius applies to frames only", .{});
     if (kind != .text) for ([_][]const u8{ "text", "font_size", "align" }) |key| {
         if (args.get(key) != null) return c.fail("{s} applies to text layers only", .{key});
@@ -567,6 +622,10 @@ fn applyStyle(c: *Ctx, args: Args, id: Id) Failure!void {
     if (try args.oneOf(TextAlign, "align")) |a| try setField(c, id, "text_align", a);
     if (try args.boolean("visible")) |v| try setField(c, id, "visible", v);
     if (try args.boolean("locked")) |v| try setField(c, id, "locked", v);
+    for (picks) |p| {
+        const bound = try source.boundToken(c.live.source, d, c.a, shapeOf(c, id).*, p.key) orelse "";
+        if (!std.mem.eql(u8, bound, p.token)) try must(d.pickToken(id, p.key.text(), p.token));
+    }
 }
 
 /// Sets a field only when it differs, so setting a value the layer already
@@ -753,9 +812,11 @@ fn setSelection(c: *Ctx, args: Args) Failure!void {
     try writeIds(c, "selection", d.selection.items);
 }
 
-fn setCanvas(c: *Ctx, args: Args) Failure!void {
+fn setCanvas(c: *Ctx, given: Args) Failure!void {
     const d = c.doc;
-    try args.only(&.{ "width", "height", "background" });
+    try given.only(&.{ "width", "height", "background" });
+    const keys = [_]Key{ .width, .height, .background };
+    const args, const picks = try given.withoutTokens(&keys, null);
     const w = try args.atLeast("width", 0, true);
     const h = try args.atLeast("height", 0, true);
     const bg = try args.color("background");
@@ -772,6 +833,10 @@ fn setCanvas(c: *Ctx, args: Args) Failure!void {
         d.background = x;
         d.revision += 1;
     };
+    for (picks) |p| {
+        const bound = try artboardToken(c, p.key) orelse "";
+        if (!std.mem.eql(u8, bound, p.token)) try must(d.pickToken(Document.artboard, p.key.text(), p.token));
+    }
     try c.out.beginObject();
     try c.out.objectField("width");
     try c.out.print("{d}", .{d.width});
@@ -779,7 +844,20 @@ fn setCanvas(c: *Ctx, args: Args) Failure!void {
     try c.out.print("{d}", .{d.height});
     try c.out.objectField("background");
     try writeColor(c, d.background);
+    try c.out.objectField("tokens");
+    try c.out.beginObject();
+    for (keys) |key| if (try artboardToken(c, key)) |token| {
+        try c.out.objectField(argName(key));
+        try c.out.write(token);
+    };
     try c.out.endObject();
+    try c.out.endObject();
+}
+
+/// The token `key` of the artboard refers to, as "group.name".
+fn artboardToken(c: *Ctx, key: Key) Failure!?[]const u8 {
+    const p = source.artboardToken(c.live.source, c.doc, key) orelse return null;
+    return try c.a.print("{s}.{s}", .{ p.token_group, p.token_name });
 }
 
 fn history(c: *Ctx, args: Args, back: bool) Failure!void {
@@ -890,6 +968,13 @@ fn writeLayer(c: *Ctx, s: Shape) Failure!void {
     try o.write(s.visible);
     try o.objectField("locked");
     try o.write(s.locked);
+    try o.objectField("tokens");
+    try o.beginObject();
+    for (Key.fields(s.kind)) |key| if (try source.boundToken(c.live.source, c.doc, c.a, s, key)) |token| {
+        try o.objectField(argName(key));
+        try o.write(token);
+    };
+    try o.endObject();
     try o.endObject();
 }
 
@@ -1464,4 +1549,149 @@ test "edits to a design file save and reopen as they look in the editor" {
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, ": button"));
     _ = try r.ok("update_layer", "{\"path\":\"card/note\",\"visible\":true}");
     try testing.expect(r.named("Note").visible);
+}
+
+const with_tokens =
+    \\kannwas 2
+    \\
+    \\colors = tokens {
+    \\  primary: #FF6B4A,
+    \\  // The same color as primary.
+    \\  accent: #FF6B4A,
+    \\  link: primary,
+    \\  paper: #FFFFFF,
+    \\  none: none
+    \\}
+    \\
+    \\sizes = tokens {
+    \\  gap: 24,
+    \\  radius: 12
+    \\}
+    \\
+    \\copy = tokens {
+    \\  title: "Hello"
+    \\}
+    \\
+    \\button = frame {
+    \\  left: 0,
+    \\  top: 500,
+    \\  width: 100,
+    \\  height: 40,
+    \\  fill: colors.accent
+    \\
+    \\  label = text {width: 100, height: 20, contents: "Go", fill: colors.accent}
+    \\}
+    \\
+    \\card = frame {
+    \\  left: 100,
+    \\  top: 100,
+    \\  width: 400,
+    \\  height: 300
+    \\
+    \\  title = text {left: 10, top: 10, width: 200, height: 40, contents: "Hi", fill: #112233}
+    \\
+    \\  ok = frame : button {left: 20, top: 200}
+    \\}
+    \\
+;
+
+/// Saves and checks that the file has `needle`.
+fn expectSaved(h: *Harness, needle: []const u8) !void {
+    const bytes = try h.save();
+    defer testing.allocator.free(bytes);
+    try expectContains(bytes, needle);
+}
+
+test "a property set to a token refers to it in the file, and undo takes that back, also past a save" {
+    const h = try Harness.open(testing.allocator, with_tokens);
+    defer h.deinit();
+    const label = findPath(h.live.source, "card/ok/label").?;
+
+    const r = try h.ok("update_layer", "{\"path\":\"card/title\",\"fill\":{\"token\":\"colors.link\"}}");
+    try testing.expectEqualStrings("colors.link", field(field(r, "tokens"), "fill").string);
+    try testing.expectEqualStrings("#FF6B4A", field(r, "fill").string);
+    try testing.expectEqual(@as(usize, 1), h.live.doc.undo_stack.items.len);
+    try expectSaved(h, "fill: colors.link");
+    _ = try h.ok("undo", "{}");
+    try expectSaved(h, "fill: #112233");
+    _ = try h.ok("redo", "{}");
+    try expectSaved(h, "fill: colors.link");
+
+    // Setting it again changes nothing; another value replaces it.
+    const revision = h.live.doc.revision;
+    _ = try h.ok("update_layer", "{\"path\":\"card/title\",\"fill\":{\"token\":\"colors.link\"}}");
+    try testing.expectEqual(revision, h.live.doc.revision);
+    const plain = try h.ok("update_layer", "{\"path\":\"card/title\",\"fill\":\"#000000\"}");
+    try testing.expectEqual(@as(usize, 0), field(plain, "tokens").object.count());
+    try expectSaved(h, "fill: #000000");
+    _ = try h.ok("undo", "{}");
+    try expectSaved(h, "fill: colors.link");
+
+    // A token with the same value is another reference, though nothing looks
+    // different. An instance's part takes an override, which undo removes.
+    try testing.expectEqualStrings("colors.accent", (try source.boundToken(h.live.source, h.live.doc, h.arena.allocator(), h.live.doc.find(label).?.*, .fill)).?);
+    const before = h.live.doc.revision;
+    _ = try h.ok("update_layer", "{\"path\":\"card/ok/label\",\"fill\":{\"token\":\"colors.primary\"}}");
+    try testing.expect(h.live.doc.revision != before);
+    try expectSaved(h, "ok = frame : button {\n    left: 20,\n    top: 200\n    label {fill: colors.primary}\n  }");
+    _ = try h.ok("undo", "{}");
+    const back = try h.ok("update_layer", "{\"path\":\"card/ok/label\",\"visible\":true}");
+    try testing.expectEqualStrings("colors.accent", field(field(back, "tokens"), "fill").string);
+    try expectSaved(h, "  ok = frame : button {left: 20, top: 200}\n");
+}
+
+test "tokens give numbers, texts, names and artboard values, on new layers too" {
+    const h = try Harness.open(testing.allocator, with_tokens);
+    defer h.deinit();
+    _ = try h.ok("apply_batch",
+        \\{"operations":[
+        \\ {"tool":"set_canvas","background":{"token":"colors.paper"}},
+        \\ {"tool":"create_layer","kind":"frame","name":"Panel","x":600,"y":100,"width":200,"height":100,"corner_radius":{"token":"sizes.radius"},"fill":{"token":"colors.none"},"children":[
+        \\  {"kind":"text","name":{"token":"copy.title"},"x":{"token":"sizes.gap"},"y":110,"text":{"token":"copy.title"},"font_size":{"token":"sizes.gap"}}]}
+        \\]}
+    );
+    // As a token, x is the distance from the parent.
+    try testing.expectEqual(@as(f32, 624), h.named("Hello").x);
+    const bytes = try h.save();
+    defer testing.allocator.free(bytes);
+    // White is the default, but the reference is still written.
+    try expectContains(bytes, "artboard {background: colors.paper}");
+    try expectContains(bytes, "corner-radius: sizes.radius");
+    try expectContains(bytes, "fill: colors.none");
+    for ([_][]const u8{ "name: copy.title", "left: sizes.gap", "top: 10,", "contents: copy.title", "font-size: sizes.gap" }) |x| try expectContains(bytes, x);
+
+    var reopened = try storage.open(testing.allocator, bytes, null);
+    defer reopened.deinit();
+    for (h.live.doc.shapes.items) |s| {
+        for (reopened.doc.shapes.items) |o| {
+            if (std.mem.eql(u8, s.name, o.name) and s.x == o.x and s.y == o.y and s.w == o.w) break;
+        } else return error.TestLayerMoved;
+    }
+
+    try h.fails("update_layer", "{\"path\":\"card/title\",\"fill\":{\"token\":\"colors.nope\"}}", "the design has no token \"colors.nope\"");
+    try h.fails("update_layer", "{\"path\":\"card/title\",\"fill\":{\"token\":\"sizes.gap\"}}", "fill needs a color, and the token sizes.gap is a number");
+    try h.fails("update_layer", "{\"path\":\"card/title\",\"fill\":\"colors.primary\"}", "a token such as {\"token\":\"colors.primary\"}");
+    try h.fails("update_layer", "{\"path\":\"card/title\",\"opacity\":{\"token\":\"sizes.gap\"}}", "opacity must be at most 1");
+    try h.fails("update_layer", "{\"path\":\"card/title\",\"corner_radius\":{\"token\":\"sizes.radius\"}}", "corner_radius applies to frames only");
+    try h.fails("set_canvas", "{\"width\":{\"token\":\"colors.paper\"}}", "width needs a number");
+}
+
+test "tokens an import exports are listed and set by the name the design gives them" {
+    const library = struct {
+        fn read(_: *const anyopaque, _: Allocator, _: []const u8) (error{FileNotFound} || Allocator.Error)![]const u8 {
+            return "kannwas 2\nbase = tokens {red: #FF0000}\nexport colors = tokens {primary: base.red, soft: primary}\n";
+        }
+    };
+    const h = try Harness.open(testing.allocator, null);
+    defer h.deinit();
+    h.opened.deinit();
+    h.opened.doc, h.opened.source = try source.readFiles(testing.allocator, "import \"library.kw\" as Lib\n\ndot = ellipse {width: 8, height: 8}\n", 2, .{ .ctx = undefined, .name = "design.kw", .readFn = library.read }, null);
+    h.live.source = h.opened.source;
+
+    const groups = try source.tokenGroups(h.live.source, h.arena.allocator());
+    try testing.expectEqual(@as(usize, 1), groups.len);
+    try testing.expectEqualStrings("Lib.colors", groups[0].name);
+    _ = try h.ok("update_layer", "{\"path\":\"dot\",\"fill\":{\"token\":\"Lib.colors.soft\"}}");
+    try expectSaved(h, "fill: Lib.colors.soft");
+    try h.fails("update_layer", "{\"path\":\"dot\",\"fill\":{\"token\":\"Lib.base.red\"}}", "no token \"Lib.base.red\"");
 }

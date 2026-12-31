@@ -313,7 +313,7 @@ pub const Cache = struct {
     /// Vector SVG documents, by what they draw (`vectorShape`).
     vectors: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     /// Pictures, by the address of their data URL, which the document
-    /// keeps once (`Document.images`) for as long as it is open.
+    /// keeps once (`Document.interned`) for as long as it is open.
     pictures: std.AutoHashMapUnmanaged(usize, Picture) = .empty,
     /// The zoom painted last, and when it last changed (`zooming`).
     zoom: ?f32 = null,

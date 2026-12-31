@@ -601,33 +601,33 @@ pub const Panels = struct {
 
         section(c, "Size");
         p.numberField(c, doc, .w, "Width", s.w, &focused);
-        tokenRow(c, src, s.*, .width);
+        tokenRow(c, doc, src, s.*, .width);
         p.numberField(c, doc, .h, "Height", s.h, &focused);
-        tokenRow(c, src, s.*, .height);
+        tokenRow(c, doc, src, s.*, .height);
         section(c, "Position");
         p.numberField(c, doc, .x, "X", s.x, &focused);
-        tokenRow(c, src, s.*, .left);
+        tokenRow(c, doc, src, s.*, .left);
         p.numberField(c, doc, .y, "Y", s.y, &focused);
-        tokenRow(c, src, s.*, .top);
+        tokenRow(c, doc, src, s.*, .top);
 
         section(c, "Appearance");
         p.opacityRow(c, doc, s.opacity);
-        tokenRow(c, src, s.*, .opacity);
+        tokenRow(c, doc, src, s.*, .opacity);
         if (kind == .rect) {
             p.numberField(c, doc, .radius, "Radius", s.corner_radius, &focused);
-            tokenRow(c, src, s.*, .corner_radius);
+            tokenRow(c, doc, src, s.*, .corner_radius);
         }
 
         section(c, if (kind == .text) "Color" else "Fill");
-        p.fillRows(c, doc, s.fill, tokenChain(c, src, s.*, .fill), &focused);
+        p.fillRows(c, doc, s.fill, tokenChain(c, doc, src, s.*, .fill), &focused);
 
         if (kind == .text) {
             section(c, "Text");
             if (p.textInput(c, doc, .text, s.text, .{ .placeholder = "Text", .multiline = true, .max_lines = 6 })) |v| p.apply(doc, .text, .{ .str = v });
             if (p.focus == .text) focused = .text;
-            tokenRow(c, src, s.*, .contents);
+            tokenRow(c, doc, src, s.*, .contents);
             p.numberField(c, doc, .font_size, "Font size", s.font_size, &focused);
-            tokenRow(c, src, s.*, .font_size);
+            tokenRow(c, doc, src, s.*, .font_size);
             alignRow(c, doc, s.text_align);
         }
 
@@ -1251,13 +1251,13 @@ fn setAlign(doc: *Document, a: document.TextAlign) void {
 }
 
 /// The tokens behind `s`'s value for `key`, for this frame.
-fn tokenChain(c: *ui.Context, src: *source.Source, s: Shape, key: source.Key) []const source.TokenRef {
-    return source.tokenChain(src, c.alloc(), s, key) catch &.{};
+fn tokenChain(c: *ui.Context, doc: *const Document, src: *source.Source, s: Shape, key: source.Key) []const source.TokenRef {
+    return source.tokenChain(src, doc, c.alloc(), s, key) catch &.{};
 }
 
 /// Names the token behind `s`'s value for `key`, if any, under its field.
-fn tokenRow(c: *ui.Context, src: *source.Source, s: Shape, key: source.Key) void {
-    tokenChips(c, tokenChain(c, src, s, key));
+fn tokenRow(c: *ui.Context, doc: *const Document, src: *source.Source, s: Shape, key: source.Key) void {
+    tokenChips(c, tokenChain(c, doc, src, s, key));
 }
 
 /// The token a value refers to, then each alias in the order it resolves,
@@ -1818,6 +1818,11 @@ test "the inspector names the tokens behind a value in the order they resolve, u
     _ = try h.doc.undo();
     t.settle(0.2);
     try testing.expect(t.hasText("colors.accent") and t.hasText("colors.coral"));
+
+    // A token an agent picks shows before it is saved.
+    try h.doc.pickToken(h.id("sun"), "fill", "brand.primary");
+    t.settle(0.2);
+    try testing.expect(t.findText("brand.primary").?.x < t.findText("colors.accent").?.x);
 
     // An instance takes its component's tokens, across groups.
     try h.doc.select(h.id("ok"));

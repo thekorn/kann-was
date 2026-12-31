@@ -1834,7 +1834,7 @@ fn outlineBlob(a: Allocator, points: []const [2]f32) ![]const u8 {
 /// The token layer `id`'s `key` refers to in the file, as "group.name",
 /// or "" for none.
 fn tokenOf(a: Allocator, im: *Imported, id: document.Id, key: source.Key) ![]const u8 {
-    const p = source.propInfo(im.opened.source, id, key).?;
+    const p = source.propInfo(im.opened.source, &im.opened.doc, im.opened.doc.find(id).?.*, key).?;
     if (p.token_name.len == 0) return "";
     return a.print("{s}.{s}", .{ p.token_group, p.token_name });
 }

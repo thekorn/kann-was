@@ -81,7 +81,7 @@ pub const tools: []const Tool = &.{
         .name = "get_layers",
         .title = "Get layers in detail",
         .description =
-        \\Returns layers in full: hierarchy (parent, children, paint index, path), geometry (absolute x, y, width, height and left, top relative to the parent), style (fill, stroke, stroke_width, opacity, corner_radius), text (text, font_size, align), a vector's outline (outline, SVG path data in its box from 0 to 1), visibility, lock and selection.
+        \\Returns layers in full: hierarchy (parent, children, paint index, path), geometry (absolute x, y, width, height and left, top relative to the parent), style (fill, stroke, stroke_width, opacity, corner_radius), text (text, font_size, align), a vector's outline (outline, SVG path data in its box from 0 to 1), visibility, lock and selection. `tokens` maps each property whose value comes from a design token to that token, such as {"fill":"colors.accent"}, unsaved changes included.
         \\`source` explains the layer in the v2 file as of the last open or save: its identifier, the component it is an instance of, the instance it is part of, which properties come from the layer itself, an instance override, a component or a default and which token each refers to. `source` is null for a layer added since. An instance also lists its `overrides`.
         ,
         .input_schema =
@@ -118,7 +118,7 @@ pub const tools: []const Tool = &.{
         .name = "list_tokens",
         .title = "List design tokens",
         .description =
-        \\Lists the token groups of the v2 file and their tokens: colors, numbers and strings that layer properties refer to as "group.name". Each token gives its resolved value, the token it aliases if any, and the layers and properties that use it, with a null `id` for the artboard.
+        \\Lists the token groups the design can use, its own and those its imports export, and their tokens: colors, numbers and strings that layer properties refer to as "group.name". create_layer, update_layer and set_canvas set a property to one with {"token":"group.name"}. Each token gives its resolved value, the token it aliases if any, and the layers and properties that use it, with a null `id` for the artboard.
         ,
         .input_schema =
         \\{"type":"object","properties":{
@@ -331,7 +331,7 @@ fn kindName(k: Kind) []const u8 {
 
 /// The field name tools use for a v2 key: `contents` is `text`, and a
 /// vector's `path` is `outline`, apart from the layer's v2 `path`.
-fn fieldName(k: Key) []const u8 {
+pub fn fieldName(k: Key) []const u8 {
     return switch (k) {
         .contents => "text",
         .path => "outline",
@@ -493,6 +493,7 @@ fn writeLayer(c: *Ctx, t: *const Tree, s: Shape) Ctx.Error!void {
             try writeField(c, s, key, px, py);
         },
     };
+    try writeTokens(c, s);
     if (live.editing == s.id) {
         try jw.objectField("editing_text");
         try jw.write(live.editing_text);
@@ -537,7 +538,7 @@ fn writeLayer(c: *Ctx, t: *const Tree, s: Shape) Ctx.Error!void {
         try jw.objectField("properties");
         try jw.beginObject();
         for (Key.fields(s.kind)) |key| {
-            const p = source.propInfo(live.source, s.id, key).?;
+            const p = source.propInfo(live.source, live.doc, s, key).?;
             if (p.origin == .default) continue;
             try jw.objectField(fieldName(key));
             try writeProp(c, p, try boundToken(c, s, key));
@@ -554,13 +555,22 @@ fn writeLayer(c: *Ctx, t: *const Tree, s: Shape) Ctx.Error!void {
     try jw.endObject();
 }
 
-/// The token `s`'s value for `key` is bound to, as "group.name", as the
-/// inspector shows it and a save would write it: an unsaved edit to another
-/// value breaks the binding, and undo back to the token's value restores it.
+/// The token `s`'s value for `key` is bound to, as the inspector shows it
+/// and a save would write it: an unsaved edit to another value breaks the
+/// binding, and undo back to the token's value restores it.
 fn boundToken(c: *Ctx, s: Shape, key: Key) Ctx.Error!?[]const u8 {
-    const chain = try source.tokenChain(c.live.source, c.arena, s, key);
-    if (chain.len == 0) return null;
-    return try tokenRef(c, chain[0].group, chain[0].name);
+    return source.boundToken(c.live.source, c.live.doc, c.arena, s, key);
+}
+
+/// The tokens a layer's properties are bound to, by property.
+fn writeTokens(c: *Ctx, s: Shape) Ctx.Error!void {
+    try c.jw.objectField("tokens");
+    try c.jw.beginObject();
+    for (Key.fields(s.kind)) |key| if (try boundToken(c, s, key)) |token| {
+        try c.jw.objectField(fieldName(key));
+        try c.jw.write(token);
+    };
+    try c.jw.endObject();
 }
 
 fn writeProp(c: *Ctx, p: source.PropInfo, token: ?[]const u8) Ctx.Error!void {
@@ -586,7 +596,7 @@ fn writeOverrides(c: *Ctx, t: *const Tree, instance: Shape) Ctx.Error!void {
         const info = source.layerInfo(c.live.source, s.id) orelse continue;
         if (!info.part) continue;
         for (Key.fields(s.kind)) |key| {
-            const p = source.propInfo(c.live.source, s.id, key).?;
+            const p = source.propInfo(c.live.source, doc, s, key).?;
             if (p.origin != .override) continue;
             try c.jw.beginObject();
             try c.jw.objectField("id");
@@ -844,7 +854,7 @@ fn listTokens(c: *Ctx) Ctx.Error!void {
 
     var uses: std.ArrayList(Use) = .empty;
     for (live.doc.shapes.items) |s| for (Key.fields(s.kind)) |key| {
-        const p = source.propInfo(live.source, s.id, key) orelse break;
+        const p = source.propInfo(live.source, live.doc, s, key) orelse continue;
         const token = try boundToken(c, s, key) orelse continue;
         try uses.append(c.arena, .{ .token = token, .id = s.id, .property = fieldName(key), .origin = p.origin });
     };

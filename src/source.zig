@@ -313,6 +313,11 @@ const Prop = struct {
     /// The token reference a save replaced with a literal, so an undo back
     /// to the token's value before the next save binds it again.
     detached: ?Value = null,
+    /// `value` is a token picked in the editor (`Document.picks`), and
+    /// `before` what a save put it in place of, null for no property, so an
+    /// undo past that save brings it back.
+    picked: bool = false,
+    before: ?Value = null,
     comments: []const []const u8 = &.{},
     line: usize = 0,
 };
@@ -1558,6 +1563,36 @@ fn isLocal(key: Key) bool {
     return key == .name or key == .left or key == .top;
 }
 
+/// Whether the value `chain` gives `key` is written as a reference to
+/// `ref`'s token.
+fn refersTo(chain: []const *Node, key: Key, ref: Ref) bool {
+    for (chain) |n| {
+        if (n.prop(key)) |p| return p.value == .ref and p.value.ref.target == ref.target;
+        if (n.kind != null and isLocal(key)) return false;
+    }
+    return false;
+}
+
+/// The token the design's own file names `token`, such as "colors.accent"
+/// or, through an import, "Colors.colors.accent".
+fn tokenNamed(src: *Source, token: []const u8) ?Ref {
+    const dot = std.mem.findScalarLast(u8, token, '.') orelse return null;
+    const g = src.root.group(token[0..dot]) orelse return null;
+    const t = g.find(token[dot + 1 ..]) orelse return null;
+    return .{ .group = token[0..dot], .name = t.name, .target = t };
+}
+
+/// The token `picks` has for `key` of layer `id`, or of the artboard, while
+/// it gives the value `now`.
+fn pickedRef(src: *Source, picks: []const document.TokenPick, id: Id, key: Key, now: Value) ?Ref {
+    for (picks) |p| if (p.id == id and std.mem.eql(u8, p.property, key.text())) {
+        const ref = tokenNamed(src, p.token) orelse return null;
+        const v = ref.target.?.resolved;
+        return if (v.valueType() == key.valueType() and v.equals(now, key)) ref else null;
+    };
+    return null;
+}
+
 fn defaultValue(key: Key) Value {
     const s: Shape = .{ .id = 0, .kind = .rect, .name = "", .x = 0, .y = 0, .w = 0, .h = 0 };
     return switch (key) {
@@ -2055,8 +2090,40 @@ const Merge = struct {
     fn persist(m: *Merge, v: Value) Allocator.Error!Value {
         return switch (v) {
             .string => |s| .{ .string = try m.src.arena().dupe(u8, s) },
+            .ref => |r| .{ .ref = .{ .group = try m.src.arena().dupe(u8, r.group), .name = r.target.?.name, .target = r.target } },
             else => v,
         };
+    }
+
+    /// The token picked for `key` of layer `id` that gives its value `now`.
+    fn pickOf(m: *Merge, id: Id, key: Key, now: Value) ?Ref {
+        const i = m.at.get(id) orelse return null;
+        return pickedRef(m.src, m.doc.pageCanvas(m.page_at[i]).picks, id, key, now);
+    }
+
+    /// Makes `n` refer to the token picked for `key`.
+    fn pick(m: *Merge, n: *Node, key: Key, ref: Ref) Allocator.Error!void {
+        const value = try m.persist(.{ .ref = ref });
+        if (n.prop(key)) |p| {
+            if (!p.picked) p.before = p.value;
+            p.picked = true;
+            p.value = value;
+        } else try n.props.append(m.src.arena(), .{ .key = key, .value = value, .picked = true });
+    }
+
+    /// Takes back a token an earlier save wrote for `key` that is no longer
+    /// picked, and returns whether there was one.
+    fn unpick(n: *Node, key: Key) bool {
+        for (n.props.items, 0..) |*p, i| if (p.key == key) {
+            if (!p.picked) return false;
+            if (p.before) |v| {
+                p.value = v;
+                p.picked = false;
+                p.before = null;
+            } else _ = n.props.orderedRemove(i);
+            return true;
+        };
+        return false;
     }
 
     /// The value `e` would have for `key` if its head did not set it.
@@ -2085,7 +2152,11 @@ const Merge = struct {
     /// Writes the fields the user changed since the last load or save.
     fn sync(m: *Merge, e: *Entry, s: Shape, px: f32, py: f32, parent_moved: bool) Allocator.Error!void {
         for (Key.fields(e.kind)) |key| {
-            const changed = switch (key) {
+            if (m.pickOf(e.id, key, shapeValue(s, key, px, py))) |ref| {
+                if (!refersTo(e.chain, key, ref)) try m.pick(e.head, key, ref);
+                continue;
+            }
+            const changed = unpick(e.head, key) or switch (key) {
                 // Visibility is per layer: a hidden component does not
                 // hide the instances the user sees.
                 .visible => true,
@@ -2192,6 +2263,7 @@ const Merge = struct {
                 }
                 if (c.kind != null and isLocal(key)) break;
             }
+            if (m.pickOf(e.id, key, want)) |ref| value = .{ .ref = ref };
             const skip = switch (key) {
                 .name => std.mem.eql(u8, want.string, n.name),
                 .left, .top, .width, .height => false,
@@ -2361,19 +2433,26 @@ const Merge = struct {
         const defaults: Document = .{ .gpa = undefined };
         const a = m.src.arena();
         const threads = c.threadsOf(Document.artboard);
-        const n = have orelse blk: {
-            if (c.width == defaults.width and c.height == defaults.height and std.meta.eql(c.background, defaults.background) and
-                threads.len == 0) return null;
-            const n = try a.create(Node);
-            n.* = .{ .name = "artboard", .file = &m.src.root };
-            break :blk n;
-        };
         const fields = [_]struct { Key, Value, Value }{
             .{ .width, .{ .number = c.width }, .{ .number = defaults.width } },
             .{ .height, .{ .number = c.height }, .{ .number = defaults.height } },
             .{ .background, .{ .color = c.background }, .{ .color = defaults.background } },
         };
+        const n = have orelse blk: {
+            const plain = for (fields) |f| {
+                if (!f[1].equals(f[2], f[0]) or pickedRef(m.src, c.picks, Document.artboard, f[0], f[1]) != null) break false;
+            } else threads.len == 0;
+            if (plain) return null;
+            const n = try a.create(Node);
+            n.* = .{ .name = "artboard", .file = &m.src.root };
+            break :blk n;
+        };
         for (fields) |f| {
+            if (pickedRef(m.src, c.picks, Document.artboard, f[0], f[1])) |ref| {
+                if (!refersTo(&.{n}, f[0], ref)) try m.pick(n, f[0], ref);
+                continue;
+            }
+            _ = unpick(n, f[0]);
             if (n.prop(f[0])) |p| {
                 if (!evalValue(p.value).equals(f[1], f[0])) p.value = f[1];
             } else if (!f[1].equals(f[2], f[0])) {
@@ -3054,12 +3133,17 @@ pub fn layerInfo(src: *Source, id: Id) ?LayerInfo {
     };
 }
 
-/// Where `id`'s value for `key` comes from, or null for a layer the source
-/// does not know yet.
-pub fn propInfo(src: *Source, id: Id, key: Key) ?PropInfo {
-    const e = src.entries.get(id) orelse return null;
+/// Where `s`'s value for `key` comes from, or null for a layer the source
+/// does not know yet. A token picked since counts as written on the layer.
+pub fn propInfo(src: *Source, doc: *const Document, s: Shape, key: Key) ?PropInfo {
+    const entry = src.entries.get(s.id);
+    if (pickedRef(src, doc.picks.items, s.id, key, designedValue(doc, s, key))) |ref| {
+        const part = if (entry) |e| e.head.kind == null else false;
+        return .{ .origin = if (part) .override else .own, .token_group = ref.group, .token_name = ref.name };
+    }
+    const e = entry orelse return null;
     for (e.chain) |n| {
-        const p = n.prop(key) orelse {
+        const v = writtenAt(e, n, key) orelse {
             // Names and positions do not pass from a component to
             // instances; a name defaults to the identifier.
             if (n.kind != null and isLocal(key)) {
@@ -3068,49 +3152,102 @@ pub fn propInfo(src: *Source, id: Id, key: Key) ?PropInfo {
             continue;
         };
         var info = originAt(e, n);
-        if (p.value == .ref) {
-            info.token_group = p.value.ref.group;
-            info.token_name = p.value.ref.name;
+        if (v == .ref) {
+            info.token_group = v.ref.group;
+            info.token_name = v.ref.name;
         }
         return info;
     }
     return .{ .origin = .default };
 }
 
+/// The value `n`, one of the nodes of `e`, sets for `key`, without the token
+/// a save wrote for a pick: `Document.picks` has that while it counts.
+fn writtenAt(e: *const Entry, n: *Node, key: Key) ?Value {
+    const p = n.prop(key) orelse return null;
+    return if (n == e.head and p.picked) p.before else p.value;
+}
+
+/// How much more `s`'s value for `key` is in the document than in the
+/// design: a position is relative to the parent there, and auto layout
+/// moves and grows layers.
+pub fn placement(doc: *const Document, s: Shape, key: Key) f32 {
+    const parent: ?Shape = if (s.parent) |id| (if (doc.indexOf(id)) |i| doc.shapes.items[i] else null) else null;
+    return switch (key) {
+        .left => s.flow_x + if (parent) |p| p.x - p.flow_x else 0,
+        .top => s.flow_y + if (parent) |p| p.y - p.flow_y else 0,
+        .height => s.flow_h,
+        else => 0,
+    };
+}
+
+/// `s`'s value for `key` as the design has it.
+fn designedValue(doc: *const Document, s: Shape, key: Key) Value {
+    const v = shapeValue(s, key, 0, 0);
+    return if (v == .number) .{ .number = v.number - placement(doc, s, key) } else v;
+}
+
 /// The token that `key` of the artboard refers to, such as "colors.paper" for
 /// its background, as saving now would write it: null for a plain value or
 /// nothing, and once `doc` has a value the token does not give.
 pub fn artboardToken(src: *Source, doc: *const Document, key: Key) ?PropInfo {
-    const n = src.artboard() orelse return null;
-    const p = n.prop(key) orelse return null;
-    if (p.value != .ref) return null;
     const now: Value = switch (key) {
         .width => .{ .number = doc.width },
         .height => .{ .number = doc.height },
         .background => .{ .color = doc.background },
         else => return null,
     };
-    if (!evalValue(p.value).equals(now, key)) return null;
-    return .{ .origin = .own, .token_group = p.value.ref.group, .token_name = p.value.ref.name };
+    const ref = pickedRef(src, doc.picks.items, Document.artboard, key, now) orelse blk: {
+        const n = src.artboard() orelse return null;
+        const p = n.prop(key) orelse return null;
+        const v = (if (p.picked) p.before else p.value) orelse return null;
+        if (v != .ref or !evalValue(v).equals(now, key)) return null;
+        break :blk v.ref;
+    };
+    return .{ .origin = .own, .token_group = ref.group, .token_name = ref.name };
 }
 
 /// A token by its group and name, such as colors.accent.
 pub const TokenRef = struct { group: []const u8, name: []const u8 };
 
-/// The tokens behind `s`'s current value for `key`, in order: the one the
-/// layer refers to (own, override or component, as `propInfo` finds it),
-/// then each alias, such as colors.accent then colors.coral. As saving now
-/// would write it: empty for a plain value, and once an edit left a value
-/// the reference does not give; undo back to its value brings it back,
-/// even past a save. Allocates from `a`.
-pub fn tokenChain(src: *Source, a: Allocator, s: Shape, key: Key) Allocator.Error![]TokenRef {
-    const e = src.entries.get(s.id) orelse return &.{};
+/// The tokens behind `s`'s current value for `key`, in order: the one
+/// picked for it or the layer refers to (own, override or component, as
+/// `propInfo` finds it), then each alias, such as colors.accent then
+/// colors.coral. As saving now would write it: empty for a plain value, and
+/// once an edit left a value the reference does not give; undo back to its
+/// value brings it back, even past a save. Allocates from `a`.
+pub fn tokenChain(src: *Source, doc: *const Document, a: Allocator, s: Shape, key: Key) Allocator.Error![]TokenRef {
+    var ref = pickedRef(src, doc.picks.items, s.id, key, designedValue(doc, s, key)) orelse
+        writtenRef(src, s, key) orelse return &.{};
+    var out: std.ArrayList(TokenRef) = .empty;
+    while (true) {
+        try out.append(a, .{ .group = ref.group, .name = ref.name });
+        const t = ref.target.?;
+        if (t.value != .ref) break;
+        // Cycles fail when the source is read.
+        if (t.value.ref.group.len > 0) ref.group = t.value.ref.group;
+        ref.name = t.value.ref.name;
+        ref.target = t.value.ref.target;
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// The first token of `tokenChain`, as "group.name"; null for a plain value.
+pub fn boundToken(src: *Source, doc: *const Document, a: Allocator, s: Shape, key: Key) Allocator.Error!?[]const u8 {
+    const chain = try tokenChain(src, doc, a, s, key);
+    if (chain.len == 0) return null;
+    return try a.print("{s}.{s}", .{ chain[0].group, chain[0].name });
+}
+
+/// The reference in the source that gives `s`'s current value for `key`.
+fn writtenRef(src: *Source, s: Shape, key: Key) ?Ref {
+    const e = src.entries.get(s.id) orelse return null;
     const now = shapeValue(s, key, 0, 0);
     // The reference `propInfo` finds.
     var ref: Ref = .{ .group = "", .name = "" };
     for (e.chain) |n| {
-        if (n.prop(key)) |p| {
-            if (p.value == .ref) ref = p.value.ref;
+        if (writtenAt(e, n, key)) |v| {
+            if (v == .ref) ref = v.ref;
             break;
         }
         if (n.kind != null and isLocal(key)) break;
@@ -3124,23 +3261,13 @@ pub fn tokenChain(src: *Source, a: Allocator, s: Shape, key: Key) Allocator.Erro
         else => ref.name.len > 0 and evalValue(.{ .ref = ref }).equals(now, key),
     };
     if (ref.name.len == 0 or !kept) {
-        if (isLocal(key)) return &.{};
-        const p = e.head.prop(key) orelse return &.{};
-        const d = p.detached orelse return &.{};
-        if (!evalValue(d).equals(now, key)) return &.{};
-        ref = d.ref;
+        if (isLocal(key)) return null;
+        const p = e.head.prop(key) orelse return null;
+        const d = p.detached orelse return null;
+        if (!evalValue(d).equals(now, key)) return null;
+        return d.ref;
     }
-    var out: std.ArrayList(TokenRef) = .empty;
-    while (true) {
-        try out.append(a, .{ .group = ref.group, .name = ref.name });
-        const t = ref.target.?;
-        if (t.value != .ref) break;
-        // Cycles fail when the source is read.
-        if (t.value.ref.group.len > 0) ref.group = t.value.ref.group;
-        ref.name = t.value.ref.name;
-        ref.target = t.value.ref.target;
-    }
-    return out.toOwnedSlice(a);
+    return ref;
 }
 
 /// The origin of a value written on `n`, one of the nodes of `e`. Anything
@@ -3157,6 +3284,22 @@ pub const TokenValue = union(enum) {
     color: ?Color,
     string: []const u8,
 };
+
+/// What the token `token`, such as "colors.accent", gives in the active
+/// mode; null when the design has no such token.
+pub fn tokenValue(src: *Source, token: []const u8) ?TokenValue {
+    const ref = tokenNamed(src, token) orelse return null;
+    return publicValue(ref.target.?.resolved);
+}
+
+fn publicValue(v: Value) TokenValue {
+    return switch (v) {
+        .number => |x| .{ .number = x },
+        .color => |c| .{ .color = c },
+        .string => |s| .{ .string = s },
+        else => unreachable, // checked when read
+    };
+}
 
 pub const TokenInfo = struct {
     group: []const u8,
@@ -3176,33 +3319,40 @@ pub const GroupInfo = struct {
     tokens: []const TokenInfo,
 };
 
-/// Every token group in file order. Allocates the slices from `a`.
+/// Every token group the design can refer to, by the name it gives them:
+/// its own in file order, then those its imports export. Allocates from `a`.
 pub fn tokenGroups(src: *Source, a: Allocator) Allocator.Error![]GroupInfo {
     var out: std.ArrayList(GroupInfo) = .empty;
-    for (src.root.items.items) |it| if (it == .group) {
+    try addGroups(src, &src.root, a, &out);
+    for (src.root.items.items) |it| if (it == .import) try addGroups(src, it.import.file, a, &out);
+    return out.toOwnedSlice(a);
+}
+
+fn addGroups(src: *Source, f: *const File, a: Allocator, out: *std.ArrayList(GroupInfo)) Allocator.Error!void {
+    const own = f == &src.root;
+    for (f.items.items) |it| if (it == .group) {
         const g = it.group;
+        if (!own and g.mode) continue;
+        const name = try src.root.groupName(a, g) orelse continue;
         const list = try a.alloc(TokenInfo, g.entries.items.len);
         for (g.entries.items, list) |e, *t| {
-            const v = if (e.state == .resolved) e.resolved else e.value;
             t.* = .{
-                .group = g.name,
+                .group = name,
                 .name = e.name,
-                .value = switch (v) {
-                    .number => |x| .{ .number = x },
-                    .color => |c| .{ .color = c },
-                    .string => |s| .{ .string = s },
-                    else => unreachable, // checked when read
-                },
+                .value = publicValue(if (e.state == .resolved) e.resolved else e.value),
                 .comments = e.comments,
             };
             if (e.value == .ref) {
                 t.alias_group = e.value.ref.group;
+                // An import names its groups differently than the design.
+                if (!own and t.alias_group.len > 0) {
+                    if (try src.root.groupName(a, e.value.ref.target.?.group)) |n| t.alias_group = n;
+                }
                 t.alias_name = e.value.ref.name;
             }
         }
-        try out.append(a, .{ .name = g.name, .exported = g.exported, .comments = g.comments, .tokens = list });
+        try out.append(a, .{ .name = name, .exported = g.exported, .comments = g.comments, .tokens = list });
     };
-    return out.toOwnedSlice(a);
 }
 
 /// A top-level layer, which instances may build on.
@@ -4649,7 +4799,7 @@ test "a design draws what other files export, and a save writes only the design"
     try testing.expectEqual(Color.hex(0xFFFFFF), l.shape("label", 0).fill.?);
     try testing.expectEqual(@as(f32, 210), l.shape("label", 0).y);
     try testing.expectEqual(Color.hex(0x111111), l.shape("title", 0).fill.?);
-    const info = propInfo(l.src, l.id("title", 0), .fill).?;
+    const info = propInfo(l.src, &l.doc, l.shape("title", 0).*, .fill).?;
     try testing.expectEqualStrings("Colors.colors", info.token_group);
     try testing.expectEqualStrings("Button.quiet", layerInfo(l.src, l.id("ok", 0)).?.component.?);
 

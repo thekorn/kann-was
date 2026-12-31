@@ -134,7 +134,7 @@ pub const Shape = struct {
     stroke_gap: f32 = 0,
     /// Rect and ellipse: a PNG or JPEG picture as a `data:` URL, drawn over
     /// the fill as `image_fit` says; "" for none. Kept once in
-    /// `Document.images` and shared by every copy and undo step.
+    /// `Document.interned` and shared by every copy and undo step.
     image: []const u8 = "",
     image_fit: ImageFit = .cover,
     /// Rect only: the shape's descendants show only inside its bounds,
@@ -245,7 +245,7 @@ pub const Shape = struct {
         };
     }
 
-    /// The strings a shape owns. `image` is shared (`Document.images`).
+    /// The strings a shape owns. `image` is shared (`Document.interned`).
     pub const strings = [_][]const u8{ "name", "text", "font_family", "path", "gradient", "component" };
 
     fn clone(s: Shape, gpa: Allocator) Allocator.Error!Shape {
@@ -390,18 +390,31 @@ fn freeThreadMap(gpa: Allocator, m: *ThreadMap) void {
     m.deinit(gpa);
 }
 
+/// A design token picked for a property of a layer, or of the artboard
+/// (`Document.artboard`), since the design was opened. The property's value
+/// stays in the shape; a save refers to the token while it gives that value.
+pub const TokenPick = struct {
+    id: Id,
+    /// As a design writes it, such as "fill".
+    property: []const u8,
+    /// Such as "colors.accent".
+    token: []const u8,
+};
+
 const Snapshot = struct {
     width: f32,
     height: f32,
     background: ?Color,
     shapes: std.ArrayList(Shape),
     selection: std.ArrayList(Id),
+    picks: std.ArrayList(TokenPick),
     threads: ThreadMap,
     next_id: Id,
 
     fn deinit(s: *Snapshot, gpa: Allocator) void {
         freeShapes(gpa, &s.shapes);
         s.selection.deinit(gpa);
+        s.picks.deinit(gpa);
         freeThreadMap(gpa, &s.threads);
     }
 };
@@ -420,6 +433,7 @@ const Canvas = struct {
     background: ?Color = Color.hex(0xFFFFFF),
     shapes: std.ArrayList(Shape) = .empty,
     selection: std.ArrayList(Id) = .empty,
+    picks: std.ArrayList(TokenPick) = .empty,
     threads: ThreadMap = .empty,
     undo_stack: std.ArrayList(Snapshot) = .empty,
     redo_stack: std.ArrayList(Snapshot) = .empty,
@@ -427,6 +441,7 @@ const Canvas = struct {
     fn deinit(c: *Canvas, gpa: Allocator) void {
         freeShapes(gpa, &c.shapes);
         c.selection.deinit(gpa);
+        c.picks.deinit(gpa);
         freeThreadMap(gpa, &c.threads);
         Document.clearStack(gpa, &c.undo_stack);
         c.undo_stack.deinit(gpa);
@@ -451,6 +466,7 @@ pub const PageCanvas = struct {
     height: f32,
     background: ?Color,
     shapes: []const Shape,
+    picks: []const TokenPick,
     threads: *const ThreadMap,
 
     pub fn threadsOf(c: PageCanvas, id: Id) []const Thread {
@@ -476,9 +492,13 @@ pub const Document = struct {
     /// Grows on every change, undo and redo; compare with the value at the
     /// last save to show unsaved changes. Selection changes do not count.
     revision: u64 = 0,
-    /// Every image any shape has had (`Shape.image`), each kept once until
-    /// the document goes, so shapes, copies and undo steps share them.
-    images: std.StringHashMapUnmanaged(void) = .empty,
+    /// Every image any shape has had (`Shape.image`), and the strings of
+    /// `picks`, each kept once until the document goes, so shapes, copies
+    /// and undo steps share them.
+    interned: std.StringHashMapUnmanaged(void) = .empty,
+    /// The tokens picked for properties, at most one for each (`pickToken`).
+    /// Undo and redo restore them with the shapes.
+    picks: std.ArrayList(TokenPick) = .empty,
     /// The comment threads on each layer that has any, and on the artboard
     /// under `artboard`, in the order the design writes them. Owned; undo and
     /// redo restore them with the shapes. A shape's copies start without
@@ -518,9 +538,10 @@ pub const Document = struct {
         d.undo_stack.deinit(d.gpa);
         clearStack(d.gpa, &d.redo_stack);
         d.redo_stack.deinit(d.gpa);
-        var it = d.images.keyIterator();
+        var it = d.interned.keyIterator();
         while (it.next()) |k| d.gpa.free(k.*);
-        d.images.deinit(d.gpa);
+        d.interned.deinit(d.gpa);
+        d.picks.deinit(d.gpa);
         freeThreadMap(d.gpa, &d.threads);
         for (d.pages.items) |*p| {
             p.parked.deinit(d.gpa);
@@ -565,9 +586,9 @@ pub const Document = struct {
     /// Page `i`'s artboard, layers and threads, read only. Valid until the
     /// next change to the document.
     pub fn pageCanvas(d: *const Document, i: usize) PageCanvas {
-        if (i == d.page) return .{ .width = d.width, .height = d.height, .background = d.background, .shapes = d.shapes.items, .threads = &d.threads };
+        if (i == d.page) return .{ .width = d.width, .height = d.height, .background = d.background, .shapes = d.shapes.items, .picks = d.picks.items, .threads = &d.threads };
         const c = &d.pages.items[i].parked;
-        return .{ .width = c.width, .height = c.height, .background = c.background, .shapes = c.shapes.items, .threads = &c.threads };
+        return .{ .width = c.width, .height = c.height, .background = c.background, .shapes = c.shapes.items, .picks = c.picks.items, .threads = &c.threads };
     }
 
     /// Gives the one implicit page an entry in `pages`.
@@ -667,13 +688,13 @@ pub const Document = struct {
         d.page = i;
     }
 
-    /// The document's copy of the image `data`, made on first use.
-    fn internImage(d: *Document, data: []const u8) Allocator.Error![]const u8 {
+    /// The document's copy of `data`, made on first use.
+    fn intern(d: *Document, data: []const u8) Allocator.Error![]const u8 {
         if (data.len == 0) return "";
-        const gop = try d.images.getOrPut(d.gpa, data);
+        const gop = try d.interned.getOrPut(d.gpa, data);
         if (!gop.found_existing) {
             gop.key_ptr.* = d.gpa.dupe(u8, data) catch |e| {
-                d.images.removeByPtr(gop.key_ptr);
+                d.interned.removeByPtr(gop.key_ptr);
                 return e;
             };
         }
@@ -868,14 +889,18 @@ pub const Document = struct {
         for (d.shapes.items) |s| shapes.appendAssumeCapacity(try s.clone(d.gpa));
         var selection = try d.selection.clone(d.gpa);
         errdefer selection.deinit(d.gpa);
+        var picks = try d.picks.clone(d.gpa);
+        errdefer picks.deinit(d.gpa);
         const threads = try cloneThreadMap(d.gpa, &d.threads);
-        return .{ .width = d.width, .height = d.height, .background = d.background, .shapes = shapes, .selection = selection, .threads = threads, .next_id = d.next_id };
+        return .{ .width = d.width, .height = d.height, .background = d.background, .shapes = shapes, .selection = selection, .picks = picks, .threads = threads, .next_id = d.next_id };
     }
 
     /// Takes ownership of `s`.
     fn restore(d: *Document, s: Snapshot) void {
         freeShapes(d.gpa, &d.shapes);
         d.selection.deinit(d.gpa);
+        d.picks.deinit(d.gpa);
+        d.picks = s.picks;
         freeThreadMap(d.gpa, &d.threads);
         d.threads = s.threads;
         d.width = s.width;
@@ -1057,7 +1082,7 @@ pub const Document = struct {
         d.next_id = @max(d.next_id, shape.id + 1);
         var name_buf: [32]u8 = undefined;
         if (shape.name.len == 0) shape.name = defaultName(&name_buf, shape.kind, shape.id);
-        shape.image = try d.internImage(shape.image);
+        shape.image = try d.intern(shape.image);
         shape = try shape.clone(d.gpa);
         errdefer shape.deinit(d.gpa);
         try d.shapes.append(d.gpa, shape);
@@ -1088,7 +1113,7 @@ pub const Document = struct {
     pub fn replace(d: *Document, id: Id, template: Shape) Error!void {
         if (d.indexOf(id) == null) return error.UnknownShape;
         var s = template;
-        s.image = try d.internImage(s.image);
+        s.image = try d.intern(s.image);
         s = try s.clone(d.gpa);
         errdefer s.deinit(d.gpa);
         try d.record();
@@ -1117,7 +1142,7 @@ pub const Document = struct {
 
     pub fn setImage(d: *Document, id: Id, data: []const u8) Error!void {
         if (d.indexOf(id) == null) return error.UnknownShape;
-        const kept = try d.internImage(data);
+        const kept = try d.intern(data);
         try d.record();
         d.find(id).?.image = kept;
     }
@@ -1140,6 +1165,21 @@ pub const Document = struct {
         if (copy.len == 0) {
             d.gpa.free(copy);
         } else d.threads.putAssumeCapacity(id, copy);
+    }
+
+    /// Picks `token`, such as "colors.accent", for `property` of layer `id`
+    /// or of the artboard, as one undo step. It counts while the property
+    /// has the token's value, which the caller sets.
+    pub fn pickToken(d: *Document, id: Id, property: []const u8, token: []const u8) Error!void {
+        if (id != artboard and d.indexOf(id) == null) return error.UnknownShape;
+        const pick: TokenPick = .{ .id = id, .property = try d.intern(property), .token = try d.intern(token) };
+        try d.picks.ensureUnusedCapacity(d.gpa, 1);
+        try d.record();
+        for (d.picks.items) |*p| if (p.id == id and std.mem.eql(u8, p.property, property)) {
+            p.* = pick;
+            return;
+        };
+        d.picks.appendAssumeCapacity(pick);
     }
 
     fn setString(d: *Document, id: Id, value: []const u8, comptime field: enum { name, text, font_family, path }) Error!void {

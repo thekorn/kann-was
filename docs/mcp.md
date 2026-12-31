@@ -39,6 +39,8 @@ Read tools describe the design: `get_design` (start here), `get_selection`, `lis
 
 Editing tools change it: `create_layer` (with nested children), `update_layer`, `move_layers`, `set_parent`, `reorder_layer`, `duplicate_layers`, `delete_layers`, `set_selection`, `set_canvas`, `undo`, `redo` and `apply_batch`, which runs several edits as one undo step and changes nothing if any of them fails.
 
+`create_layer`, `update_layer` and `set_canvas` take a design token in place of any color, number, text or name: `"fill": {"token": "colors.primary"}`. The layer then refers to the token, in the file too, instead of getting a copy of its value. `list_tokens` lists the tokens the design can use, including those its imports export. A token for `x` or `y` is the distance from the layer's parent, as in the file.
+
 File tools are `list_designs`, `new_design`, `open_design`, `save_design`, `export_svg` and `replace_design`, which swaps in a whole design written as kannwas 2 text.
 
 In a design with [pages](design-files.md#pages), the read and editing tools work on the page shown in the editor, and the page tools `show_page`, `add_page`, `rename_page` and `delete_page` switch and manage pages. `delete_page` asks you in the editor first, with Keep Page as the default.
@@ -47,6 +49,7 @@ Layers are named by the numeric `id` the read tools report, or by their path in 
 
 - "Look at the design in kann-was and list the text layers with their fonts."
 - "Add a dark badge reading 'New' to the top right of the card, then save."
+- "Set the title's color to `colors.primary`."
 - "Make every button 8 points taller, then export an SVG next to the design."
 
 ## Limits
