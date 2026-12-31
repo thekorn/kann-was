@@ -21,6 +21,7 @@ const render = @import("render.zig");
 const log = @import("log.zig");
 const mcp_desktop = @import("mcp_desktop.zig");
 const mcp_read = @import("mcp_read.zig");
+const rex_block = @import("rex_block.zig");
 const source = @import("source.zig");
 
 /// As in the editor (main.zig), so that `log.silence` covers nanoui too.
@@ -30,6 +31,7 @@ const usage =
     \\Usage: kann-was-show DESIGN [PAGE] [--frame PATH] [--width COLUMNS]
     \\                     [--watch] [--mcp]
     \\                     [--split DIRECTION [--size FRACTION]]
+    \\       kann-was-show --rex-plugin
     \\
     \\Draws a page of a design in the terminal, which must support the kitty
     \\graphics protocol, as Rex, Ghostty and kitty do.
@@ -46,9 +48,12 @@ const usage =
     \\  --mcp              like --watch, and let agents read and change the design
     \\                     over MCP meanwhile; they connect with kann-was-mcp
     \\  --split DIRECTION  watch the page in a new Rex pane instead of this one:
-    \\                     right, left, down or up
+    \\                     right, left, down or up; in the block that
+    \\                     --rex-plugin serves if Rex has it
     \\  --size FRACTION    how much of the space the new pane takes, from 0.2 to
     \\                     0.95; 0.5 without it
+    \\  --rex-plugin       serve the block design.kann-was.show; for Rex to run,
+    \\                     from rex.plugin in its init.lua
     \\
 ;
 
@@ -73,6 +78,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     for (args[1..]) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h"))
         return Io.File.stdout().writeStreamingAll(io, usage);
+    if (comptime builtin.os.tag != .windows) if (args.len == 2 and std.mem.eql(u8, args[1], "--rex-plugin")) return rex_block.run(init);
     const opts = parse(args[1..]) orelse {
         try Io.File.stderr().writeStreamingAll(io, usage);
         std.process.exit(2);
@@ -220,7 +226,8 @@ fn frameAt(app: *App, path: []const u8) ?document.Id {
 
 // ---- a split -------------------------------------------------------------
 
-/// Watches the page in a new pane beside this one, which keeps the focus. Rex
+/// Watches the page in a new pane beside this one, which keeps the focus: in
+/// the block of `rex_block.zig` where Rex has it, else in a terminal. Rex
 /// closes a pane when its program ends and sizes it only once that runs, so
 /// drawing once won't do.
 fn openSplit(init: std.process.Init, opts: Options, direction: Direction) !void {
@@ -229,19 +236,34 @@ fn openSplit(init: std.process.Init, opts: Options, direction: Direction) !void 
     const pane = init.environ_map.get("REX_BLOCK") orelse fatal(io, "--split works only in Rex", .{});
     const rex = if (init.environ_map.get("REX_BIN_DIR")) |dir| try Io.Dir.path.join(arena, &.{ dir, "rex" }) else "rex";
 
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    const as_block = hasBlock(io, arena, rex);
     var split: std.ArrayList([]const u8) = .empty;
-    try split.appendSlice(arena, &.{ rex, "split", "--block", pane, "--split", switch (direction) {
+    try split.append(arena, rex);
+    try split.appendSlice(arena, if (as_block) &.{ "block", "new" } else &.{"split"});
+    try split.appendSlice(arena, &.{ "--block", pane, "--focus=false", "--split", switch (direction) {
         .right => "right",
         .left => "left",
         .down => "below",
         .up => "above",
     } });
-    try split.appendSlice(arena, &.{ "--focus=false", "--cwd", try std.process.currentPathAlloc(io, arena), "--shell=none", "--" });
-    try split.appendSlice(arena, &.{ try std.process.executablePathAlloc(io, arena), opts.design });
-    if (opts.page) |title| try split.append(arena, title);
-    if (opts.frame) |path| try split.appendSlice(arena, &.{ "--frame", path });
-    if (opts.width) |columns| try split.appendSlice(arena, &.{ "--width", try arena.print("{d}", .{columns}) });
-    try split.append(arena, if (opts.mcp) "--mcp" else "--watch");
+    if (as_block) {
+        const options: rex_block.Options = .{
+            .path = try Io.Dir.path.resolve(arena, &.{ cwd, opts.design }),
+            .page = opts.page,
+            .frame = opts.frame,
+            .width = opts.width,
+            .mcp = opts.mcp,
+        };
+        try split.appendSlice(arena, &.{ rex_block.flavor, try std.json.Stringify.valueAlloc(arena, options, .{ .emit_null_optional_fields = false }) });
+    } else {
+        try split.appendSlice(arena, &.{ "--cwd", cwd, "--shell=none", "--" });
+        try split.appendSlice(arena, &.{ try std.process.executablePathAlloc(io, arena), opts.design });
+        if (opts.page) |title| try split.append(arena, title);
+        if (opts.frame) |path| try split.appendSlice(arena, &.{ "--frame", path });
+        if (opts.width) |columns| try split.appendSlice(arena, &.{ "--width", try arena.print("{d}", .{columns}) });
+        try split.append(arena, if (opts.mcp) "--mcp" else "--watch");
+    }
     const new = runRex(io, arena, split.items);
 
     // Not with `rex split --ratio`: Rex evens new splits out by default.
@@ -256,6 +278,13 @@ fn openSplit(init: std.process.Init, opts: Options, direction: Direction) !void 
         if (new_first) size else 1 - size,
     });
     _ = runRex(io, arena, &.{ rex, "api", "call", "--session", pane, "session.resize_pane", border });
+}
+
+/// Whether Rex runs kann-was-show as a plugin. Versions without plugins don't
+/// know the command.
+fn hasBlock(io: Io, arena: std.mem.Allocator, rex: []const u8) bool {
+    const r = std.process.run(arena, io, .{ .argv = &.{ rex, "block", "types", "--json" } }) catch return false;
+    return std.mem.find(u8, r.stdout, "\"" ++ rex_block.flavor ++ "\"") != null;
 }
 
 /// Runs Rex's command line and returns what it prints; ends the program with

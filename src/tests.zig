@@ -38,6 +38,7 @@ test {
     _ = @import("chat.zig");
     _ = @import("devtools.zig");
     _ = @import("show.zig");
+    _ = @import("rex_block.zig");
 }
 
 const gpa = std.testing.allocator;

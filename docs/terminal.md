@@ -28,3 +28,21 @@ With `--watch` the page fills the window until Ctrl+C and is drawn again wheneve
 In Rex, `--split right`, `left`, `down` or `up` watches the page in a new pane on that side, as with `--watch`, or `--mcp` if you give that too, and your prompt keeps the focus. `--size` is the share of the space the new pane takes, from 0.2 to 0.95, and 0.5 without it. Ctrl+C in the new pane closes it.
 
 The picture travels inside the terminal's own output, so it also shows over SSH. tmux doesn't pass it on, and there `kann-was-show` says that the terminal doesn't support the protocol. It doesn't run on Windows yet.
+
+## As a block of its own in Rex
+
+Rex can also run `kann-was-show` as a plugin. `--split` then opens a block of the type `design.kann-was.show` instead of a terminal: the pane is named after the design and comes back when Rex restarts, on the page it was opened with. The keys, `--mcp` and Ctrl+C work as above. This needs Rex Server 1.1.0-preview.4 or later. Add this to `~/.config/rex/init.lua`, with the path of your `kann-was-show`, and run `rex config reload`:
+
+```lua
+if rex.plugin then -- not in older versions of Rex
+  rex.plugin{ name = "kann-was", command = { "/path/to/kann-was-show", "--rex-plugin" } }
+end
+```
+
+Scripts and key bindings can open the block too. `path` must be absolute, and `page`, `frame`, `width` and `mcp` are optional:
+
+```sh
+rex block new design.kann-was.show '{"path": "/path/to/design.kw", "page": "Sign in"}'
+```
+
+If the design can't be opened, the block says why, and Enter tries again. Rex's file browser still opens a `.kw` file as text, because Rex goes by a file's media type and has none for designs.
