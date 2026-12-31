@@ -108,6 +108,10 @@ pub const App = struct {
     text_buf: ui.TextBuffer = .{},
 
     pending: ?Action = null,
+    /// The layer whose bar asks how large to export it as PNG; 0 for none.
+    exporting: Id = 0,
+    /// Pixels a design unit in PNG exports, as last picked.
+    png_scale: u8 = 2,
     /// The canvas leaves out comment markers (Shift+C).
     markers_hidden: bool = false,
     /// The mode the user picked, which the next frame draws the design in
@@ -558,19 +562,48 @@ pub const App = struct {
         box.end();
         s.commentMarkers(c);
 
+        const one = s.doc.selection.items.len == 1;
+        if (!one or s.doc.selection.items[0] != s.exporting) s.exporting = 0;
         const at = bar_at orelse return;
         const quick = island(c, "selection", at.x, at.y).row().size(at.w, at.h).itemsCenter().pr(3).roundedFull().layer(15);
-        const arrange = ui.div(c).grow();
-        panels_mod.arrangeBar(c, &s.doc);
-        arrange.end();
-        if (iconButton(c, "ask-selection", chat_mod.icons.sparkle, "Ask AI about the selection (Ctrl J)", if (s.chat.open) .active else .normal)) {
-            s.commitEdit();
-            s.chat.show();
+        if (s.exporting != 0) s.scaleChoice(c) else {
+            const arrange = ui.div(c).grow();
+            panels_mod.arrangeBar(c, &s.doc);
+            arrange.end();
+            if (iconButton(c, "ask-selection", chat_mod.icons.sparkle, "Ask AI about the selection (Ctrl J)", if (s.chat.open) .active else .normal)) {
+                s.commitEdit();
+                s.chat.show();
+            }
         }
-        const one = s.doc.selection.items.len == 1;
-        if (iconButton(c, "export-png", icons.export_arrow, if (one) (if (@import("builtin").os.tag == .macos) "Export PNG (⇧⌘E)" else "Export PNG (Ctrl Shift E)") else "Select one layer to export it as PNG", if (one) .normal else .disabled)) s.request(.export_png);
+        if (iconButton(c, "export-png", icons.export_arrow, if (one) "Export PNG" else "Select one layer to export it as PNG", if (!one) .disabled else if (s.exporting != 0) .active else .normal)) {
+            s.exporting = if (s.exporting != 0) 0 else s.doc.selection.items[0];
+            c.changed = true;
+        }
         if (iconButton(c, "properties", icons.settings, "Inspector (Shift+E)", if (s.inspector_open) .active else .normal)) s.toggleInspector(c);
         quick.end();
+    }
+
+    /// In the selection's bar, how many pixels a design unit to export the
+    /// layer at. A click exports it; the shortcut takes the last one picked.
+    fn scaleChoice(s: *App, c: *ui.Context) void {
+        const choice = ui.div(c).grow().row().itemsCenter().gap(2).pl(14).pr(4);
+        defer choice.end();
+        const label = ui.div(c).grow();
+        ui.text(c, "Export PNG", .{ .size = theme.font_size, .weight = .medium, .color = theme.text });
+        label.end();
+        for (1..4) |n| {
+            const last = n == s.png_scale;
+            ui.keyInt(c, n);
+            const b = ui.div(c).size(36, 26).rounded(8).center().hover(theme.hover_bg);
+            defer b.end();
+            if (last) _ = b.bg(theme.input_bg);
+            ui.text(c, c.print("{d}×", .{n}), .{ .size = theme.font_size, .weight = if (last) .medium else .regular, .color = if (last) theme.text else theme.muted });
+            _ = b.tooltip(c.print("{d} pixel{s} per unit{s}", .{ n, if (n == 1) "" else "s", if (!last) "" else if (@import("builtin").os.tag == .macos) " (⇧⌘E)" else " (Ctrl Shift E)" }), .{});
+            if (!b.clicked()) continue;
+            s.png_scale = @intCast(n);
+            s.exporting = 0;
+            s.request(.export_png);
+        }
     }
 
     /// A marker at the top-right corner of each shown layer, and of the
@@ -654,6 +687,7 @@ pub const App = struct {
             changed = true;
         } else if (in.pressed and inside and !in.secondary) {
             s.status_len = 0;
+            s.exporting = 0;
             s.commitEdit();
             const button: canvas.Button = switch (in.button) {
                 .left => .left,
@@ -790,6 +824,8 @@ pub const App = struct {
             if (s.pressing) {
                 s.pressing = false;
                 s.cv.cancel(&s.doc);
+            } else if (s.exporting != 0) {
+                s.exporting = 0;
             } else if (s.changes_open) {
                 s.changes_open = false;
             } else {
@@ -1207,7 +1243,7 @@ pub const App = struct {
     /// Writes layer `id` with everything in it to a PNG at `path`.
     pub fn exportPng(s: *App, id: Id, path: []const u8) void {
         s.commitEdit();
-        const size = writePng(s.io, s.gpa, &s.doc, id, path) catch |e|
+        const size = writePng(s.io, s.gpa, &s.doc, id, s.png_scale, path) catch |e|
             return s.failed(path, "Couldn't export {s}: {t}", .{ std.Io.Dir.path.basename(path), e });
         s.setStatus("Exported {s} ({d} × {d})", .{ std.Io.Dir.path.basename(path), size[0], size[1] });
     }
@@ -1373,8 +1409,8 @@ const icons = struct {
 };
 
 /// Returns the picture's width and height in pixels.
-fn writePng(io: std.Io, gpa: std.mem.Allocator, doc: *const Document, id: Id, path: []const u8) ![2]usize {
-    const picture = try png.render(gpa, doc, id);
+fn writePng(io: std.Io, gpa: std.mem.Allocator, doc: *const Document, id: Id, scale: u8, path: []const u8) ![2]usize {
+    const picture = try png.render(gpa, doc, id, @floatFromInt(scale));
     defer picture.deinit(gpa);
     const bytes = try png.encode(gpa, picture);
     defer gpa.free(bytes);

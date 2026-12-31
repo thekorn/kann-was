@@ -211,6 +211,42 @@ test "the text tool places text that is typed in place" {
     try std.testing.expect(t.hasText("Hello Elyx"));
 }
 
+test "the arrow beside a layer asks for a size, and picking one exports at it" {
+    var state = try App.init(gpa, std.testing.io);
+    defer state.deinit();
+    var t: ui.Tester = undefined;
+    try open(&t, &state);
+    defer t.deinit();
+    const id = try state.doc.addShape(.rect, state.doc.width / 2 - 20, 40, 40, 40);
+    try state.doc.select(id);
+    t.settle(0.2);
+    const r = onScreen(&state, id);
+    const arrow: ui.Point = .{ .x = r.x + r.w / 2 + 96, .y = r.y + r.h + 28 };
+
+    // Escape and a second click leave without exporting, the layer selected.
+    t.click(arrow.x, arrow.y);
+    t.settle(0.2);
+    try std.testing.expect(t.hasText("1×") and t.hasText("2×") and t.hasText("3×"));
+    t.key(.escape);
+    t.settle(0.2);
+    try std.testing.expect(!t.hasText("3×"));
+    t.click(arrow.x, arrow.y);
+    t.settle(0.2);
+    t.click(arrow.x, arrow.y);
+    t.settle(0.2);
+    try std.testing.expect(!t.hasText("3×"));
+    try std.testing.expectEqual(null, state.pending);
+    try std.testing.expectEqual(id, state.doc.primarySelected().?.id);
+
+    t.click(arrow.x, arrow.y);
+    t.settle(0.2);
+    try t.clickText("3×");
+    t.settle(0.2);
+    try std.testing.expectEqual(.export_png, state.pending.?);
+    try std.testing.expectEqual(3, state.png_scale);
+    try std.testing.expect(!t.hasText("3×"));
+}
+
 test "a design saves, reopens and exports as SVG" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1381,6 +1417,9 @@ test "file actions ask through the system dialogs and do what the user answered"
     state.perform(.export_png);
     try std.testing.expectEqualStrings("Badge - new.png", answers.name);
     try std.testing.expectEqualStrings("Exported badge.png (80 × 50)", status(&state));
+    state.png_scale = 3;
+    state.perform(.export_png);
+    try std.testing.expectEqualStrings("Exported badge.png (120 × 75)", status(&state));
     const png_bytes = try tmp.dir.readFileAlloc(io, "badge.png", gpa, .unlimited);
     defer gpa.free(png_bytes);
     try std.testing.expect(std.mem.startsWith(u8, png_bytes, "\x89PNG\r\n"));

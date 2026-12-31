@@ -2,7 +2,7 @@
 //! canvas paints it (`render.zig`), in the same fonts, on a transparent
 //! ground: neither the artboard nor the layers around it show.
 //!
-//! The picture is the layer's box at `export_scale` pixels a design unit,
+//! The picture is the layer's box at as many pixels a design unit as asked,
 //! and larger only where something in the layer draws past that box, such
 //! as a shadow or a child that sticks out. Frames around the layer don't
 //! clip it.
@@ -13,9 +13,6 @@ const canvas = @import("canvas.zig");
 const painting = @import("render.zig");
 const Document = document.Document;
 const Allocator = std.mem.Allocator;
-
-/// Pixels a design unit, for sharp pictures on high-density screens.
-const export_scale = 2;
 
 /// The longest side in pixels, as large as Metal draws, and the most pixels
 /// in all: a larger layer gets fewer pixels a design unit.
@@ -33,9 +30,9 @@ pub const Picture = struct {
     }
 };
 
-/// Paints layer `id` of `doc` with everything in it. A hidden layer shows;
-/// hidden layers inside it don't.
-pub fn render(gpa: Allocator, doc: *const Document, id: document.Id) !Picture {
+/// Paints layer `id` of `doc` with everything in it, at `pixels` a design
+/// unit. A hidden layer shows; hidden layers inside it don't.
+pub fn render(gpa: Allocator, doc: *const Document, id: document.Id, pixels: f32) !Picture {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var part = try only(arena.allocator(), doc, id);
@@ -46,7 +43,7 @@ pub fn render(gpa: Allocator, doc: *const Document, id: document.Id) !Picture {
 
     // Its first frame measures, as text takes fonts.
     var t: ui.Tester = undefined;
-    try t.init(gpa, .init(&scene, Scene.view), .{ .width = 1, .height = 1, .scale = export_scale });
+    try t.init(gpa, .init(&scene, Scene.view), .{ .width = 1, .height = 1, .scale = pixels });
     defer t.deinit();
     const ext = scene.extent orelse return error.OutOfMemory;
     // Room around the layer's box in whole units, so its edges stay on
@@ -54,7 +51,7 @@ pub fn render(gpa: Allocator, doc: *const Document, id: document.Id) !Picture {
     const left = @ceil(box.x - ext.x);
     const top = @ceil(box.y - ext.y);
     t.size = .{ .w = left + @ceil(@max(1, ext.x + ext.w - box.x)), .h = top + @ceil(@max(1, ext.y + ext.h - box.y)) };
-    const scale = @min(export_scale, max_side / @max(t.size.w, t.size.h), @sqrt(max_pixels / (t.size.w * t.size.h)));
+    const scale = @min(pixels, max_side / @max(t.size.w, t.size.h), @sqrt(max_pixels / (t.size.w * t.size.h)));
     t.scale = scale;
     t.text.setScale(scale);
     scene.view_at.pan = .{ .x = left - box.x, .y = top - box.y };
@@ -213,8 +210,8 @@ const testing = std.testing;
 
 /// Layer `id` of `doc` exported, then read back from the PNG by NanoUI's
 /// decoder: premultiplied BGRA.
-fn exported(doc: *const Document, id: document.Id) !ui.DecodedImage {
-    const picture = try render(testing.allocator, doc, id);
+fn exported(doc: *const Document, id: document.Id, pixels: f32) !ui.DecodedImage {
+    const picture = try render(testing.allocator, doc, id, pixels);
     defer picture.deinit(testing.allocator);
     const bytes = try encode(testing.allocator, picture);
     defer testing.allocator.free(bytes);
@@ -251,7 +248,7 @@ test "a layer exports with what is in it, on a transparent ground, without its s
     _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .parent = card, .x = 0, .y = 0, .w = 200, .h = 200, .fill = .hex(0x000000), .visible = false });
     _ = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 40, .y = 30, .w = 80, .h = 80, .fill = .hex(0x00FF00) });
 
-    const d = try exported(&doc, card);
+    const d = try exported(&doc, card, 2);
     defer d.deinit(gpa);
     // 40 × 20 at two pixels a unit, and the 5 units sticking out.
     try testing.expectEqual(90, d.pixels().width);
@@ -261,7 +258,16 @@ test "a layer exports with what is in it, on a transparent ground, without its s
     try expectPixel(d, 0, 0, .{ 0, 0, 0, 0 }); // beside it
     try expectPixel(d, 1, 11, .{ 255, 255, 255, 255 });
     try expectPixel(d, 51, 1, .{ 0, 0, 255, 255 });
-    try testing.expectError(error.NoSuchLayer, render(gpa, &doc, 999));
+    // The same at one and at three pixels a unit.
+    for ([_]usize{ 1, 3 }) |n| {
+        const other = try exported(&doc, card, @floatFromInt(n));
+        defer other.deinit(gpa);
+        try testing.expectEqual(45 * n, other.pixels().width);
+        try testing.expectEqual(20 * n, other.pixels().height);
+        try expectPixel(other, 30 * n, 15 * n, .{ 128, 0, 0, 128 });
+        try expectPixel(other, 25 * n + n / 2, n / 2, .{ 0, 0, 255, 255 });
+    }
+    try testing.expectError(error.NoSuchLayer, render(gpa, &doc, 999, 2));
 }
 
 test "shadows and text past a layer's box are in its export, and frosted glass over nothing stays clear" {
@@ -273,12 +279,12 @@ test "shadows and text past a layer's box are in its export, and frosted glass o
     const shaded = try doc.insert(.{ .id = 0, .kind = .rect, .name = "", .x = 300, .y = 100, .w = 60, .h = 40, .fill = .hex(0xFFFFFF), .shadow = .hex(0x000000), .shadow_y = 10, .shadow_blur = 0 });
     const line = try doc.insert(.{ .id = 0, .kind = .text, .name = "", .x = 100, .y = 200, .w = 10, .h = 20, .font_size = 16, .text = "Runs well past its box" });
 
-    const glass = try exported(&doc, card);
+    const glass = try exported(&doc, card, 2);
     defer glass.deinit(gpa);
     try testing.expectEqual(120, glass.pixels().width);
     try expectPixel(glass, 40, 40, .{ 0, 0, 0, 0 });
 
-    const shadow = try exported(&doc, shaded);
+    const shadow = try exported(&doc, shaded, 2);
     defer shadow.deinit(gpa);
     // Ten units further down, where only the shadow is.
     try testing.expect(shadow.pixels().height >= 100 and shadow.pixels().height <= 104);
@@ -286,7 +292,7 @@ test "shadows and text past a layer's box are in its export, and frosted glass o
     try expectPixel(shadow, middle, 40, .{ 255, 255, 255, 255 });
     try expectPixel(shadow, middle, 92, .{ 0, 0, 0, 255 });
 
-    const words = try exported(&doc, line);
+    const words = try exported(&doc, line, 2);
     defer words.deinit(gpa);
     try testing.expect(words.pixels().width > 200);
 }

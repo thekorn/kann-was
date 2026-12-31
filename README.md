@@ -53,7 +53,7 @@ Toggle Layers with Shift+S and the inspector with Shift+E. Above the layers, Pag
 
 ### Exporting a layer as PNG
 
-Select a component, or any other layer, and click the arrow in the toolbar beside it, or press Ctrl+Shift+E (⇧⌘E on macOS). The PNG holds that layer with everything in it, drawn as on the canvas in the same fonts, at two pixels per design unit. A click on the canvas selects the topmost layer, such as a button's label, so pick the component itself in Layers.
+Select a component, or any other layer, click the arrow in the toolbar beside it, and pick 1×, 2× or 3×: how many pixels each design unit gets. Ctrl+Shift+E (⇧⌘E on macOS) exports at the size you last picked, which starts at 2×. The PNG holds that layer with everything in it, drawn as on the canvas in the same fonts. A click on the canvas selects the topmost layer, such as a button's label, so pick the component itself in Layers.
 
 The background is transparent: the artboard and the layers around it are left out, and a frame around the layer doesn't clip it. The picture is as large as the layer, and larger only where a shadow, a stroke or a child reaches past its box. A hidden layer exports as if it were shown, while hidden layers inside it stay out. A layer too large for a picture of 16,384 pixels a side or 64 megapixels gets fewer pixels per unit. The status bar names the size in pixels. Export SVG still exports the whole artboard. The web editor has no PNG export.
 
