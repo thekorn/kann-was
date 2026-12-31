@@ -196,8 +196,8 @@ ignore_paths = [
     "examples/Boarding Pass.kw",
     # Videos, or their Git LFS pointers with a hash, when LFS has not fetched them
     "**/*.mp4",
-    # The film as `pnpm film` cuts it for the website
-    "webpage/public/rex/*",
+    # The films as `pnpm film` cuts them for the website
+    "webpage/public/rex*/*",
     "pnpm-lock.yaml",
     # Excalidraw drawings, with their fonts and scene encoded inside
     "docs/diagrams/*.excalidraw.svg",

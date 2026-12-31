@@ -5,7 +5,9 @@
 // The mark and wordmark come from the repository's assets/ folder.
 import "@fontsource-variable/gabarito/wght.css";
 import film from "../../../video/kann-was-rex.mp4?url";
+import tallFilm from "../../../video/kann-was-rex-vertical.mp4?url";
 import poster from "../rex-poster.webp?url";
+import tallPoster from "../rex-poster-vertical.webp?url";
 import logoMark from "../../../assets/logo-mark.svg?raw";
 import wordmarkMono from "../../../assets/wordmark-mono.svg?raw";
 
@@ -30,6 +32,8 @@ const rays = Array.from({ length: 14 }, (_, i) => {
 
 const favicon = `data:image/svg+xml,${encodeURIComponent(logoMark)}`;
 const word = "Get kann-was";
+// Upright phones get the vertical film.
+const phone = "(orientation: portrait) and (width < 600px)";
 
 const repo = "https://github.com/thekorn/kann-was";
 const docs = `${repo}/blob/main/docs`;
@@ -102,9 +106,31 @@ open zig-out/KannWas.app`,
           {/* Static files on Cloudflare don't answer Range requests, and without them
               Chrome starts an MP4 over when you skip ahead. HLS comes in small files
               that don't need them; browsers that can't play it take the MP4. */}
+          <source
+            media={phone}
+            src="/rex-vertical/film.m3u8"
+            type="application/vnd.apple.mpegurl"
+          />
+          <source media={phone} src={tallFilm} type="video/mp4" />
           <source src="/rex/film.m3u8" type="application/vnd.apple.mpegurl" />
           <source src={film} type="video/mp4" />
         </video>
+        <script is:inline define:vars={{ phone, poster, tallPoster }}>
+          // A video has one poster and one shape, so give it those of the film it
+          // picks. A film that has started stays when the phone is turned.
+          const video = document.querySelector("video");
+          const upright = matchMedia(phone);
+          const fit = () => {
+            video.poster = upright.matches ? tallPoster : poster;
+            [video.width, video.height] = upright.matches ? [1080, 1920] : [1920, 1080];
+          };
+          if (upright.matches) fit();
+          upright.addEventListener("change", () => {
+            if (video.played.length) return;
+            fit();
+            video.load(); // picks again
+          });
+        </script>
         <figcaption>
           <h2>kann-was in Rex</h2>
           <p>
@@ -183,7 +209,7 @@ open zig-out/KannWas.app`,
 
   h1 {
     /* The height of the mark; the logo scales with it. */
-    --mark: clamp(84px, 15svh, 140px);
+    --mark: min(22vw, clamp(84px, 15svh, 140px));
     display: flex;
     align-items: center;
     gap: calc(var(--mark) * 0.08);
@@ -246,11 +272,20 @@ open zig-out/KannWas.app`,
     box-sizing: border-box;
     width: 100%;
     height: auto;
-    aspect-ratio: 16 / 9;
     border: 5px solid #000;
     border-radius: 20px;
     background: #ffc83d;
     box-shadow: 0 10px 0 rgb(0 0 0 / 0.22);
+  }
+
+  /* The vertical film fits a phone's screen between the logo and its title. */
+  figure:has([height="1920"]) {
+    width: 100%;
+  }
+
+  video[height="1920"] {
+    width: min(100%, max(240px, (100svh - 230px) * 9 / 16));
+    margin: auto;
   }
 
   figcaption {
@@ -356,9 +391,9 @@ open zig-out/KannWas.app`,
     }
   }
 
-  /* Phones and tall tablets have room for a bigger mark, over the wordmark as in
-     the vertical films. */
-  @media (orientation: portrait) {
+  /* Tall tablets have room for a bigger mark, over the wordmark as in the
+     vertical films. */
+  @media (orientation: portrait) and (width >= 600px) {
     h1 {
       --mark: min(46vw, 24svh, 320px);
       flex-direction: column;

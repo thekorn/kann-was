@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "film": "mkdir -p public/rex && ffmpeg -y -v error -i ../video/kann-was-rex.mp4 -c copy -f hls -hls_time 6 -hls_playlist_type vod -hls_segment_type fmp4 -hls_segment_filename 'public/rex/%d.m4s' public/rex/film.m3u8",
+    "film": "for f in rex rex-vertical; do mkdir -p public/$f && ffmpeg -y -v error -i ../video/kann-was-$f.mp4 -c copy -f hls -hls_time 6 -hls_playlist_type vod -hls_segment_type fmp4 -hls_segment_filename \"public/$f/%d.m4s\" public/$f/film.m3u8 || exit 1; done",
     "dev": "pnpm film && astro dev",
     "build": "pnpm film && astro build",
     "preview": "astro preview"
