@@ -43,6 +43,10 @@ git push origin main
 
 Without that first step, GitHub gets only the pointer, and clones fail to download the video.
 
+## Diagrams in the docs
+
+The diagrams in `docs/diagrams/` are [Excalidraw](https://excalidraw.com) drawings saved as SVG with the scene inside, so each `.excalidraw.svg` is both the picture and its source. To change one, open the file in Excalidraw, edit it, and export it over the old file as SVG with **Embed scene** and **Background** on and dark mode off. Update its alt text in the guide when the meaning changes.
+
 ## Logs
 
 The desktop editor writes errors to stderr, one line each, and stays quiet otherwise. When git fails, the line names the operation, the design's folder and libgit2's message, which the Changes panel shows too:

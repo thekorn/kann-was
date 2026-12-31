@@ -60,6 +60,8 @@ What the editor can't keep yet is listed in the comments at the top of the desig
 
 The desktop editor tracks a saved design with the git repository it sits in. Saves add up as uncommitted changes, also across closing and reopening the design, until you commit them. Nothing is committed or pushed on its own.
 
+![Save moves unsaved edits from the editor into the .kw file, and Commit moves saved changes into your repository. You push to the remote with git; kann-was never does.](diagrams/git-tracking.excalidraw.svg)
+
 Click the branch button beside Save, or press Shift+G, to open Changes. A blue dot on the button means saved changes are waiting for a commit. The panel keeps two kinds of changes apart:
 
 - **Unsaved edits** are only in the editor. Save them (Ctrl+S, ⌘S on macOS) to add them to the changes.

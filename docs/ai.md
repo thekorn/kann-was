@@ -29,6 +29,8 @@ When the clipboard holds text as well as an image, as it does after copying from
 
 ## What leaves your computer
 
+![Send passes OpenAI your message with its images, the earlier messages and replies without images, the design's layers and file name, and text you are typing on the canvas. The design's folder, other designs and files, and git history are not sent. The reply changes the open design in one undo step.](diagrams/ai-data.excalidraw.svg)
+
 The editor sends nothing while you type. When you press Send, the editor sends OpenAI your message with the images pasted into it, the earlier messages and replies about this design, and a description of the design as it is at that moment. Images go only with the message they were pasted into: a follow-up such as "make the button green" sends text only, and the model then sees the design it built, not the image again. Paste the image again to compare against it.
 
 The description holds the selected layers in full, every layer with its position and style (the top levels only, past 400 layers), and the text you are typing on the canvas. It names the design's file, but not its folder. Requests ask OpenAI not to store them (`store: false`).

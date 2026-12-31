@@ -2,6 +2,8 @@
 
 The desktop editor can let AI agents such as Amp, Claude Code or Zed's agent read and change the design open in its window over the [Model Context Protocol](https://modelcontextprotocol.io). Agents see unsaved changes too. Every change shows on the canvas right away, and you can undo it with Ctrl+Z like your own.
 
+![Your agent talks to kann-was-mcp over stdio, which talks over a socket to the design open in kann-was or kann-was-show. You edit and undo in the same open design, and saving writes it to design.kw.](diagrams/mcp.excalidraw.svg)
+
 ## Connect an agent
 
 If you use the [Mac app](getting-started.md#mac-app), follow the instructions there to launch its bundled server.

@@ -6,6 +6,8 @@ Designs are `.kw` files: plain UTF-8 text that diffs and merges well in Git. The
 
 ## Tokens and components
 
+![Tokens such as colors.ink feed the button component. Its two instances, “Start editing” and “Maybe later”, follow the component except for their own labels and colors.](diagrams/components.excalidraw.svg)
+
 The format, modeled on the [Elyx format](https://elyx.design/docs/get-started/the-elyx-format), keeps the structure of a design. It has named token groups for colors, numbers and strings, and layers nested in frames. Any top-level layer is a component: an instance names it after `:` and lists only what differs, including overrides of its children's properties. [`examples/components.kw`](../examples/components.kw) shows all of it, and [`examples/poster.kw`](../examples/poster.kw) is the example the editor starts with:
 
 ```text
@@ -79,6 +81,8 @@ The editor refuses any file it couldn't save without losing something, and names
 ## Variants
 
 Variants group versions of one component, such as a danger and a loading state of a button, as in [Elyx](https://elyx.design/docs/design-system/variants). A variant is an instance of its base that the base lists in `@variants(...)`, so it holds only what differs, and a change to the base reaches every variant:
+
+![The base button has two variants: danger with its own fill, and loading without the glyph. pressed-danger is a variant of danger. Changes flow down, except where a variant sets its own value.](diagrams/variants.excalidraw.svg)
 
 ```text
 @variants(danger, loading)
@@ -167,6 +171,8 @@ discard = frame : Button.button {
 }
 title = text {contents: "Discard changes?", fill: colors.ink}
 ```
+
+![dialog.kw imports library/button.kw as Button and library/tokens.kw, and button.kw imports tokens.kw. The dialog can use colors.ink, Button.button and Button.quiet.](diagrams/imports.excalidraw.svg)
 
 - **What a file shares:** only what it marks `export`: components, token groups and modes. Its other layers and tokens stay private.
 - **Names:** with `as Button`, a file's exports are `Button.button` and `Button.colors.ink`. Without `as`, they keep their own names, such as `colors.ink`. A file sees only the files it imports itself, not what those import in turn. One name for two things in a file is an error, whether declared, an alias or brought in by an import.
