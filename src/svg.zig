@@ -18,7 +18,10 @@
 //! - Vectors become `path`s at absolute coordinates, images `image`s
 //!   embedding their `data:` URL, cut to rounded corners by a `clipPath`.
 //! - Frames that clip wrap their descendants in a group with a
-//!   `clipPath`, shadows are `feDropShadow` filters.
+//!   `clipPath`.
+//! - A shadow is the whole shape in the shadow's color, moved, blurred by an
+//!   `feGaussianBlur` and drawn under the shape: it shows through a fill that
+//!   lets it, as on the canvas, where `feDropShadow` would fade with the fill.
 //! - A frame's backdrop blur draws what lies under it again, blurred by an
 //!   `feGaussianBlur` and cut to the frame, before the frame; where the
 //!   frame fades, a mask fades the blur too.
@@ -260,35 +263,31 @@ fn writeOutline(w: *Writer, s: Shape) Writer.Error!void {
 fn writeShape(gpa: Allocator, w: *Writer, doc: *const Document, s: Shape, defs: *usize, fonts: Fonts) (Writer.Error || Allocator.Error)!void {
     switch (s.kind) {
         .rect, .ellipse, .vector => {
-            const shadow = s.shadow != null and s.shadow.?.a > 0;
-            if (shadow) {
+            if (s.shadow != null and s.shadow.?.a > 0) {
                 defs.* += 1;
                 try writeShadow(w, s, defs.*);
             }
-            const shadow_id: ?usize = if (shadow) defs.* else null;
             // Fill, gradients, picture, then the stroke above them all.
             if (s.gradient.len > 0) {
                 var under = s;
                 under.stroke = null;
                 if (s.fill != null and s.fades()) {
                     defs.* += 1;
-                    try writeFadedFill(w, under, defs.*, shadow_id);
+                    try writeFadedFill(w, under, defs.*);
                 } else if (s.fill != null) {
                     try writeOutline(w, under);
-                    if (shadow_id) |id| try w.print(" filter=\"url(#shadow-{d})\"", .{id});
                     try writeStyle(w, under);
                     try w.writeAll("/>\n");
                 }
                 try writeGradients(gpa, w, s, defs);
             } else if (s.fill != null and s.fades()) {
                 defs.* += 1;
-                try writeFadedFill(w, s, defs.*, shadow_id);
+                try writeFadedFill(w, s, defs.*);
             } else {
                 // A solid stroke hides the fill under it, so one element
                 // draws both.
                 const one = s.image.len == 0 and (s.fill == null or s.stroke == null or s.stroke.?.a == 255);
                 try writeOutline(w, if (one) strokeInside(s) else s);
-                if (shadow_id) |id| try w.print(" filter=\"url(#shadow-{d})\"", .{id});
                 if (one) {
                     try writeStyle(w, strokeInside(s));
                     return w.writeAll("/>\n");
@@ -438,23 +437,39 @@ fn writeSegments(w: *Writer, s: Shape, line: text_layout.Line) Writer.Error!void
     }
 }
 
-/// A filter casting the shape's shadow, sized to hold all of it.
+/// The shape's shadow: the whole box of a frame or ellipse, filled or not,
+/// and what a vector draws, in one color, moved and blurred.
 fn writeShadow(w: *Writer, s: Shape, id: usize) Writer.Error!void {
     const c = s.shadow.?;
-    const pad = 2 * s.shadow_blur + s.stroke_width;
-    try w.print("<filter id=\"shadow-{d}\" filterUnits=\"userSpaceOnUse\"", .{id});
-    try writeAttr(w, "x", s.x + @min(0, s.shadow_x) - pad);
-    try writeAttr(w, "y", s.y + @min(0, s.shadow_y) - pad);
-    try writeAttr(w, "width", s.w + @abs(s.shadow_x) + 2 * pad);
-    try writeAttr(w, "height", s.h + @abs(s.shadow_y) + 2 * pad);
-    try w.writeAll("><feDropShadow");
-    try writeAttr(w, "dx", s.shadow_x);
-    try writeAttr(w, "dy", s.shadow_y);
-    // A blur's width is twice the Gaussian's standard deviation, as in CSS.
-    try writeAttr(w, "stdDeviation", s.shadow_blur / 2);
-    try w.print(" flood-color=\"#{x:0>2}{x:0>2}{x:0>2}\"", .{ c.r, c.g, c.b });
-    if (c.a < 255) try writeAttr(w, "flood-opacity", @as(f32, @floatFromInt(c.a)) / 255);
-    try w.writeAll("/></filter>\n");
+    const solid: Color = .{ .r = c.r, .g = c.g, .b = c.b };
+    var cast = s;
+    cast.x += s.shadow_x;
+    cast.y += s.shadow_y;
+    cast.opacity = std.math.clamp(s.opacity, 0, 1) * @as(f32, @floatFromInt(c.a)) / 255;
+    if (s.kind == .vector) {
+        if (s.fill != null) cast.fill = solid;
+        if (s.stroke != null) cast.stroke = solid;
+    } else {
+        cast.fill = solid;
+        cast.stroke = null;
+    }
+    if (s.shadow_blur > 0) {
+        // Room for all of the blur.
+        const pad = 2 * s.shadow_blur + s.stroke_width;
+        try w.print("<filter id=\"shadow-{d}\" filterUnits=\"userSpaceOnUse\"", .{id});
+        try writeAttr(w, "x", cast.x - pad);
+        try writeAttr(w, "y", cast.y - pad);
+        try writeAttr(w, "width", s.w + 2 * pad);
+        try writeAttr(w, "height", s.h + 2 * pad);
+        try w.writeAll("><feGaussianBlur");
+        // A blur's width is twice the Gaussian's standard deviation, as in CSS.
+        try writeAttr(w, "stdDeviation", s.shadow_blur / 2);
+        try w.writeAll("/></filter>\n");
+    }
+    try writeOutline(w, cast);
+    try writeStyle(w, cast);
+    if (s.shadow_blur > 0) try w.print(" filter=\"url(#shadow-{d})\"", .{id});
+    try w.writeAll("/>\n");
 }
 
 /// The shape's picture over its bounds, cut to its corners or ellipse.
@@ -503,8 +518,8 @@ fn writeOpacity(w: *Writer, s: Shape) Writer.Error!void {
 /// The fill of `s`, which fades, without its stroke: the gradient
 /// `fade-{id}` of its color, across its height when the top or bottom fades
 /// and its width otherwise. When both do, the fade across the width is the
-/// mask `fade-{id}-mask`. `shadow` is the id of its shadow's filter.
-pub fn writeFadedFill(w: *Writer, s: Shape, id: usize, shadow: ?usize) Writer.Error!void {
+/// mask `fade-{id}-mask`.
+pub fn writeFadedFill(w: *Writer, s: Shape, id: usize) Writer.Error!void {
     const vertical = s.fade_top > 0 or s.fade_bottom > 0;
     const both = vertical and (s.fade_left > 0 or s.fade_right > 0);
     try writeFadeGradient(w, s, s.fill.?, vertical, id, "");
@@ -515,7 +530,6 @@ pub fn writeFadedFill(w: *Writer, s: Shape, id: usize, shadow: ?usize) Writer.Er
         try w.print(" fill=\"url(#fade-{d}-x)\"/></mask>\n", .{id});
     }
     try writeOutline(w, s);
-    if (shadow) |sid| try w.print(" filter=\"url(#shadow-{d})\"", .{sid});
     try w.print(" fill=\"url(#fade-{d})\"", .{id});
     if (both) try w.print(" mask=\"url(#fade-{d}-mask)\"", .{id});
     try writeOpacity(w, s);
@@ -923,8 +937,9 @@ test "clipping frames, vectors, shadows, pictures, fonts and indents export as S
         \\<rect x="10" y="20" width="100" height="50" rx="6" fill="none"/>
         \\<clipPath id="clip-1"><rect x="10" y="20" width="100" height="50" rx="6"/></clipPath>
         \\<g clip-path="url(#clip-1)">
-        \\<filter id="shadow-2" filterUnits="userSpaceOnUse" x="74" y="34" width="72" height="74"><feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.251"/></filter>
-        \\<path d="M90 50L130 70L90 90Z" filter="url(#shadow-2)" fill="#112233"/>
+        \\<filter id="shadow-2" filterUnits="userSpaceOnUse" x="74" y="36" width="72" height="72"><feGaussianBlur stdDeviation="4"/></filter>
+        \\<path d="M90 52L130 72L90 92Z" fill="#000000" opacity="0.251" filter="url(#shadow-2)"/>
+        \\<path d="M90 50L130 70L90 90Z" fill="#112233"/>
         \\<ellipse cx="20" cy="30" rx="10" ry="10" fill="none"/>
         \\<clipPath id="image-3"><ellipse cx="20" cy="30" rx="10" ry="10"/></clipPath>
         \\<image x="10" y="20" width="20" height="20" preserveAspectRatio="xMidYMid meet" clip-path="url(#image-3)" href="data:image/png;base64,iVBORw0KGgo="/>
@@ -935,6 +950,21 @@ test "clipping frames, vectors, shadows, pictures, fonts and indents export as S
         \\<text xml:space="preserve" x="46" y="120" font-size="16" font-family="Inter, Helvetica, Arial, sans-serif" text-anchor="middle" dominant-baseline="text-before-edge" fill="none"><tspan x="46" dy="0">a</tspan><tspan x="40" dy="19.2">b</tspan></text>
         \\
     , body(svg));
+}
+
+test "a shadow is the whole shape under it, whatever its fill lets through" {
+    try expectBody(&.{
+        .{ .id = 0, .kind = .rect, .name = "glass", .x = 10, .y = 20, .w = 40, .h = 30, .fill = .{ .r = 255, .g = 255, .b = 255, .a = 51 }, .corner_radius = 4, .shadow = .{ .r = 0, .g = 0, .b = 0, .a = 128 }, .shadow_x = 1, .shadow_y = 2, .shadow_blur = 6, .opacity = 0.5 },
+        // Hard, under a frame with no fill, inside its outline.
+        .{ .id = 0, .kind = .rect, .name = "bare", .x = 0, .y = 0, .w = 10, .h = 10, .stroke = .hex(0x112233), .stroke_width = 2, .shadow = .hex(0x445566), .shadow_y = 3, .shadow_blur = 0 },
+    },
+        \\<filter id="shadow-1" filterUnits="userSpaceOnUse" x="-1" y="10" width="64" height="54"><feGaussianBlur stdDeviation="3"/></filter>
+        \\<rect x="11" y="22" width="40" height="30" rx="4" fill="#000000" opacity="0.251" filter="url(#shadow-1)"/>
+        \\<rect x="10" y="20" width="40" height="30" rx="4" fill="#ffffff" fill-opacity="0.2" opacity="0.5"/>
+        \\<rect x="0" y="3" width="10" height="10" fill="#445566"/>
+        \\<rect x="1" y="1" width="8" height="8" fill="none" stroke="#112233" stroke-width="2"/>
+        \\
+    );
 }
 
 test "a fill that fades is a gradient of its color, below a solid stroke" {

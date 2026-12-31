@@ -840,7 +840,7 @@ const Painter = struct {
         var out: std.Io.Writer.Allocating = .init(p.c.alloc());
         const w = &out.writer;
         w.print("<svg xmlns=\"http://www.w3.org/2000/svg\" preserveAspectRatio=\"none\" viewBox=\"{d} {d} {d} {d}\">", .{ shown.x - screen.x, shown.y - screen.y, shown.w, shown.h }) catch return;
-        svg.writeFadedFill(w, at_box, 1, null) catch return;
+        svg.writeFadedFill(w, at_box, 1) catch return;
         w.writeAll("</svg>") catch return;
         const svg_text = out.written();
         const key = p.c.print("kann-was-fade-{x}", .{std.hash.Wyhash.hash(0, svg_text)});
