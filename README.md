@@ -169,10 +169,13 @@ Opening `index.html` straight from disk doesn't work, because browsers load WebA
 just show examples/pages.kw               # the first page
 just show examples/pages.kw "Sign in"     # the page with that title
 just show examples/pages.kw Welcome --width 60
+just show examples/pages.kw --watch       # draws it again when the file changes
 kann-was-show design.kw                   # where the Nix package is installed
 ```
 
 The whole page fits the window. A long page gets small that way, so `--width` draws it that many columns wide instead, and you scroll back to its top. Pages you drew before stay in the scrollback. The design is only read, and Figma's `.fig` files work too. A title the design doesn't have lists the ones it has.
+
+With `--watch` the page fills the window until Ctrl+C and is drawn again whenever the design, a file it imports or the window's size changes. If a save breaks the design, the last good page stays and the line under it says what is wrong. A page that `--width` makes taller than the window scrolls with the wheel or the arrow keys, and keeps its place when it is drawn again. Afterwards the terminal is as it was before.
 
 The picture travels inside the terminal's own output, so it also shows over SSH. tmux doesn't pass it on, and there `kann-was-show` says that the terminal doesn't support the protocol. It doesn't run on Windows yet.
 

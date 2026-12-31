@@ -16,15 +16,22 @@ const builtin = @import("builtin");
 
 const Level = std.log.Level;
 
-/// The least severe level written; `--verbose` lowers it to debug.
-var threshold: Level = .err;
+/// The least severe level written, null for none; `--verbose` lowers it to
+/// debug.
+var threshold: ?Level = .err;
 
 pub fn setVerbose(on: bool) void {
     threshold = if (on) .debug else .err;
 }
 
+/// Writes nothing from now on, not even errors: for `kann-was-show --watch`,
+/// which draws on the terminal stderr goes to.
+pub fn silence() void {
+    threshold = null;
+}
+
 pub fn enabled(level: Level) bool {
-    return @intFromEnum(level) <= @intFromEnum(threshold);
+    return @intFromEnum(level) <= @intFromEnum(threshold orelse return false);
 }
 
 /// `log.Scoped(.git).err("...", .{...})`, like std.log.scoped.
