@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .nanoui = .{
-            .url = "git+https://github.com/thekorn/nanoui#4557ea8357e94f02e65748c3152615df57692124",
-            .hash = "nanoui-0.16.1-we0KMfVrjQCvMVe-gVu-lAtdZmw2b5KsKt-_bMsqzeU8",
+            .url = "git+https://github.com/thekorn/nanoui#5e72988a91219ccf77bd00f4ab545fc00da3e7cb",
+            .hash = "nanoui-0.16.1-we0KMfKCjQAPUpfwtEkZA6CU9hMLDIL2l-XBSURRaaAX",
         },
         .zlinter = .{
             .url = "git+https://github.com/kurtwagner/zlinter?ref=0.17.x#13c9aa94ce82d060af66f72dc9b69cc3afc0ea3d",
