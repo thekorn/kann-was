@@ -129,6 +129,8 @@ pub fn paint(c: *ui.Context, doc: *const document.Document, view: *const canvas.
     }
     p.clipTo(null);
     scaled.end();
+    p.makeRoom();
+    Drawing.make(&p.missing, &c.text.images);
     // The selection and guides are drawn at the zoom itself.
     var o: Painter = .{ .c = c, .doc = doc, .view = view, .cache = cache, .px = 1 / c.scale, .screen = .{ .w = c.size.w, .h = c.size.h }, .visible = .{ .w = c.size.w, .h = c.size.h }, .layer_size = c.size };
     o.overlay(doc, fb, th);
@@ -167,8 +169,9 @@ const sharpen_above = 1.25;
 /// off the frame (`Cache.pixels`); smaller ones in it, as NanoUI does.
 const decode_apart = 256 * 256;
 
-/// Pictures decoded at once off the frame, at most.
-const decodes_at_once = 2;
+/// A vector of more pixels than this is drawn in bands (`vectorShape`),
+/// unless its path is long, which each band reads.
+const band_pixels = 1 << 16;
 
 /// Bytes of pixels decoded off the frame kept, at most; past it, pictures
 /// are decoded in the frame again.
@@ -323,8 +326,9 @@ pub const Cache = struct {
     decodes: std.AutoHashMapUnmanaged(u64, *Decode) = .empty,
     /// Bytes of pixels they hold or will.
     decoded_bytes: u64 = 0,
-    /// Threads decoding now.
-    threads: u8 = 0,
+    /// Threads decoding now, and how many may.
+    threads: usize = 0,
+    decodes_at_once: usize = 2,
     /// The zoom step a moving zoom is painted at; null once it rests.
     step: ?f32 = null,
     /// The view painted last at rest, exactly: a moving zoom asks for
@@ -452,6 +456,16 @@ pub const Cache = struct {
         return false;
     }
 
+    /// Waits until those being decoded are done, for the next frame to show.
+    pub fn finishDecodes(cache: *Cache) void {
+        var it = cache.decodes.valueIterator();
+        while (it.next()) |d| if (d.*.thread) |t| {
+            t.join();
+            d.*.thread = null;
+            cache.threads -= 1;
+        };
+    }
+
     /// Picks up decodes that finished and starts those waiting, while
     /// room allows; asks for frames until none is left to finish.
     fn pumpDecodes(cache: *Cache, c: *ui.Context) void {
@@ -467,9 +481,15 @@ pub const Cache = struct {
             if (!d.done.load(.acquire)) waiting = true;
         }
         if (!waiting) return;
-        it = cache.decodes.valueIterator();
+        cache.startDecodes();
+        c.frameIn(1.0 / 60.0);
+    }
+
+    /// Starts decodes that wait, while room allows.
+    fn startDecodes(cache: *Cache) void {
+        var it = cache.decodes.valueIterator();
         while (it.next()) |dp| {
-            if (cache.threads >= decodes_at_once) break;
+            if (cache.threads >= cache.decodes_at_once) break;
             const d = dp.*;
             if (d.started) continue;
             d.started = true;
@@ -480,7 +500,6 @@ pub const Cache = struct {
             };
             cache.threads += 1;
         }
-        c.frameIn(1.0 / 60.0);
     }
 
     /// Where the pixels of `pic`, `size` pixels large, come from: a large
@@ -492,7 +511,9 @@ pub const Cache = struct {
         if (own <= decode_apart) return .bytes;
         const k = std.hash.Wyhash.hash(0, pic.key);
         if (cache.decodes.get(k)) |d| {
-            if (!d.done.load(.acquire)) return .waiting;
+            // Only from the next frame on, so what a frame shows doesn't
+            // depend on when a thread is done.
+            if (d.thread != null or !d.done.load(.acquire)) return .waiting;
             return if (d.result) |r| .{ .pixels = d.at(r, side) } else .bytes;
         }
         // With its halves, a third more.
@@ -508,7 +529,17 @@ pub const Cache = struct {
             return .bytes;
         };
         cache.decoded_bytes += kept;
+        // Now, while the rest of the frame is made.
+        cache.startDecodes();
         return .waiting;
+    }
+
+    /// The next view is painted exactly, however far it is from the last:
+    /// nobody watches the zoom move there.
+    pub fn jump(cache: *Cache) void {
+        cache.zoom = null;
+        cache.rested = null;
+        cache.settling = 0;
     }
 
     /// Whether the zoom has moved in the last `zoom_rest` seconds; asks for
@@ -597,6 +628,62 @@ fn textKey(s: *const document.Shape) u64 {
     return h.final();
 }
 
+/// The pictures NanoUI keeps, which it doesn't export.
+const Images = @FieldType(@typeInfo(@FieldType(ui.Context, "text")).pointer.child, "images");
+
+/// An SVG document to draw, in pixels.
+const Drawing = struct {
+    text: []const u8,
+    width: u32,
+    height: u32,
+    made: ?ui.DecodedImage = null,
+
+    const Map = std.AutoArrayHashMapUnmanaged(u64, Drawing);
+
+    /// Fewer pixels take less time than starting a thread for them is worth.
+    const worth_a_thread = 1 << 14;
+
+    /// Draws them all into `images`, on several threads at once.
+    fn make(missing: *Map, images: *Images) void {
+        const all = missing.values();
+        if (all.len == 0) return;
+        var pixels: usize = 0;
+        for (all) |one| pixels += @as(usize, one.width) * one.height;
+        var next: std.atomic.Value(usize) = .init(0);
+        var threads: [15]?std.Thread = @splat(null);
+        const cpus = std.Thread.getCpuCount() catch 1;
+        const others = threads[0 .. std.math.clamp(@min(all.len, pixels / worth_a_thread), 1, @min(cpus, threads.len + 1)) - 1];
+        for (others) |*t| t.* = std.Thread.spawn(.{}, run, .{ missing, images, &next }) catch null;
+        run(missing, images, &next);
+        for (others) |t| if (t) |one| one.join();
+        for (missing.keys(), all) |key, one| {
+            if (one.made) |made| if (images.decoded.put(images.gpa, .{ .key = key, .side = 0 }, made)) {
+                images.kept_bytes += made.bgra.len;
+            } else |_| made.deinit(images.gpa);
+            // Finds it there, or draws it if there was no memory for it.
+            _ = one.draw(key, images);
+        }
+    }
+
+    fn run(missing: *const Map, images: *const Images, next: *std.atomic.Value(usize)) void {
+        var own: Images = .{ .gpa = images.gpa, .limits = images.limits, .device_side = images.device_side };
+        defer own.deinit();
+        while (true) {
+            const i = next.fetchAdd(1, .monotonic);
+            if (i >= missing.count()) return;
+            const one = &missing.values()[i];
+            one.made = one.draw(missing.keys()[i], &own);
+            // They are `one`'s now.
+            own.decoded.clearRetainingCapacity();
+            own.kept_bytes = 0;
+        }
+    }
+
+    fn draw(one: Drawing, key: u64, images: *Images) ?ui.DecodedImage {
+        return images.infoSvg(key, one.text, .{ .width = one.width, .height = one.height, .current = .{ 0, 0, 0, 1 } });
+    }
+};
+
 const Painter = struct {
     c: *ui.Context,
     doc: *const document.Document,
@@ -633,6 +720,11 @@ const Painter = struct {
     picture_left: f32 = pictures_per_frame,
     /// Pictures this frame of a moving zoom may still make at its step.
     sharpen_left: u8 = sharpen_per_frame,
+    /// The drawings NanoUI doesn't have yet, by their keys.
+    missing: Drawing.Map = .empty,
+    /// How many pixels each picture and drawing takes in NanoUI's atlas, by
+    /// its key.
+    room: std.AutoArrayHashMapUnmanaged(u64, f32) = .empty,
 
     /// Puts the shapes that follow in a box cut to `clip`, or in none.
     fn clipTo(p: *Painter, clip: ?document.Document.Clip) void {
@@ -842,11 +934,7 @@ const Painter = struct {
         w.print("<svg xmlns=\"http://www.w3.org/2000/svg\" preserveAspectRatio=\"none\" viewBox=\"{d} {d} {d} {d}\">", .{ shown.x - screen.x, shown.y - screen.y, shown.w, shown.h }) catch return;
         svg.writeFadedFill(w, at_box, 1) catch return;
         w.writeAll("</svg>") catch return;
-        const svg_text = out.written();
-        const key = p.c.print("kann-was-fade-{x}", .{std.hash.Wyhash.hash(0, svg_text)});
-        const holder = p.place(shown.x, shown.y);
-        defer holder.end();
-        _ = ui.svg(p.c, .{ .key = key, .bytes = svg_text, .width = shown.w, .height = shown.h, .opacity = std.math.clamp(s.opacity, 0, 1) });
+        p.drawing(std.hash.Wyhash.hash(0, out.written()), out.written(), shown, s.opacity);
     }
 
     /// The gradients of `s` over the box `r`: an SVG document of the part
@@ -869,11 +957,7 @@ const Painter = struct {
         var defs: usize = 0;
         svg.writeGradients(p.c.alloc(), w, at_box, &defs) catch return;
         w.writeAll("</svg>") catch return;
-        const svg_text = out.written();
-        const key = p.c.print("kann-was-gradient-{x}", .{std.hash.Wyhash.hash(0, svg_text)});
-        const holder = p.place(shown.x, shown.y);
-        defer holder.end();
-        _ = ui.svg(p.c, .{ .key = key, .bytes = svg_text, .width = shown.w, .height = shown.h, .opacity = std.math.clamp(s.opacity, 0, 1) });
+        p.drawing(std.hash.Wyhash.hash(0, out.written()), out.written(), shown, s.opacity);
     }
 
     /// The shape's shadow under the box `r`, its corners `radius` round.
@@ -1004,6 +1088,8 @@ const Painter = struct {
             p.c.node(holder.index).style.transform = .{ .a = kx, .d = ky, .e = ax * (1 - kx), .f = ay * (1 - ky) };
         }
         const side = longest * p.c.scale;
+        const most = @min(@max(size.w, size.h), side + 64);
+        p.takesRoom(std.hash.Wyhash.hash(0, pic.key), most, most * @min(ia, 1 / ia));
         const source: ui.ImageSource = switch (p.cache.pixels(pic, size, side)) {
             .bytes => .{ .encoded = pic.bytes },
             .pixels => |px| .{ .pixels = px },
@@ -1071,6 +1157,22 @@ const Painter = struct {
             break :roughly ui.Rect{ .x = sb.x + a, .y = sb.y + b, .w = c - a, .h = d - b };
         } else p.snapRect(in_view);
 
+        // A large one in bands of rows, which threads draw at once: each on
+        // whole device pixels, so no seams show, which they would scaled.
+        const rows = @round(shown.h * p.c.scale);
+        const most: f32 = @floatFromInt(@max(band_pixels, 64 * s.path.len));
+        const bands: f32 = if (p.rough) 1 else @floor(std.math.clamp(rows * shown.w * p.c.scale / most, 1, @min(rows, 16)));
+        var i: f32 = 0;
+        while (i < bands) : (i += 1) {
+            const top = if (p.rough) 0 else @floor(rows * i / bands) / p.c.scale;
+            const end = if (p.rough) shown.h else @floor(rows * (i + 1) / bands) / p.c.scale;
+            p.vectorPart(s, sb, .{ .x = shown.x, .y = shown.y + top, .w = shown.w, .h = end - top }, fill, stroke, shadowed);
+        }
+    }
+
+    /// The part of a vector, whose box is at `sb`, that is in `shown`.
+    fn vectorPart(p: *Painter, s: *const document.Shape, sb: ui.Rect, shown: ui.Rect, fill: bool, stroke: bool, shadowed: bool) void {
+        const z = p.view.zoom;
         const view: [4]f32 = .{ shown.x - sb.x, shown.y - sb.y, shown.w, shown.h };
         // Found by what it draws, so it is written only when that changes.
         var h: std.hash.Wyhash = .init(0);
@@ -1090,10 +1192,41 @@ const Painter = struct {
             p.cache.vectors.put(a, hash, text) catch {};
             break :made text;
         };
-        const key = p.c.print("kann-was-vector-{x}", .{hash});
+        p.drawing(hash, svg_text, shown, s.opacity);
+    }
+
+    fn takesRoom(p: *Painter, key: u64, w: f32, h: f32) void {
+        p.room.put(p.c.alloc(), key, (w + 1) * (h + 1)) catch {};
+    }
+
+    /// Has NanoUI make its atlas large enough for what this frame shows, when
+    /// that has nothing in it yet: it would double it as it fills, clearing it
+    /// and packing it again each time. It packs one again rather than double
+    /// it while what is drawn takes at most half.
+    fn makeRoom(p: *const Painter) void {
+        const images = &p.c.text.images;
+        if (images.entries.count() > 0) return;
+        var sum: f32 = 0;
+        for (p.room.values()) |one| sum += one;
+        const side = std.mem.alignForward(u32, @intFromFloat(@ceil(@sqrt(2 * sum))), 256);
+        images.side = std.math.clamp(side, images.side, @max(images.side, images.atlasLimit()));
+    }
+
+    /// Shows the SVG document `text`, which `hash` tells from others, over
+    /// `shown`: as `ui.svg` does, but those NanoUI doesn't have yet are drawn
+    /// together once the frame has all it shows (`Drawing.make`).
+    fn drawing(p: *Painter, hash: u64, text: []const u8, shown: ui.Rect, opacity: f32) void {
+        const one: Drawing = .{
+            .text = text,
+            .width = @intFromFloat(@max(1, @round(shown.w * p.c.scale))),
+            .height = @intFromFloat(@max(1, @round(shown.h * p.c.scale))),
+        };
+        const key = std.hash.Wyhash.hash(hash, std.mem.asBytes(&[2]u32{ one.width, one.height }));
+        p.takesRoom(key, @floatFromInt(one.width), @floatFromInt(one.height));
+        if (!p.c.text.images.decoded.contains(.{ .key = key, .side = 0 })) p.missing.put(p.c.alloc(), key, one) catch return;
         const holder = p.place(shown.x, shown.y);
         defer holder.end();
-        _ = ui.svg(p.c, .{ .key = key, .bytes = svg_text, .width = shown.w, .height = shown.h, .opacity = std.math.clamp(s.opacity, 0, 1) });
+        _ = p.c.leaf(.{ .width = .{ .px = shown.w }, .height = .{ .px = shown.h } }, .{ .image = .{ .key = key, .source = .{ .encoded = text }, .opacity = std.math.clamp(opacity, 0, 1), .snap = true } }, null);
     }
 
     /// An ellipse filling `r`, its stroke inside it as a rectangle's is.
@@ -1839,6 +1972,35 @@ test "a vector's sharp corner reaches past its box to its tip" {
     defer shot.deinit(gpa);
     try testing.expect(near(pixel(shot, t.scale, 100, 48), 0x000000));
     try testing.expect(near(pixel(shot, t.scale, 100, 42), 0xFFFFFF));
+}
+
+test "a large vector, drawn in bands, is as if drawn whole at any display scale" {
+    const gpa = testing.allocator;
+    const card = "M0 .2C0 .1 .1 0 .2 0L.7 .1C.9 .15 1 .2 1 .4L1 1L.6 .8L0 1Z";
+    for ([_]f32{ 1, 1.5 }) |scale| {
+        var shots: [2]@typeInfo(@typeInfo(@TypeOf(ui.Tester.render)).@"fn".return_type.?).error_union.payload = undefined;
+        // Spaces draw nothing, but make a path too long to read once a band.
+        for ([_][]const u8{ card, card ++ @as([100_000]u8, @splat(' ')) }, &shots, 0..) |d, *shot, i| {
+            errdefer for (shots[0..i]) |one| one.deinit(gpa);
+            var doc = document.Document.init(gpa);
+            defer doc.deinit();
+            doc.width = 500;
+            doc.height = 500;
+            _ = try doc.insert(.{ .id = 0, .kind = .vector, .name = "", .x = 31, .y = 27, .w = 300, .h = 290, .path = d, .fill = .{ .r = 200, .g = 60, .b = 20, .a = 128 }, .stroke = .hex(0x102030), .stroke_width = 5, .shadow = .hex(0x000000), .shadow_y = 8, .shadow_blur = 12, .opacity = 0.7 });
+            var s: Scene = .{ .doc = &doc, .cam = .{ .zoom = 1.37, .pan = .{ .x = 3.3, .y = 7.9 } } };
+            defer s.cache.deinit();
+            var t: ui.Tester = undefined;
+            try t.init(gpa, .init(&s, Scene.view), .{ .width = 520, .height = 500, .scale = scale });
+            defer t.deinit();
+            t.settle(0.1);
+            // The large one is in several drawings.
+            try testing.expectEqual(i == 0, t.ctx.text.images.entries.count() > 1);
+            shot.* = try t.render(gpa);
+        }
+        defer for (shots) |one| one.deinit(gpa);
+        // Up to how exactly an SVG document says where a band starts.
+        for (shots[0].bytes, shots[1].bytes) |a, b| try testing.expect(@abs(@as(i16, a) - b) <= 2);
+    }
 }
 
 test "a frame's backdrop blur blurs what lies under it, and only there, fading as its fill does" {
