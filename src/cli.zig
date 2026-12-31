@@ -9,6 +9,7 @@ const document = @import("document.zig");
 const Document = document.Document;
 const export_mod = @import("export.zig");
 const log = @import("log.zig");
+const mcp_read = @import("mcp_read.zig");
 const source = @import("source.zig");
 const terminal = @import("terminal.zig");
 
@@ -17,13 +18,13 @@ pub const std_options: std.Options = .{ .logFn = log.logFn };
 
 const usage =
     \\Usage: kann-was-cli terminal DESIGN [PAGE] [OPTIONS]
-    \\       kann-was-cli export DESIGN [PAGE] FILE [--scale N]
+    \\       kann-was-cli export DESIGN [PAGE] FILE [--frame PATH] [--scale N]
     \\       kann-was-cli --list-frames DESIGN [PAGE]
     \\
     \\  terminal           draw a page of the design in the terminal;
     \\                     kann-was-cli terminal --help lists the options
-    \\  export             write a page of the design to FILE, as SVG or PNG;
-    \\                     kann-was-cli export --help says more
+    \\  export             write a page of the design, or a frame on it, to FILE,
+    \\                     as SVG or PNG; kann-was-cli export --help says more
     \\  --list-frames      print the path of every frame on the page, one a line;
     \\                     without PAGE, those of every page under its title
     \\
@@ -108,6 +109,21 @@ pub fn pageTitled(doc: *const Document, title: []const u8) ?usize {
     return null;
 }
 
+pub fn unknownFrame(io: Io, app: *App, path: []const u8) noreturn {
+    var buf: [256]u8 = undefined;
+    var w = Io.File.stderr().writerStreaming(io, &buf);
+    w.interface.print("kann-was-cli: the page \"{s}\" has no frame \"{s}\". Its frames:\n", .{ app.doc.pageName(app.doc.page), path }) catch {};
+    writeFrames(&w.interface, app, "  ") catch {};
+    w.interface.flush() catch {};
+    std.process.exit(1);
+}
+
+/// The frame at `path` on the page shown.
+pub fn frameAt(app: *App, path: []const u8) ?document.Id {
+    const s = app.doc.find(mcp_read.findPath(app.source, path) orelse return null) orelse return null;
+    return if (s.kind == .rect) s.id else null;
+}
+
 /// Writes the path of each frame on the page shown on a line of its own,
 /// after `indent`.
 pub fn writeFrames(w: *Io.Writer, app: *App, indent: []const u8) Io.Writer.Error!void {
@@ -118,7 +134,7 @@ pub fn writeFrames(w: *Io.Writer, app: *App, indent: []const u8) Io.Writer.Error
     };
 }
 
-/// Writes the path that `terminal --frame` finds `s` by.
+/// Writes the path `frameAt` finds `s` by.
 fn writePath(w: *Io.Writer, app: *App, s: document.Shape) Io.Writer.Error!void {
     if (s.parent) |id| if (app.doc.find(id)) |parent| {
         try writePath(w, app, parent.*);

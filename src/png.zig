@@ -24,6 +24,8 @@ pub const Picture = struct {
     rgba: []u8,
     width: usize,
     height: usize,
+    /// What it shows of the design, in design units.
+    view: canvas.Rect,
 
     pub fn deinit(p: Picture, gpa: Allocator) void {
         gpa.free(p.rgba);
@@ -62,7 +64,8 @@ pub fn render(gpa: Allocator, doc: *const Document, id: ?document.Id, pixels: f3
     defer white.deinit(gpa);
 
     // The box in pixels, then as much around a layer's as was drawn on.
-    var x0, var y0, var x1, var y1 = frame.edges(black.width, black.height);
+    const left, const top, const right, const bottom = frame.edges(black.width, black.height);
+    var x0, var y0, var x1, var y1 = .{ left, top, right, bottom };
     if (id != null) for (0..black.height) |py| for (0..black.width) |px| {
         if (alphaAt(black, white, px, py) == 0) continue;
         x0 = @min(x0, px);
@@ -71,7 +74,20 @@ pub fn render(gpa: Allocator, doc: *const Document, id: ?document.Id, pixels: f3
         y1 = @max(y1, py + 1);
     };
 
-    const out: Picture = .{ .rgba = try gpa.alloc(u8, (x1 - x0) * (y1 - y0) * 4), .width = x1 - x0, .height = y1 - y0 };
+    const out: Picture = .{
+        .rgba = try gpa.alloc(u8, (x1 - x0) * (y1 - y0) * 4),
+        .width = x1 - x0,
+        .height = y1 - y0,
+        // The box's own edges, which may lie within a pixel, where nothing
+        // is drawn past them.
+        .view = .fromPoints(.{
+            .x = if (x0 < left) frame.view.x + @as(f32, @floatFromInt(x0)) / frame.scale else box.x,
+            .y = if (y0 < top) frame.view.y + @as(f32, @floatFromInt(y0)) / frame.scale else box.y,
+        }, .{
+            .x = if (x1 > right) frame.view.x + @as(f32, @floatFromInt(x1)) / frame.scale else box.x + box.w,
+            .y = if (y1 > bottom) frame.view.y + @as(f32, @floatFromInt(y1)) / frame.scale else box.y + box.h,
+        }),
+    };
     for (0..out.height) |py| for (0..out.width) |px| {
         const a = alphaAt(black, white, x0 + px, y0 + py);
         const color = black.bytes[((y0 + py) * black.width + x0 + px) * 4 ..][0..3];

@@ -16,13 +16,12 @@ const ui = @import("nanoui").ui;
 const App = @import("app.zig").App;
 const cli = @import("cli.zig");
 const fatal = cli.fatal;
+const frameAt = cli.frameAt;
 const pageTitled = cli.pageTitled;
-const document = @import("document.zig");
 const canvas = @import("canvas.zig");
 const render = @import("render.zig");
 const log = @import("log.zig");
 const mcp_desktop = @import("mcp_desktop.zig");
-const mcp_read = @import("mcp_read.zig");
 const rex_block = @import("rex_block.zig");
 
 const usage =
@@ -88,7 +87,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer state.deinit();
     const files = load(&state, opts.design) orelse std.process.exit(1);
     if (opts.page) |title| state.showPage(pageTitled(&state.doc, title) orelse cli.unknownPage(io, &state.doc, title));
-    if (opts.frame) |path| if (frameAt(&state, path) == null) unknownFrame(io, &state, path);
+    if (opts.frame) |path| if (frameAt(&state, path) == null) cli.unknownFrame(io, &state, path);
     if (opts.split) |direction| return openSplit(init, opts, direction);
 
     const file = Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .read_write }) catch
@@ -171,21 +170,6 @@ fn parse(args: []const [:0]const u8) ?Options {
     }
     if (size != null and split == null) return null;
     return .{ .design = design orelse return null, .page = page, .frame = frame, .width = width, .watch = watching, .mcp = mcp, .split = split, .size = size };
-}
-
-fn unknownFrame(io: Io, app: *App, path: []const u8) noreturn {
-    var buf: [256]u8 = undefined;
-    var w = Io.File.stderr().writerStreaming(io, &buf);
-    w.interface.print("kann-was-cli: the page \"{s}\" has no frame \"{s}\". Its frames:\n", .{ app.doc.pageName(app.doc.page), path }) catch {};
-    cli.writeFrames(&w.interface, app, "  ") catch {};
-    w.interface.flush() catch {};
-    std.process.exit(1);
-}
-
-/// The frame at `path` on the page shown.
-fn frameAt(app: *App, path: []const u8) ?document.Id {
-    const s = app.doc.find(mcp_read.findPath(app.source, path) orelse return null) orelse return null;
-    return if (s.kind == .rect) s.id else null;
 }
 
 // ---- a split -------------------------------------------------------------

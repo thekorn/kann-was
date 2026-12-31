@@ -30,18 +30,23 @@ In Rex, `--split right`, `left`, `down` or `up` watches the page in a new pane o
 
 The picture travels inside the terminal's own output, so it also shows over SSH. tmux doesn't pass it on, and there `kann-was-cli terminal` says that the terminal doesn't support the protocol. It doesn't run on Windows yet.
 
-## Write a page to an SVG or PNG file
+## Write a page or frame to an SVG or PNG file
 
-`kann-was-cli export` writes a page to a file instead of drawing it in the terminal. The file comes last, its name picks the format, and a file already there is replaced:
+`kann-was-cli export` writes a page, or one frame on it, to a file instead of drawing it in the terminal. The file comes last, its name picks the format, and a file already there is replaced:
 
 ```sh
 just cli export examples/pages.kw sign-in.png            # the first page
 just cli export examples/pages.kw Welcome welcome.svg    # the page with that title
 just cli export examples/pages.kw sign-in.png --scale 3  # 3 pixels for each design unit
+just cli export examples/components.kw actions.svg --frame card/actions   # one frame, by itself
 kann-was-cli export design.kw design.png                 # where the Nix package is installed
 ```
 
-The picture holds what is on the artboard, cut at its edges, and is transparent where the artboard has no background. A PNG gets 2 pixels for each design unit, or 1 or 3 with `--scale`, and is drawn as on the canvas in the same fonts. A page too large for a picture of 16,384 pixels a side or 64 megapixels gets fewer; the command prints the size it wrote. An SVG is the same file as Export SVG in the editor writes. Export needs no window and no terminal, so it works in scripts and over SSH, but not on Windows yet.
+The picture of a page holds what is on the artboard, cut at its edges, and is transparent where the artboard has no background. A PNG gets 2 pixels for each design unit, or 1 or 3 with `--scale`, and is drawn as on the canvas in the same fonts. A picture that would pass 16,384 pixels a side or 64 megapixels gets fewer; the command prints the size it wrote. The SVG of a page is the same file as Export SVG in the editor writes.
+
+`--frame` takes the same paths as `terminal --frame`, but writes the frame by itself on a transparent ground, as [the editor exports a layer](editor.md#exporting-a-layer-as-png): without the artboard and what is under and over the frame, and with a shadow or a child that reaches past its edges.
+
+Export needs no window and no terminal, so it works in scripts and over SSH, but not on Windows yet.
 
 ## As a block of its own in Rex
 
