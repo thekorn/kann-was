@@ -13,8 +13,8 @@
   # tree-sitter, with Node for grammar.js, generates and tests the grammar in
   # tree-sitter-kannwas. pnpm installs the workspace packages, video/ and
   # webpage/, and the oxlint and oxfmt that check them. git-lfs stores the
-  # videos in video/.
-  packages = [ pkgs.codebook pkgs.just pkgs.python3 pkgs.tree-sitter pkgs.nodejs pkgs.pnpm pkgs.git-lfs ];
+  # videos in video/, and ffmpeg cuts one of them for the website.
+  packages = [ pkgs.codebook pkgs.just pkgs.python3 pkgs.tree-sitter pkgs.nodejs pkgs.pnpm pkgs.git-lfs pkgs.ffmpeg-headless ];
 
   # On Linux, NanoUI loads these with dlopen when the window opens, as in
   # nix/package.nix. `just run-app` puts them on LD_LIBRARY_PATH for the editor

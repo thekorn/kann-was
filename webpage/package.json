@@ -3,8 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "astro dev",
-    "build": "astro build",
+    "film": "mkdir -p public/rex && ffmpeg -y -v error -i ../video/kann-was-rex.mp4 -c copy -f hls -hls_time 6 -hls_playlist_type vod -hls_segment_type fmp4 -hls_segment_filename 'public/rex/%d.m4s' public/rex/film.m3u8",
+    "dev": "pnpm film && astro dev",
+    "build": "pnpm film && astro build",
     "preview": "astro preview"
   },
   "dependencies": {

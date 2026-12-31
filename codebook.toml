@@ -65,6 +65,7 @@ words = [
     "fileset",
     "fixup",
     "flate",
+    "fmp",
     "fontsource",
     "forkpty",
     "fqx",
@@ -81,6 +82,7 @@ words = [
     "gsap",
     "guids",
     "highp",
+    "hls",
     "iconutil",
     "iend",
     "ihdr",
@@ -159,6 +161,7 @@ words = [
     "undoable",
     "vao",
     "varints",
+    "vod",
     "wasip",
     "webgl",
     "wght",
@@ -193,6 +196,8 @@ ignore_paths = [
     "examples/Boarding Pass.kw",
     # Videos, or their Git LFS pointers with a hash, when LFS has not fetched them
     "**/*.mp4",
+    # The film as `pnpm film` cuts it for the website
+    "webpage/public/rex/*",
     "pnpm-lock.yaml",
     # Excalidraw drawings, with their fonts and scene encoded inside
     "docs/diagrams/*.excalidraw.svg",
