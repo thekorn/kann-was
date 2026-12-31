@@ -27,7 +27,8 @@
 // left, center or right in it), rasterized by the browser into a texture
 // and drawn between the shape layers in document order, as vectors are.
 // Pictures are textures too, decoded once and drawn when they are ready.
-// Shadows, gradients and backdrop blur aren't drawn.
+// Shadows of boxes and ellipses, and gradients, are worked out per pixel; a
+// vector's shadow is rasterized as the vector is. Backdrop blur isn't drawn.
 
 const theme = {
   accent: [0x3b, 0x82, 0xf6, 255],
@@ -52,6 +53,7 @@ const shadowSigma = 8;
 const KIND_BOX = 0;
 const KIND_ELLIPSE = 1;
 const KIND_SHADOW = 2;
+const KIND_ELLIPSE_SHADOW = 3;
 
 // Distances, and how much of a pixel at `pos` the frames around a shape let
 // show: u_clip in CSS pixels, no wider than 0 for none.
@@ -84,7 +86,7 @@ float clipped(vec2 pos) {
 `;
 
 const shapeVS = `#version 300 es
-// One quad per instance: a box, ellipse or shadow in CSS pixels.
+// One quad per instance: a box, ellipse or the shadow of one in CSS pixels.
 layout(location = 0) in vec2 a_corner;
 layout(location = 1) in vec4 a_rect;
 layout(location = 2) in vec4 a_fill;
@@ -105,7 +107,7 @@ flat out vec4 v_fade;
 void main() {
   vec2 half_size = a_rect.zw * 0.5;
   // Room for the antialiased edge, or for the blur around a shadow.
-  float grow = a_params.z == 2.0 ? 3.0 * a_params.w : 1.0 / u_dpr;
+  float grow = a_params.z >= 2.0 ? 3.0 * a_params.w : 1.0 / u_dpr;
   vec2 local = (a_corner * 2.0 - 1.0) * (half_size + grow);
   vec2 pos = a_rect.xy + half_size + local;
   gl_Position = vec4(pos.x / u_size.x * 2.0 - 1.0, 1.0 - pos.y / u_size.y * 2.0, 0.0, 1.0);
@@ -136,11 +138,34 @@ vec2 erf2(vec2 x) {
   return s - s / (x * x);
 }
 
-// A box's coverage blurred by a Gaussian, exact for square corners.
-float shadow_alpha(vec2 p, vec2 h, float sigma) {
-  vec4 e = vec4(erf2((p.x + vec2(h.x, -h.x)) * (sqrt(0.5) / sigma)),
-                erf2((p.y + vec2(h.y, -h.y)) * (sqrt(0.5) / sigma)));
-  return 0.25 * (e.x - e.y) * (e.z - e.w);
+// How much of the span from -h to h a Gaussian around p covers.
+float blurred(float p, float h, float sigma) {
+  vec2 e = erf2((p + vec2(h, -h)) * (sqrt(0.5) / sigma));
+  return 0.5 * (e.x - e.y);
+}
+
+// A box's or ellipse's coverage blurred by a Gaussian: exact for square
+// corners, else summed over rows, each as wide as the shape is there.
+float shadow_alpha(vec2 p, vec2 h, float radius, bool ellipse, float sigma) {
+  // Clear of the corners' rows a rounded box blurs as a square one does.
+  if (!ellipse && (radius <= 0.0 || abs(p.y) + 3.0 * sigma < h.y - radius)) return blurred(p.x, h.x, sigma) * blurred(p.y, h.y, sigma);
+  const int rows = 24;
+  float from = max(p.y - 3.0 * sigma, -h.y);
+  float to = min(p.y + 3.0 * sigma, h.y);
+  if (to <= from) return 0.0;
+  float row = (to - from) / float(rows);
+  float sum = 0.0;
+  for (int i = 0; i < rows; i++) {
+    float y = from + (float(i) + 0.5) * row;
+    float half_width;
+    if (ellipse) half_width = h.x * sqrt(max(1.0 - y * y / (h.y * h.y), 0.0));
+    else {
+      float into = max(abs(y) - h.y + radius, 0.0);
+      half_width = h.x - radius + sqrt(max(radius * radius - into * into, 0.0));
+    }
+    sum += blurred(p.x, half_width, sigma) * blurred(p.y - y, 0.5 * row, sigma);
+  }
+  return sum;
 }
 
 // The fill's opacity at t across an axis whose ends fade over a and b,
@@ -155,9 +180,10 @@ float fade(float t, float a, float b) {
 
 void main() {
   float kind = v_params.z;
-  if (kind == 2.0) {
-    float a = shadow_alpha(v_p, v_half, max(v_params.w, 0.25)) * v_fill.a;
-    frag = vec4(v_fill.rgb * a, a);
+  if (kind >= 2.0) {
+    // At least as soft as an antialiased edge.
+    float a = shadow_alpha(v_p, v_half, v_params.y, kind == 3.0, max(v_params.w, 0.3 / u_dpr)) * v_fill.a;
+    frag = vec4(v_fill.rgb * a, a) * clipped(v_pos);
     return;
   }
   float d = kind == 1.0 ? ellipse_sdf(v_p, v_half) : box_sdf(v_p, v_half, v_params.y);
@@ -179,37 +205,59 @@ void main() {
 
 const textureVS = `#version 300 es
 // A texture in a box: text and vectors on whole device pixels, a picture cut
-// to its shape. u_part is the part of the texture it shows (x0, y0, x1, y1).
+// to its shape. u_part is the part of the texture it shows (x0, y0, x1, y1),
+// or for a gradient the shape's box in document units.
 layout(location = 0) in vec2 a_corner;
 uniform vec4 u_rect;
 uniform vec4 u_part;
 uniform vec2 u_size;
 out vec2 v_uv;
-out vec2 v_p;
 out vec2 v_pos;
 void main() {
   v_pos = u_rect.xy + a_corner * u_rect.zw;
   gl_Position = vec4(v_pos.x / u_size.x * 2.0 - 1.0, 1.0 - v_pos.y / u_size.y * 2.0, 0.0, 1.0);
   v_uv = mix(u_part.xy, u_part.zw, a_corner);
-  v_p = (a_corner - 0.5) * u_rect.zw;
 }`;
 
 const textureFS = `#version 300 es
 precision highp float;
 in vec2 v_uv;
-in vec2 v_p;
 in vec2 v_pos;
 uniform vec4 u_rect;
 uniform sampler2D u_tex;
 uniform float u_opacity;
+// The shape the box is cut to: its own box, corners and kind.
+uniform vec4 u_cut;
 uniform float u_radius;
 uniform bool u_ellipse;
+// A gradient's line (x1, y1, x2, y2) or ellipse (cx, cy, rx, ry), and how
+// many stops the texture holds: a color, not premultiplied, over a position.
+uniform int u_stops;
+uniform bool u_radial;
+uniform vec4 u_axis;
 out vec4 frag;
 ${commonFS}
+vec4 gradient(vec2 p) {
+  vec2 along = u_axis.zw - u_axis.xy;
+  float t = u_radial ? length((p - u_axis.xy) / u_axis.zw) : dot(p - u_axis.xy, along) / max(dot(along, along), 1e-9);
+  vec4 c = texelFetch(u_tex, ivec2(0, 0), 0);
+  float at = texelFetch(u_tex, ivec2(0, 1), 0).r;
+  for (int i = 1; i < u_stops && t >= at; i++) {
+    vec4 next = texelFetch(u_tex, ivec2(i, 0), 0);
+    float to = texelFetch(u_tex, ivec2(i, 1), 0).r;
+    c = t < to ? mix(c, next, (t - at) / (to - at)) : next;
+    at = to;
+  }
+  return vec4(c.rgb * c.a, c.a);
+}
+
 void main() {
   vec2 h = u_rect.zw * 0.5;
-  float d = u_ellipse ? ellipse_sdf(v_p, h) : box_sdf(v_p, h, u_radius);
-  frag = texture(u_tex, v_uv) * u_opacity * clamp(0.5 - d * u_dpr, 0.0, 1.0) * clipped(v_pos);
+  vec2 cut = u_cut.zw * 0.5;
+  vec2 p = v_pos - u_cut.xy - cut;
+  float d = max(box_sdf(v_pos - u_rect.xy - h, h, 0.0), u_ellipse ? ellipse_sdf(p, cut) : box_sdf(p, cut, u_radius));
+  vec4 c = u_stops > 0 ? gradient(v_uv) : texture(u_tex, v_uv);
+  frag = c * u_opacity * clamp(0.5 - d * u_dpr, 0.0, 1.0) * clipped(v_pos);
 }`;
 
 // Floats per shape instance: rect 4, fill 4, border 4, params 4, fade 4.
@@ -223,7 +271,9 @@ export function createRenderer(canvas, imageOf) {
   const shapeProg = program(gl, shapeVS, shapeFS);
   const textureProg = program(gl, textureVS, textureFS);
   const uShape = uniforms(gl, shapeProg, ["u_size", "u_dpr", "u_clip", "u_clip_radius"]);
-  const uTexture = uniforms(gl, textureProg, ["u_rect", "u_part", "u_size", "u_dpr", "u_tex", "u_opacity", "u_radius", "u_ellipse", "u_clip", "u_clip_radius"]);
+  const uTexture = uniforms(gl, textureProg, ["u_rect", "u_part", "u_size", "u_dpr", "u_tex", "u_opacity", "u_cut", "u_radius", "u_ellipse", "u_stops", "u_radial", "u_axis", "u_clip", "u_clip_radius"]);
+
+  const maxSide = gl.getParameter(gl.MAX_TEXTURE_SIZE);
 
   const cornerBuf = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuf);
@@ -251,6 +301,15 @@ export function createRenderer(canvas, imageOf) {
   const measure = document.createElement("canvas").getContext("2d");
   const raster = document.createElement("canvas");
   const rasterCtx = raster.getContext("2d", { willReadFrequently: false });
+  // What casts a vector's shadow, in one color.
+  const cast = document.createElement("canvas");
+  const castCtx = cast.getContext("2d");
+
+  // The stops of the gradient being drawn.
+  const stopsTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, stopsTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
 
   // Textures of text and vectors by what they show; the ones a frame doesn't
   // use are freed.
@@ -338,7 +397,7 @@ export function createRenderer(canvas, imageOf) {
     const ellipse = (r, fill, border, bw, fade) =>
       push(r.x, r.y, r.w, r.h, fill, bw > 0 ? border : CLEAR, bw, 0, KIND_ELLIPSE, 0, fade);
 
-    const texture = (tex, r, { part = [0, 0, 1, 1], opacity = 1, radius = 0, ellipse = false } = {}) => {
+    const texture = (tex, r, { part = [0, 0, 1, 1], opacity = 1, cut = r, radius = 0, ellipse = false, gradient = null } = {}) => {
       flush();
       gl.useProgram(textureProg);
       gl.uniform2f(uTexture.u_size, w, h);
@@ -347,13 +406,29 @@ export function createRenderer(canvas, imageOf) {
       gl.uniform4f(uTexture.u_rect, r.x, r.y, r.w, r.h);
       gl.uniform4f(uTexture.u_part, ...part);
       gl.uniform1f(uTexture.u_opacity, opacity);
+      gl.uniform4f(uTexture.u_cut, cut.x, cut.y, cut.w, cut.h);
       gl.uniform1f(uTexture.u_radius, radius);
       gl.uniform1i(uTexture.u_ellipse, ellipse ? 1 : 0);
+      gl.uniform1i(uTexture.u_stops, gradient ? gradient.stops.length : 0);
+      if (gradient) {
+        const g = gradient;
+        gl.uniform1i(uTexture.u_radial, g.radial ? 1 : 0);
+        gl.uniform4f(uTexture.u_axis, ...(g.radial ? [g.cx, g.cy, g.rx, g.ry] : [g.x1, g.y1, g.x2, g.y2]));
+      }
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.uniform1i(uTexture.u_tex, 0);
       gl.bindVertexArray(textureVao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    };
+    // The gradients of `s` over its box `r`, `cut` to its shape.
+    const gradients = (s, r, cut) => {
+      for (const g of s.gradients) {
+        const colors = g.stops.flatMap(({ color: c }) => [c.r / 255, c.g / 255, c.b / 255, c.a / 255]);
+        gl.bindTexture(gl.TEXTURE_2D, stopsTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, g.stops.length, 2, 0, gl.RGBA, gl.FLOAT, new Float32Array([...colors, ...g.stops.flatMap((stop) => [stop.at, 0, 0, 0])]));
+        texture(stopsTex, r, { ...cut, part: [0, 0, s.w, s.h], opacity: clamp01(s.opacity), gradient: g });
+      }
     };
 
     const used = new Set();
@@ -383,7 +458,9 @@ export function createRenderer(canvas, imageOf) {
       if (s.visible === false || s.shown === false) continue;
       setClip(s.clip ?? null);
       if (s.kind === "vector") {
-        drawRaster(vectorRaster(s, p, w, h), clamp01(s.opacity));
+        const { shadow, body } = vectorRasters(s, p, w, h);
+        drawRaster(shadow, color(s.shadow, s.opacity)[3]);
+        drawRaster(body, clamp01(s.opacity));
         continue;
       }
       if (s.kind === "text") {
@@ -394,21 +471,33 @@ export function createRenderer(canvas, imageOf) {
       const fill = color(s.fill, s.opacity);
       const bw = p.strokeWidth(s, r);
       const picture = s.image && pictureOf(s);
-      if (fill[3] === 0 && bw === 0 && !picture?.tex) continue;
       const stroke = color(s.stroke, s.opacity);
-      const radius = Math.min((s.cornerRadius || 0) * p.zoom, Math.min(r.w, r.h) / 2);
+      const round = s.kind === "ellipse";
+      const radius = round ? 0 : Math.min((s.cornerRadius || 0) * p.zoom, Math.min(r.w, r.h) / 2);
       const shape = (f, b, width) => {
-        if (s.kind === "ellipse") ellipse(r, f, b, width, s.fade);
+        if (round) ellipse(r, f, b, width, s.fade);
         else quad(r, f, b, width, radius, s.fade);
       };
-      if (picture?.tex) {
-        // The fill, the picture over it, then the stroke above both.
+      // The shadow of the whole shape, whatever its fill.
+      const shade = color(s.shadow, s.opacity);
+      if (shade[3] > 0) {
+        const at = { ...r, x: r.x + s.shadowX * p.zoom, y: r.y + s.shadowY * p.zoom };
+        const sigma = (s.shadowBlur * p.zoom) / 2;
+        if (sigma > 0) push(at.x, at.y, at.w, at.h, shade, CLEAR, 0, radius, round ? KIND_ELLIPSE_SHADOW : KIND_SHADOW, sigma);
+        else if (round) ellipse(at, shade, CLEAR, 0);
+        else quad(at, shade, CLEAR, 0, radius);
+      }
+      if (picture?.tex || s.gradients.length > 0) {
+        // The fill, the gradients and picture over it, the stroke above all.
         if (fill[3] > 0) shape(fill, CLEAR, 0);
-        const fit = fitPicture(s.imageFit, picture, r);
-        const cut = s.imageFit !== "contain";
-        texture(picture.tex, fit.box, { part: fit.part, opacity: clamp01(s.opacity), radius: cut ? radius : 0, ellipse: cut && s.kind === "ellipse" });
+        const cut = { cut: r, radius, ellipse: round };
+        gradients(s, r, cut);
+        if (picture?.tex) {
+          const fit = fitPicture(s.imageFit, picture, r);
+          texture(picture.tex, fit.box, { ...cut, part: fit.part, opacity: clamp01(s.opacity) });
+        }
         if (bw > 0) shape(CLEAR, stroke, bw);
-      } else shape(fill, stroke, bw);
+      } else if (fill[3] > 0 || bw > 0) shape(fill, stroke, bw);
     }
     setClip(null);
     flush();
@@ -464,7 +553,7 @@ export function createRenderer(canvas, imageOf) {
       picture.h = image.naturalHeight;
       picture.tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, picture.tex);
-      upload(atMost(image, gl.getParameter(gl.MAX_TEXTURE_SIZE)));
+      upload(atMost(image, maxSide));
       // Smaller copies, for a picture shown smaller than it is.
       gl.generateMipmap(gl.TEXTURE_2D);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
@@ -500,27 +589,22 @@ export function createRenderer(canvas, imageOf) {
     return { ...t, x, y };
   }
 
-  // A vector's path in its box, clipped to the canvas, without its opacity.
-  function vectorRaster(s, p, w, h) {
+  // A vector's path in its box and its shadow, or null for one there isn't,
+  // both without their opacity.
+  function vectorRasters(s, p, w, h) {
     const seen = (c) => c && (c[3] ?? 255) > 0;
     const stroked = seen(s.stroke) && s.strokeWidth > 0;
-    if (!s.path || (!seen(s.fill) && !stroked)) return null;
+    if (!s.path || (!seen(s.fill) && !stroked)) return { shadow: null, body: null };
     const r = p.box(s);
     const [x, y, bw, bh] = [r.x, r.y, r.w, r.h].map((v) => Math.round(v * p.dpr));
     const unitPx = p.zoom * p.dpr;
     const line = stroked ? s.strokeWidth * unitPx : 0;
     // A miter reaches out four times half the line, as in SVG.
     const room = Math.ceil(2 * line) + 1;
-    const left = Math.max(0, x - room);
-    const top = Math.max(0, y - room);
-    const tw = Math.min(Math.round(w * p.dpr), x + bw + room) - left;
-    const th = Math.min(Math.round(h * p.dpr), y + bh + room) - top;
-    if (tw <= 0 || th <= 0) return null;
-    const fill = seen(s.fill) && colorCss(unit(s.fill));
-    const stroke = stroked && colorCss(unit(s.stroke));
     const dash = s.strokeDash > 0 && s.strokeGap > 0 ? [s.strokeDash * unitPx, s.strokeGap * unitPx] : [];
-    const key = JSON.stringify([s.path, x - left, y - top, bw, bh, tw, th, fill, stroke, line, dash, s.strokeRound]);
-    return rasterOf(key, left, top, tw, th, (ctx) => {
+    const look = [s.path, bw, bh, line, dash, s.strokeRound];
+    // Draws it into a canvas whose corner is at `left`, `top`.
+    const draw = (ctx, left, top, fill, stroke) => {
       const path = new Path2D();
       path.addPath(new Path2D(s.path), new DOMMatrix([bw, 0, 0, bh, x - left, y - top]));
       if (fill) {
@@ -536,7 +620,64 @@ export function createRenderer(canvas, imageOf) {
         ctx.lineJoin = s.strokeRound ? "round" : "miter";
         ctx.stroke(path);
       }
-    });
+    };
+    // Where the vector with `more` around it goes, moved by `dx`, `dy`: all of
+    // it, to keep while the view pans, or what shows of one much larger than
+    // the canvas.
+    const shown = (more, dx, dy) => {
+      let left = Math.floor(x - room - more + dx);
+      let top = Math.floor(y - room - more + dy);
+      let right = Math.ceil(x + bw + room + more + dx);
+      let bottom = Math.ceil(y + bh + room + more + dy);
+      const [cw, ch] = [Math.round(w * p.dpr), Math.round(h * p.dpr)];
+      if (right <= 0 || bottom <= 0 || left >= cw || top >= ch) return null;
+      if ((right - left) * (bottom - top) > 2 * cw * ch || Math.max(right - left, bottom - top) > maxSide) {
+        left = Math.max(0, left);
+        top = Math.max(0, top);
+        right = Math.min(cw, right);
+        bottom = Math.min(ch, bottom);
+      }
+      return { left, top, tw: right - left, th: bottom - top };
+    };
+
+    let shadow = null;
+    const blur = s.shadowBlur * unitPx;
+    const spread = Math.ceil(1.5 * blur);
+    const [dx, dy] = [s.shadowX * unitPx, s.shadowY * unitPx];
+    const under = seen(s.shadow) && shown(spread, dx, dy);
+    if (under) {
+      const { left, top, tw, th } = under;
+      // The part of the vector whose shadow reaches there.
+      const x0 = Math.max(x - room, Math.floor(left - dx) - spread);
+      const y0 = Math.max(y - room, Math.floor(top - dy) - spread);
+      const x1 = Math.min(x + bw + room, Math.ceil(left + tw - dx) + spread);
+      const y1 = Math.min(y + bh + room, Math.ceil(top + th - dy) + spread);
+      const tint = colorCss(unit(s.shadow.slice(0, 3)));
+      const key = JSON.stringify(["shadow", ...look, x - left, y - top, tw, th, tint, seen(s.fill), stroked, dx, dy, blur]);
+      if (x1 > x0 && y1 > y0) shadow = rasterOf(key, left, top, tw, th, (ctx) => {
+        cast.width = x1 - x0;
+        cast.height = y1 - y0;
+        draw(castCtx, x0, y0, seen(s.fill) && tint, stroked && tint);
+        // Drawn out of sight, so only its shadow shows.
+        const away = tw + cast.width;
+        ctx.shadowColor = tint;
+        ctx.shadowBlur = blur;
+        ctx.shadowOffsetX = dx + away;
+        ctx.shadowOffsetY = dy;
+        ctx.drawImage(cast, x0 - left - away, y0 - top);
+      });
+    }
+
+    let body = null;
+    const on = shown(0, 0, 0);
+    if (on) {
+      const { left, top, tw, th } = on;
+      const fill = seen(s.fill) && colorCss(unit(s.fill));
+      const stroke = stroked && colorCss(unit(s.stroke));
+      const key = JSON.stringify([...look, x - left, y - top, tw, th, fill, stroke]);
+      body = rasterOf(key, left, top, tw, th, (ctx) => draw(ctx, left, top, fill, stroke));
+    }
+    return { shadow, body };
   }
 
   // A texture with a text shape's lines, clipped to the canvas, its corner
@@ -592,6 +733,7 @@ export function createRenderer(canvas, imageOf) {
       for (const t of [...rasters.values(), ...pictures.values()]) if (t.tex) gl.deleteTexture(t.tex);
       rasters.clear();
       pictures.clear();
+      gl.deleteTexture(stopsTex);
       gl.deleteBuffer(cornerBuf);
       gl.deleteBuffer(instanceBuf);
       gl.deleteVertexArray(shapeVao);

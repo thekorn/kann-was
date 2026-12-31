@@ -17,6 +17,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const document = @import("document.zig");
+const gradient = @import("gradient.zig");
 const canvas = @import("canvas.zig");
 const storage = @import("storage.zig");
 const svg = @import("svg.zig");
@@ -581,6 +582,8 @@ pub const Editor = struct {
         defer e.gpa.free(shown);
         const clips = d.clips(e.gpa) catch return error.WriteFailed;
         defer e.gpa.free(clips);
+        var arena: std.heap.ArenaAllocator = .init(e.gpa);
+        defer arena.deinit();
         for (d.shapes.items, shown, clips) |s, show, clip| try j.write(.{
             .id = s.id,
             .kind = s.kind,
@@ -605,6 +608,16 @@ pub const Editor = struct {
             .image = if (s.image.len > 0) [2]usize{ e.designs, @intFromPtr(s.image.ptr) } else null,
             .imageFit = s.image_fit,
             .fade = [4]f32{ s.fade_top, s.fade_bottom, s.fade_left, s.fade_right },
+            // Bottom first, in units from the shape's top left; loading
+            // checks them, and one that fails draws nothing.
+            .gradients = gradient.parse(arena.allocator(), s.gradient, s.w, s.h) catch |err| switch (err) {
+                error.InvalidGradient => &.{},
+                error.OutOfMemory => return error.WriteFailed,
+            },
+            .shadow = rgba(s.shadow),
+            .shadowX = s.shadow_x,
+            .shadowY = s.shadow_y,
+            .shadowBlur = s.shadow_blur,
             .text = s.text,
             .fontSize = s.font_size,
             .lineHeight = s.line_height,
@@ -1878,7 +1891,7 @@ test "a layer exports alone, in a picture with room for what it draws past its b
     try testing.expectError(error.UnknownShape, e.exportLayer(9999, 1, &out.writer));
 }
 
-test "the state has a vector's path, what clips a shape, and which shapes share a picture" {
+test "the state has a vector's path, a shape's clip, gradients and shadow, and which shapes share a picture" {
     kwOpen(null);
     defer kwClose();
     _ = wasm.init();
@@ -1890,8 +1903,8 @@ test "the state has a vector's path, what clips a shape, and which shapes share 
         \\  left: 10, top: 20, width: 100, height: 50, corner-radius: 6, clip: true
         \\  one = frame {left: 5, top: 5, width: 200, height: 20, image: images.a, image-fit: .contain}
         \\}
-        \\two = frame {width: 20, height: 20, image: images.a}
-        \\three = frame {width: 20, height: 20, image: images.b}
+        \\two = frame {width: 20, height: 20, image: images.a, shadow: #11223344, shadow-x: 1, shadow-y: -2, shadow-blur: 3}
+        \\three = frame {width: 20, height: 40, image: images.b, gradient: "radial-gradient(circle 5 at 10% 25%, #FF0000, #0000FF80), linear-gradient(#000000, #FFFFFF 50%)"}
         \\tick = vector {width: 20, height: 20, path: "M0 0L1 1", stroke: #112233, stroke-width: 2, stroke-dash: 3, stroke-gap: 4, stroke-round: true}
         \\
     ;
@@ -1901,12 +1914,14 @@ test "the state has a vector's path, what clips a shape, and which shapes share 
             clip: ?struct { x: f32, y: f32, w: f32, h: f32, radius: f32 },
             image: ?[2]usize,
             path: ?[]const u8,
+            shadow: ?[4]u8,
+            gradients: []const gradient.Gradient,
         },
     };
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
     try testing.expectEqual(0, withString(wasm.load, .{ design.ptr, design.len }, "a.kw"));
     try testing.expect(wasm.state() > 0);
-    for ([_][]const u8{ "\"imageFit\":\"contain\"", "\"strokeDash\":3,", "\"strokeGap\":4,", "\"strokeRound\":true" }) |part| {
+    for ([_][]const u8{ "\"imageFit\":\"contain\"", "\"strokeDash\":3,", "\"strokeGap\":4,", "\"strokeRound\":true", "\"shadowX\":1,\"shadowY\":-2,\"shadowBlur\":3," }) |part| {
         try testing.expect(std.mem.find(u8, kwOut(), part) != null);
     }
     const first = try std.json.parseFromSlice(Seen, testing.allocator, kwOut(), options);
@@ -1919,6 +1934,17 @@ test "the state has a vector's path, what clips a shape, and which shapes share 
     try testing.expectEqual(null, crop.image);
     try testing.expectEqual(null, crop.path);
     try testing.expectEqualStrings("M0 0L1 1", tick.path.?);
+    try testing.expectEqual([4]u8{ 0x11, 0x22, 0x33, 0x44 }, two.shadow.?);
+    try testing.expectEqual(null, three.shadow);
+    // The one listed last is drawn first.
+    try testing.expectEqual(0, two.gradients.len);
+    try testing.expectEqual(2, three.gradients.len);
+    const under, const over = three.gradients[0..2].*;
+    try testing.expect(!under.radial and over.radial);
+    try testing.expectApproxEqAbs(40, under.y2, 0.001);
+    try testing.expectApproxEqAbs(0.5, under.stops[1].at, 0.001);
+    try testing.expectEqual(.{ 2, 10, 5, 5 }, .{ over.cx, over.cy, over.rx, over.ry });
+    try testing.expectEqual(document.Color{ .r = 0, .g = 0, .b = 255, .a = 128 }, over.stops[1].color);
 
     // Asking for a picture is no change.
     const revision = wasm.revision();

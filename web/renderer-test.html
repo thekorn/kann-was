@@ -31,7 +31,7 @@ const q = new URLSearchParams(location.search);
 const num = (k, d) => (q.has(k) ? Number(q.get(k)) : d);
 const rgba = (hex) => [0, 2, 4, 6].map((i) => parseInt(hex.slice(i, i + 2) || "ff", 16));
 
-const base = { stroke: null, strokeWidth: 0, opacity: 1, cornerRadius: 0, text: "", fontSize: 16, textAlign: "left", visible: true, locked: false };
+const base = { gradients: [], stroke: null, strokeWidth: 0, opacity: 1, cornerRadius: 0, text: "", fontSize: 16, textAlign: "left", visible: true, locked: false };
 const shapes = [
   { id: 1, kind: "rect", name: "Card", x: 80, y: 80, w: 1120, h: 640, fill: rgba("ffffff"), stroke: rgba("e4ded3ff"), strokeWidth: 1, cornerRadius: 32 },
   { id: 2, kind: "ellipse", name: "Halo", x: 700, y: 120, w: 440, h: 440, fill: null, stroke: rgba("ff6b4aff"), strokeWidth: 2, opacity: 0.4 },
