@@ -1423,8 +1423,9 @@ const icons = struct {
     const branch = head ++ "<circle cx='6' cy='5' r='2'/><circle cx='6' cy='19' r='2'/><circle cx='18' cy='7' r='2'/><path d='M6 7v10M18 9a7 7 0 0 1-7 7H6.5'/></svg>";
 };
 
-/// Returns the picture's width and height in pixels.
-fn writePng(io: std.Io, gpa: std.mem.Allocator, doc: *const Document, id: Id, scale: u8, path: []const u8) ![2]usize {
+/// Writes layer `id`, or the whole page without it, as the fonts laid it out
+/// last (`App.reflow`). Returns the picture's width and height in pixels.
+pub fn writePng(io: std.Io, gpa: std.mem.Allocator, doc: *const Document, id: ?Id, scale: u8, path: []const u8) ![2]usize {
     const picture = try png.render(gpa, doc, id, @floatFromInt(scale));
     defer picture.deinit(gpa);
     const bytes = try png.encode(gpa, picture);
@@ -1433,7 +1434,7 @@ fn writePng(io: std.Io, gpa: std.mem.Allocator, doc: *const Document, id: Id, sc
     return .{ picture.width, picture.height };
 }
 
-fn writeSvg(io: std.Io, gpa: std.mem.Allocator, doc: *const Document, path: []const u8) !void {
+pub fn writeSvg(io: std.Io, gpa: std.mem.Allocator, doc: *const Document, path: []const u8) !void {
     const bytes = try svg.allocPrint(gpa, doc);
     defer gpa.free(bytes);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });

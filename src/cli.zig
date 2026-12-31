@@ -1,11 +1,13 @@
 //! kann-was-cli: works with designs from the command line. `terminal` draws a
-//! page (terminal.zig), and `--list-frames` prints the paths of the frames.
+//! page (terminal.zig), `export` writes one to a file (export.zig), and
+//! `--list-frames` prints the paths of the frames.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const App = @import("app.zig").App;
 const document = @import("document.zig");
 const Document = document.Document;
+const export_mod = @import("export.zig");
 const log = @import("log.zig");
 const source = @import("source.zig");
 const terminal = @import("terminal.zig");
@@ -15,10 +17,13 @@ pub const std_options: std.Options = .{ .logFn = log.logFn };
 
 const usage =
     \\Usage: kann-was-cli terminal DESIGN [PAGE] [OPTIONS]
+    \\       kann-was-cli export DESIGN [PAGE] FILE [--scale N]
     \\       kann-was-cli --list-frames DESIGN [PAGE]
     \\
     \\  terminal           draw a page of the design in the terminal;
     \\                     kann-was-cli terminal --help lists the options
+    \\  export             write a page of the design to FILE, as SVG or PNG;
+    \\                     kann-was-cli export --help says more
     \\  --list-frames      print the path of every frame on the page, one a line;
     \\                     without PAGE, those of every page under its title
     \\
@@ -37,6 +42,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = (try init.minimal.args.toSlice(init.arena.allocator()))[1..];
     if (args.len > 0 and std.mem.eql(u8, args[0], "terminal")) return terminal.run(init, args[1..]);
+    if (args.len > 0 and std.mem.eql(u8, args[0], "export")) return export_mod.run(init, args[1..]);
     for (args) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h"))
         return Io.File.stdout().writeStreamingAll(io, usage);
     const opts = parse(args) orelse {

@@ -36,7 +36,7 @@ Select a component, or any other layer, click the arrow in the toolbar beside it
 
 The web editor exports the same way: the PNG downloads, drawn by the browser in its own fonts.
 
-The background is transparent: the artboard and the layers around it are left out, and a frame around the layer doesn't clip it. The picture is as large as the layer, and larger only where a shadow, a stroke or a child reaches past its box. A hidden layer exports as if it were shown, while hidden layers inside it stay out. A layer too large for a picture of 16,384 pixels a side or 64 megapixels gets fewer pixels per unit. The status bar names the size in pixels. Export SVG still exports the whole artboard.
+The background is transparent: the artboard and the layers around it are left out, and a frame around the layer doesn't clip it. The picture is as large as the layer, and larger only where a shadow, a stroke or a child reaches past its box. A hidden layer exports as if it were shown, while hidden layers inside it stay out. A layer too large for a picture of 16,384 pixels a side or 64 megapixels gets fewer pixels per unit. The status bar names the size in pixels. Export SVG still exports the whole artboard, and [`kann-was-cli export`](terminal.md#write-a-page-to-an-svg-or-png-file) writes a whole page as PNG or SVG.
 
 ## Importing Figma files
 

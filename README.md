@@ -16,7 +16,7 @@ Keep designs next to your code and review changes in Git. In the [example card](
 - [Getting started](docs/getting-started.md): run with Nix, build the Mac app, or start the web editor.
 - [Desktop editor](docs/editor.md): work with layers and pages, comment, import Figma files, export PNGs, and commit changes.
 - [Design files](docs/design-files.md): define tokens, components, variants, and themes, and share them across files.
-- [Terminal preview](docs/terminal.md): display a page or frame and watch for changes.
+- [Terminal preview](docs/terminal.md): display a page or frame, watch for changes, and export pages as SVG or PNG.
 - [Zed extension](docs/zed.md): edit `.kw` files with completions and error messages.
 - [AI chat](docs/ai.md): change a design with text or a screenshot.
 - [MCP](docs/mcp.md): let an agent work on the open design.

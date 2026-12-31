@@ -39,6 +39,7 @@ test {
     _ = @import("devtools.zig");
     _ = @import("cli.zig");
     _ = @import("terminal.zig");
+    _ = @import("export.zig");
     _ = @import("rex_block.zig");
 }
 

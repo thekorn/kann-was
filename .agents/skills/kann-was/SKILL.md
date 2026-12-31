@@ -27,6 +27,7 @@ If the `kann-was` tools are missing, or `get_design` reports that no editor is r
 kann-was-cli terminal DESIGN [PAGE] [--frame PATH] [--width COLUMNS]
                       [--watch] [--mcp]
                       [--split DIRECTION [--size FRACTION]]
+kann-was-cli export DESIGN [PAGE] FILE [--scale N]
 kann-was-cli --list-frames DESIGN [PAGE]
 ```
 
@@ -35,6 +36,7 @@ In this repository, `just cli ARGS…` builds it and runs `zig-out/bin/kann-was-
 - `PAGE` is the page's title; without it, the first page. A title the design doesn't have makes it list the titles it has.
 - `--frame PATH` draws only that frame of the page. The path is the one the MCP tools use, such as `card/ok`; one the page doesn't have makes it list the page's frames.
 - `--list-frames`, which goes without `terminal`, prints the path of every frame on the page, one a line, and draws nothing. Without `PAGE` it lists every page's frames, indented under the page's title if the design has several; give `--frame` that title too. You can run it in your own shell, without a split.
+- `export` writes a page to `FILE`, a `.svg` or `.png`, and replaces a file already there. A PNG gets 2 pixels for each design unit, or 1 or 3 with `--scale`. Run it in your own shell to look at a page yourself. It reads the design's file, so MCP changes show only after `save_design`.
 - `--width COLUMNS` draws the page that many columns wide instead of fitting it in the window. Use it for long pages, which then scroll.
 - `--watch` keeps the page on screen and draws it again when the design, a file it imports or the window size changes, until Ctrl+C. When a save breaks the design, the last good page stays and the line under it says what is wrong.
 - `--mcp` watches too and lets agents read and change the design. Until an agent saves, outside changes to the file are not read again. Agents can't delete a page, discard unsaved changes or save a Figma file there.
